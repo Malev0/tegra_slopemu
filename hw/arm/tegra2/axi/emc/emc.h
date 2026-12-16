@@ -1942,4 +1942,10 @@ typedef union cfg_clktrim_2_u {
     uint32_t reg32;
 } cfg_clktrim_2_t;
 
+/* DRAM model selection, used by the SDL3 frontend's menu. */
+void tegra_emc_set_dram_type(int idx);
+int tegra_emc_get_dram_type(void);
+int tegra_emc_dram_count(void);
+const char *tegra_emc_dram_label(int idx);
+
 #endif // TEGRA_EMC_H

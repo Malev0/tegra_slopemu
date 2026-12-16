@@ -71,7 +71,7 @@ public:
     uint64_t timestamp() const;
 
     void log(const char *fmt, ...) __attribute__((format(printf, 2, 3)));
-    void vlog(const char *fmt, va_list ap);
+    void vlog(const char *fmt, va_list ap) __attribute__((format(printf, 2, 0)));
     /* Like log(), but each distinct message is only logged once. */
     void log_once(const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 
