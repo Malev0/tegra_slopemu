@@ -15,6 +15,7 @@
 # given, i.e. meant to be used through the nxbis block driver.
 
 import argparse
+import hashlib
 import os
 import struct
 import subprocess
@@ -187,9 +188,30 @@ FAT_SKELETON = {
 }
 NCM_SAVE_ID = 0x8000000000000120
 SAVE_INDEXER_SAVE_ID = 0x8000000000000000
+IDGEN_SAVE_ID = 0x8000000000000011
+ACCOUNT_PROGRAM_ID = 0x010000000000001E
+CAL0_WLAN_MAC, CAL0_SERIAL = 0x210, 0x250
 
 
-def stage_partitions(root, fw, keys, exfat):
+def idgen_context(prodinfo):
+    """account's UUID generator state (idgen:/context.bin), as on first boot.
+
+    account derives it from the Wi-Fi MAC that nifm reports.  Under TCG it
+    can ask nifm before nifm has picked up wlan's interface, find none and
+    abort, so the context is written here the way account would.  The time
+    point is left zero: account then restarts the clock sequence on the
+    console's own steady clock and keeps the node.
+    """
+    serial = prodinfo[CAL0_SERIAL:CAL0_SERIAL + 0x18].split(b"\0")[0]
+    mac = prodinfo[CAL0_WLAN_MAC:CAL0_WLAN_MAC + 6]
+    d = hashlib.sha1(os.urandom(16) + serial + mac).digest()
+    le = lambda b: int.from_bytes(b, "little")
+    clock_seq = (le(d[6:8]) ^ le(d[14:16])) & 0x3FFF
+    node = (le(d[0:6]) ^ le(d[8:14]) ^ le(d[16:20])) & 0xFFFFFFFFFFFE | 1
+    return struct.pack("<24sqIHHQ", bytes(24), 0, 0, clock_seq, 0, node)
+
+
+def stage_partitions(root, fw, keys, exfat, prodinfo):
     """Create the SAFE/SYSTEM/USER trees under @root; NCAs are symlinked."""
     for name, dirs in FAT_SKELETON.items():
         for d in dirs:
@@ -201,15 +223,18 @@ def stage_partitions(root, fw, keys, exfat):
     save_dir = os.path.join(root, "SYSTEM", "save")
     mac_key = keys["save_mac_key"]
     ncm = nxsave.system_save(NCM_SAVE_ID, {"/meta/imkvdb.arc": fw.imkvdb(exfat)}, mac_key)
-    # The fs save indexer lists the ncm save with its size.
-    index = nxfw.imkv([nxfw.imen(
-        struct.pack("<24xQ32x", NCM_SAVE_ID),
-        struct.pack("<QQ48x", NCM_SAVE_ID, len(ncm)))])
+    # Owner and flags as when account creates the save itself.
+    idgen = nxsave.system_save(IDGEN_SAVE_ID, {"/context.bin": idgen_context(prodinfo)},
+                               mac_key, flags=1, owner_id=ACCOUNT_PROGRAM_ID)
+    # The fs save indexer lists the saves with their sizes, in key order.
+    index = nxfw.imkv([nxfw.imen(struct.pack("<24xQ32x", sid), struct.pack("<QQ48x", sid, len(data)))
+                       for sid, data in sorted(((NCM_SAVE_ID, ncm), (IDGEN_SAVE_ID, idgen)))])
     indexer = nxsave.system_save(SAVE_INDEXER_SAVE_ID, {
         "/imkvdb.arc": index,
         "/lastPublishedId": bytes(8),
     }, mac_key)
-    for sid, data in ((NCM_SAVE_ID, ncm), (SAVE_INDEXER_SAVE_ID, indexer)):
+    for sid, data in ((NCM_SAVE_ID, ncm), (IDGEN_SAVE_ID, idgen),
+                      (SAVE_INDEXER_SAVE_ID, indexer)):
         with open(os.path.join(save_dir, f"{sid:016x}"), "wb") as f:
             f.write(data)
 
@@ -228,12 +253,9 @@ def layout(a):
     return disk_sectors, NX_PARTITIONS[:-1] + [user._replace(count=user_sectors)]
 
 
-def build_image(path, a, boot, staged, disk_sectors, parts):
+def build_image(path, a, boot, staged, disk_sectors, parts, prodinfo):
     offset = {p.name: USER_OFFSET + p.first * SECTOR for p in parts}
 
-    prodinfo = read_file(a.prodinfo, 0x1FDE * SECTOR, "PRODINFO")
-    if prodinfo[:4] != b"CAL0":
-        die(f"{a.prodinfo} does not start with CAL0; is it still encrypted?")
     prodinfof = None
     if a.prodinfof:
         prodinfof = read_file(a.prodinfof, 0x2000 * SECTOR, "PRODINFOF")
@@ -310,6 +332,9 @@ def main():
     a.keys = key_files[-1]  # flashtool.Tool reads the BIS keys for --encrypt from one file
     t = Tool(a)
     disk_sectors, parts = layout(a)
+    prodinfo = read_file(a.prodinfo, 0x1FDE * SECTOR, "PRODINFO")
+    if prodinfo[:4] != b"CAL0":
+        die(f"{a.prodinfo} does not start with CAL0; is it still encrypted?")
     keys = nxfw.Keys(key_files)
     fw = nxfw.Firmware(a.firmware, keys)
     if fw.version[0] < 5:
@@ -328,9 +353,9 @@ def main():
     out_dir = os.path.dirname(os.path.abspath(a.output))
     with tempfile.TemporaryDirectory(dir=out_dir, prefix=".provisioner-") as work:
         staged = os.path.join(work, "fs")
-        stage_partitions(staged, fw, keys, exfat)
+        stage_partitions(staged, fw, keys, exfat, prodinfo)
         raw = os.path.join(work, "emmc.raw")
-        build_image(raw, a, boot, staged, disk_sectors, parts)
+        build_image(raw, a, boot, staged, disk_sectors, parts, prodinfo)
         if fmt == "raw" and not a.encrypt:
             os.replace(raw, a.output)
         else:

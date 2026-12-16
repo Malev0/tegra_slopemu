@@ -105,10 +105,10 @@ def build_header(salt_seed, fat_salt_seed, ivfc_master, fat_ivfc_master, extra_d
     return h[0x100:]
 
 
-def extra_data(save_id, timestamp, commit_id):
+def extra_data(save_id, timestamp, commit_id, flags, owner_id):
     """SaveDataExtraData of a system save."""
     attr = struct.pack("<Q16sQBBH28x", 0, bytes(16), save_id, 0, 0, 0)  # SaveDataAttribute
-    return struct.pack("<64sQQIIQQQ", attr, 0, timestamp, FLAGS_SYSTEM, 0,
+    return struct.pack("<64sQQIIQQQ", attr, owner_id, timestamp, flags, 0,
                        BLOCKS * BLOCK, BLOCKS * BLOCK, commit_id).ljust(0x200, b"\0")
 
 
@@ -246,8 +246,13 @@ class _Tables:
         return bytes(d)
 
 
-def system_save(save_id, files, mac_key, seeds=None, timestamp=None, commit_id=None):
-    """Return the image of system save @save_id containing @files {path: bytes}."""
+def system_save(save_id, files, mac_key, seeds=None, timestamp=None, commit_id=None,
+                flags=FLAGS_SYSTEM, owner_id=0):
+    """Return the image of system save @save_id containing @files {path: bytes}.
+
+    FS only lets programs other than @owner_id at the save with extra
+    permissions, so a save a program creates for itself needs its ID here.
+    """
     t = _Tables()
     for path, data in files.items():
         t.add_file(path, data)
@@ -279,7 +284,7 @@ def system_save(save_id, files, mac_key, seeds=None, timestamp=None, commit_id=N
 
     img = bytearray(IMAGE_SIZE)
     hdr = build_header(seed, fat_seed, master, fat_master,
-                       extra_data(save_id, timestamp, commit_id))
+                       extra_data(save_id, timestamp, commit_id, flags, owner_id))
     cmac = CMAC(algorithms.AES(mac_key))
     cmac.update(bytes(hdr[:0x200]))
     mac = cmac.finalize()
