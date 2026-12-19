@@ -4,7 +4,8 @@ param(
     [string]$Image = (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) "Ozone\mesosphere\out\qemu_virt_arm64_armv8a\debug\mesosphere.bin"),
     [string]$Log = (Join-Path $PSScriptRoot "logs\mesosphere-virt.log"),
     [string]$Msys = "C:\msys64\ucrt64\bin",
-    [int]$Cpus = 4
+    [int]$Cpus = 4,
+    [string]$Cpu = "cortex-a57"
 )
 $repo = Split-Path -Parent $PSScriptRoot
 
@@ -16,11 +17,11 @@ $env:PATH = "$Msys;$env:PATH"
 
 $qemuArgs = @(
     "-machine", "virt,virtualization=on,gic-version=2",
-    "-cpu", "cortex-a57",
+    "-cpu", $Cpu,
     "-smp", "$Cpus",
     "-m", "4G",
     "-kernel", $Image,
-    "-semihosting-config", "enable=on,target=native",
+    "-semihosting-config", "enable=on,target=native,userspace=on",
     "-nographic",
     "-nic", "none",
     "-L", (Join-Path $repo "pc-bios"),
@@ -32,5 +33,22 @@ $inner = "`$env:PATH='$Msys;' + `$env:PATH; " +
          "`$host.UI.RawUI.WindowTitle = 'Mesosphere on QEMU virt (Ctrl+A then X to quit)'; " +
          "& '$qemu' $qemuArgs 2>&1 | Tee-Object -FilePath '$Log'"
 
-$p = Start-Process powershell -ArgumentList @("-NoExit", "-NoProfile", "-Command", $inner) -PassThru -WindowStyle Normal
+# FS reads ounce-hostfs.cfg (content roots) through semihosting, relative to QEMU's working directory.
+$cfg = Join-Path $PSScriptRoot "ounce-hostfs.cfg"
+if (-not (Test-Path $cfg)) {
+    Write-Warning "No ${cfg}: FS will abort. Copy ounce-hostfs.cfg.example and fill in your firmware dump path."
+}
+
+# Close the window (and its QEMU) from the previous launch, so only one session is open.
+$pidFile = Join-Path (Split-Path $Log) "qemu-window.pid"
+if (Test-Path $pidFile) {
+    $old = Get-Content $pidFile -ErrorAction SilentlyContinue
+    if ($old -and (Get-Process -Id $old -ErrorAction SilentlyContinue)) {
+        & taskkill.exe /T /F /PID $old | Out-Null
+    }
+    Remove-Item $pidFile -ErrorAction SilentlyContinue
+}
+
+$p = Start-Process powershell -ArgumentList @("-NoExit", "-NoProfile", "-Command", $inner) -PassThru -WindowStyle Normal -WorkingDirectory $PSScriptRoot
+Set-Content -Path $pidFile -Value $p.Id
 Write-Output "Started window PID $($p.Id); log: $Log"

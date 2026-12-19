@@ -65,7 +65,7 @@ reimplementations (Ozone / Mesosphère / stratosphere, plus our own FS).
 
 QEMU (MSYS2 UCRT64 shell):
 
-    cd /d/ClaudeProj/tegra_slopemu_fork/build
+    cd /d/ClaudeProj/Switch2SlopEmu/tegra_slopemu_fork/build
     ../configure --target-list=aarch64-softmmu --enable-gcrypt --enable-sdl3 --enable-opengl \
       --enable-slirp --disable-werror --disable-docs --disable-gtk --disable-guest-agent --disable-tools
     ninja qemu-system-aarch64.exe
@@ -73,6 +73,6 @@ QEMU (MSYS2 UCRT64 shell):
 Mesosphère (devkitPro MSYS2 shell), then package with Windows Python because the devkitPro
 shell has no `python`:
 
-    cd /d/ClaudeProj/Ozone/mesosphere && make -j8 qemu_virt_a57_debug
+    cd /d/ClaudeProj/Switch2SlopEmu/Ozone/mesosphere && make -j8 qemu_virt_a57_debug
     python build_mesosphere.py kernel_ldr/out/qemu_virt_arm64_armv8a/debug/kernel_ldr.bin \
       kernel/out/qemu_virt_arm64_armv8a/debug/kernel.bin out/qemu_virt_arm64_armv8a/debug/mesosphere.bin
