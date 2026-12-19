@@ -16,6 +16,11 @@
  *   0x10b388  PMU RISC-V cpuctl: starting the core does not run the boot
  *             ROM or NVIDIA's signed PMU firmware; the boot ROM result
  *             (br_retcode, 0x10b65c) reads PASS at once.
+ *   0x409xxx  FECS (graphics context-switch falcon): its microcode is not
+ *             run. Starting the CPU (cpuctl 0x409100 or its alias 0x409130,
+ *             STARTCPU bit 1) posts "init complete" (1) in mailbox 0, and
+ *             each method pushed through 0x409504 is answered the way
+ *             nvgpu's FECS op table waits for it; see fecs_method().
  *   0x070000  flush: fb_flush, l2_system_invalidate (0x04),
  *             l2_clean_comptags (0x0c), l2_flush_dirty (0x10). nvgpu writes
  *             pending and waits for pending/outstanding to clear; there is
@@ -81,6 +86,22 @@ OBJECT_DECLARE_SIMPLE_TYPE(T239GpuState, T239_GPU)
 #define PRISCV_CPUCTL_START   0x1
 #define PRISCV_BR_RETCODE     0x65c
 #define PRISCV_BR_PASS        0x3
+#define FECS_CPUCTL           0x409100
+#define FECS_CPUCTL_ALIAS     0x409130
+#define FECS_CPUCTL_START     (1u << 1)
+#define FECS_METHOD_DATA      0x409500
+#define FECS_METHOD_PUSH      0x409504
+#define FECS_MAILBOX(i)       (0x409800 + (i) * 4)
+#define FECS_MAILBOX_PASS     1u
+#define FECS_INIT_COMPLETE    1u
+
+/* Context image sizes FECS reports (bytes), provisional. */
+#define FECS_GOLDEN_IMAGE_SIZE   0x40000u
+#define FECS_ZCULL_IMAGE_SIZE    0x1000u
+#define FECS_PM_IMAGE_SIZE       0x10000u
+#define FECS_REGLIST_IMAGE_SIZE  0x1000u
+#define FECS_PREEMPT_IMAGE_SIZE  0x40000u
+
 #define FB_MMU_CTRL           0x100c80
 #define FB_MMU_CTRL_IDLE      0x00108000u   /* pri_fifo_space 16, pri_fifo_empty */
 
@@ -168,6 +189,43 @@ struct T239GpuState {
     unsigned poll_logs;
 };
 
+/*
+ * Answer a method pushed to FECS. nvgpu (gm20b/ga10b gr_falcon) clears
+ * mailbox 0, writes the method data and the method address, then waits on a
+ * mailbox: a non-zero value for the DISCOVER methods (the size is returned
+ * in mailbox 0), 1 in mailbox 0 for the reglist methods, bit 4 for
+ * BIND_POINTER, bit 0 for WFI_GOLDEN_SAVE and PASS in mailbox 1 for
+ * STOP/START_CTXSW and HALT_PIPELINE.
+ */
+static void fecs_method(T239GpuState *s, uint32_t method, uint32_t data)
+{
+    uint32_t *mb0 = &s->regs[FECS_MAILBOX(0) / 4];
+    uint32_t *mb1 = &s->regs[FECS_MAILBOX(1) / 4];
+    const char *name;
+
+    switch (method) {
+    case 0x03: name = "bind_pointer";       *mb0 |= 0x10; break;
+    case 0x04: name = "halt_pipeline";      *mb1 = FECS_MAILBOX_PASS; break;
+    case 0x09: name = "wfi_golden_save";    *mb0 |= 0x1; break;
+    case 0x10: name = "discover_image_size"; *mb0 = FECS_GOLDEN_IMAGE_SIZE; break;
+    case 0x16: name = "discover_zcull_image_size"; *mb0 = FECS_ZCULL_IMAGE_SIZE; break;
+    case 0x1a: name = "discover_preemption_image_size"; *mb0 = FECS_PREEMPT_IMAGE_SIZE; break;
+    case 0x21: name = "set_watchdog_timeout"; break;
+    case 0x25: name = "discover_pm_image_size"; *mb0 = FECS_PM_IMAGE_SIZE; break;
+    case 0x30: name = "discover_reglist_image_size"; *mb0 = FECS_REGLIST_IMAGE_SIZE; break;
+    case 0x31: name = "set_reglist_bind_instance"; *mb0 = 1; break;
+    case 0x32: name = "set_reglist_virtual_address"; *mb0 = 1; break;
+    case 0x38: name = "stop_ctxsw";         *mb1 = FECS_MAILBOX_PASS; break;
+    case 0x39: name = "start_ctxsw";        *mb1 = FECS_MAILBOX_PASS; break;
+    default:
+        name = "unknown";
+        *mb0 = 1;
+        break;
+    }
+    qemu_log_mask(LOG_UNIMP, "t239-gpu: FECS method 0x%03x (%s) data 0x%08x\n",
+                  method, name, data);
+}
+
 static uint64_t t239_gpu_read(void *opaque, hwaddr off, unsigned size)
 {
     T239GpuState *s = opaque;
@@ -225,6 +283,18 @@ static void t239_gpu_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
     case 0x07000c:
     case 0x070010:
         s->regs[off / 4] = 0;
+        return;
+    case FECS_CPUCTL:
+    case FECS_CPUCTL_ALIAS:
+        s->regs[off / 4] = v & ~FECS_CPUCTL_START;
+        if (v & FECS_CPUCTL_START) {
+            qemu_log_mask(LOG_UNIMP, "t239-gpu: FECS started (microcode not run)\n");
+            s->regs[FECS_MAILBOX(0) / 4] = FECS_INIT_COMPLETE;
+        }
+        return;
+    case FECS_METHOD_PUSH:
+        s->regs[off / 4] = v;
+        fecs_method(s, v & 0xfff, s->regs[FECS_METHOD_DATA / 4]);
         return;
     case PMU_RISCV_BASE + PRISCV_CPUCTL:
         s->regs[off / 4] = v;

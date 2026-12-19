@@ -91,6 +91,38 @@ normal boot launched stock boot2, PCV, PSC, Bus, Settings, USB and HTC.
   nvdrv:s and nvdrv:t. The normal run logged 71 process starts. AM passed
   nvdrv:s and later waited on caps:sc. Chat passed its allocation and waited
   on appletAE. There is no display output yet.
+- Display and GPU bring-up (2026-12-19). vi2 now gets through device mapping,
+  NVKMS and VIC start-up and registers disp:s, disp:omm and vic:u:
+  - The virt kernel lets a device address space map IoRegister ranges that the
+    owning process has locked. This cleared vi2's 0xd401.
+  - NVKMS's ALLOC_DEVICE failed with "DSI connectors are unsupported!" until
+    nvdisplay reported DSI0 in SYS_CAP (0x610060 bit 20; vi2's RM copies it
+    into the C673 capability). A DPAUX model (0x155c0000) grants the AUX
+    semaphore and times out transactions, since no sink is attached.
+  - VIC (0x15340000, falcon at +0x1000) is a high-level falcon: DMA and the
+    host1x boot handshake (0x1788 bit 7, 0x1094 cleared) complete without
+    running its firmware.
+  - nvservices runs nvgpu itself (it maps the whole GPU aperture at
+    0x17000000). `t239-gpu` reports GA10F (PMC_BOOT_0 0x17e000a1; nvgpu
+    accepts BOOT_0 & 0x1ff00000 == 0x17e00000). It also reports a provisional
+    topology (1 GPC, 6 TPC, 3 PES, 2 LTC with 2 slices, 1 FBP, 1 HSHUB), the
+    TOP device-info engine list (GR plus two LCEs) and runlist registers.
+    PMU RISC-V fuses (fuse_pmu_dcs, bre_en) and a boot ROM that passes at once
+    stand in for the PMU. GR broadcast writes reach each GPC and TPC.
+    MMU FIFO, flush and PRI ring handshakes complete at once, and polls are
+    logged after 50 reads. Register meanings come from nvgpu's ga10b headers
+    (OE4T/linux-nvgpu, l4t-35.6.0).
+  - FECS is high level. Starting it posts init complete in mailbox 0, and
+    pushed methods get the mailbox answers nvgpu's op table waits for.
+    Context image sizes are provisional.
+  - nvservices then registers nvdrv:s/v/t, nvgem:c/cd and nvdrvdbg. The GPU
+    power-on (nvservices+0x67240 through thunk 0x1724) still fails after
+    FECS starts, now with -1, so nvservices later dereferences its null
+    host1x global (0x105868) and vi2/gc see 0x25a0b.
+  - The loader skips ASLR for a program when the SD card holds
+    `atmosphere/config/no_aslr/<program id>`. nvservices is marked, so it
+    loads at 0x8000000 and GDB breakpoints work. Attach right after
+    `gdbserver` through `tools\qmp.py`.
 - Debug PM logs failed launches and Mesosphère logs four-byte panic results.
   An opt-in fatal:u logger captured Settings' error during bring-up. The normal
   KIP leaves fatal:u available for the firmware.
@@ -143,14 +175,13 @@ Use only trusted inputs because the emulator enables native semihosting.
 
 ## Next steps, in order
 
-1. Fix the display DMA mapping. The virt NVDisplay register bank reports
-   two heads and two outputs at 0x13800074 (provisional). This avoids the
-   previous null dereference in vi2.autogen cleanup at main+0x26e5f4.
-   The driver now reaches the per-head register writes. Its lookup of the
-   28 MiB IO aperture at 0x60000000 succeeds, but SVC 0x59 at main+0x598
-   returns 0xd401 (InvalidCurrentMemory). Trace the heap-only checks in
-   KDeviceAddressSpace::Map and Unmap and the physical backing for that
-   aperture. Keep DMA scoped to permitted ranges. Check vi2:v and gsv:s4.
+1. Find the -1 in nvservices' GPU power-on after FECS starts. Trace from
+   nvservices+0x67240 (no_aslr base 0x8000000) and the GPU log
+   (`t239-gpu:` lines, polls are reported). Expect more FECS methods, GR
+   status registers and the PMU's command queues. Answer them at a high
+   level, not by running NVIDIA's firmware. Then check that nvservices
+   stays up and that vi2 and gc no longer get 0x25a0b. The earlier display
+   DMA 0xd401 is fixed (see the status above).
 2. Investigate audio 0xc9c99 after successful ADSP vector readback at
    0x0a740700, PCV's zero-result break, gc's unsupported SPL command 2002
    (0x25a0b) and erpt 0x177202. PGL now gets successful Loader replies
