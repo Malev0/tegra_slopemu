@@ -1,11 +1,11 @@
 # Boots Ozone's Mesosphere (qemu-virt board) in this fork's QEMU, in a visible console window.
 # The kernel's debug log arrives over semihosting on QEMU's stdout; it is also copied to a log file.
 param(
-    [string]$Image = (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) "Ozone\mesosphere\out\qemu_virt_arm64_armv8a\debug\mesosphere.bin"),
+    [string]$Image = (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) "Ozone\mesosphere\out\qemu_virt_arm64_armv8a\debug\mesosphere-kips.bin"),
     [string]$Log = (Join-Path $PSScriptRoot "logs\mesosphere-virt.log"),
     [string]$Msys = "C:\msys64\ucrt64\bin",
     [int]$Cpus = 4,
-    [string]$Cpu = "cortex-a57"
+    [string]$Cpu = "max"
 )
 $repo = Split-Path -Parent $PSScriptRoot
 

@@ -15,13 +15,48 @@ reimplementations (Ozone / Mesosphère / stratosphere, plus our own FS).
 | FS reference | `<FS_ELF>` (stock code) and our own FS dumps (full data + memory map), kept locally | Same build. Neither copy has RELRO |
 | Module inventory | `ounce\inventory\` (generated locally, not committed) | Made by `ounce\tools\npdm_inventory.py` |
 
-## Status (2026-12-18)
+## Userland boot status
 
+The seven initial processes are sm, pm, loader, spl, fs, ncm and boot_ounce, in that order.
+FS mounts four FAT partitions from a sparse GPT image. System saves use working and
+committed directories plus metadata, without the console's journal format.
+The partition order follows Switch 1 and remains provisional.
+
+On a fresh test NAND and a second boot with the same NAND, NCM and LR came up.
+The original boot2 launched pcv, psc, settings, usb.gen2 and htc.stub.
+Process creation alone does not mean the services are ready.
+
+- Settings opened 0400000000000818 twice. SPL (pid 4) then closed a session with
+  0x3480b (InvalidCmifRequest, type 6, apparent command 3). Settings waited for
+  fatal:u and boot2 and USB waited for set:sys. Identify the SPL port and compare
+  the request descriptors with the service interface before changing dispatch.
+- pcv and psc both called svc::Break(0). Inspect the four-byte result supplied
+  by each process. htc.stub waited for psc:m.
+
+### Running the userland image
+
+From the Ozone mesosphere directory in PowerShell after building the debug modules:
+
+    $b = 'qemu_virt_arm64_armv8a/debug'
+    $kips = foreach ($k in 'sm','pm','loader','spl','fs','ncm','boot_ounce') {
+        (Resolve-Path "../stratosphere/$k/out/nintendo_ounce_arm64_armv8a/debug/$k.kip" -ErrorAction Stop).Path
+    }
+    python build_mesosphere.py "kernel_ldr/out/$b/kernel_ldr.bin" "kernel/out/$b/kernel.bin" "out/$b/mesosphere-kips.bin" @kips
+
+From this repo's ounce directory, configure ounce-hostfs.cfg using the example.
+Use tools/mknand/mknand.exe only on a new image path. Rebuilding a disk erases its saves.
+Run tools/build-data-romfs.ps1 to pack the extracted Settings data directory into
+romfs/0400000000000818.romfs. Use -DataId for additional extracted system data titles.
+Run run-mesosphere-virt.ps1 with the default max CPU and mesosphere-kips.bin.
+The cortex-a57 CPU stopped after listing the initial processes in testing.
+Use only trusted inputs because the emulator enables native semihosting.
+
+## Earlier kernel bring-up (2026-12-18)
 - QEMU builds from the fork on Windows. `scripts/symlink-install-tree.py` now skips the
   `qemu-bundle` tree when Windows refuses symlinks (no Developer Mode); data files come from
   `-L pc-bios` instead.
 - Mesosphère's `qemu_virt_a57_debug` target builds and **boots in QEMU**: through the kernel loader,
-  MMU and KASLR relocation, core init, and stops where expected because no initial processes
+  MMU and KASLR relocation, core init, and in the kernel-only build stops because no initial processes
   (INI1) are packed in yet. Three fixes in the Ozone fork:
   1. `libmesosphere/.../board/qemu/virt/kern_k_memory_layout.hpp`: add the missing
      `MinimumMemoryManagerAlignmentShifts`.
@@ -48,10 +83,7 @@ reimplementations (Ozone / Mesosphère / stratosphere, plus our own FS).
 
 ## Next steps, in order
 
-1. **First userland on qemu-virt.** Pack Atmosphère's stratosphere boot modules as KIPs into the
-   image (`build_mesosphere.py ... *.kip`) and get sm + pm + loader running. Needs the
-   stratosphere build (libnx-ounce, not installed). Then a stub FS that serves a directory, so
-   loader can start a **real** pure-software module from the dump.
+1. Resolve the Settings and PSC startup failures described above and trace subsequent module launches.
 2. **Kernel for Switch 2.** Switch the target from `qemu-virt`/A57 to the Ounce board and
    A78C, declare kernel version 27.0 behaviour, add SVC 0x80. GICv3 driver if T239 needs it.
 3. **T239 machine in QEMU** (`hw/arm/t239/`), grown from `virt`: 8× cortex-A78C-class CPUs,
@@ -65,7 +97,7 @@ reimplementations (Ozone / Mesosphère / stratosphere, plus our own FS).
 
 QEMU (MSYS2 UCRT64 shell):
 
-    cd /d/ClaudeProj/Switch2SlopEmu/tegra_slopemu_fork/build
+    cd <workspace>/tegra_slopemu_fork/build
     ../configure --target-list=aarch64-softmmu --enable-gcrypt --enable-sdl3 --enable-opengl \
       --enable-slirp --disable-werror --disable-docs --disable-gtk --disable-guest-agent --disable-tools
     ninja qemu-system-aarch64.exe
@@ -73,6 +105,6 @@ QEMU (MSYS2 UCRT64 shell):
 Mesosphère (devkitPro MSYS2 shell), then package with Windows Python because the devkitPro
 shell has no `python`:
 
-    cd /d/ClaudeProj/Switch2SlopEmu/Ozone/mesosphere && make -j8 qemu_virt_a57_debug
+    cd <workspace>/Ozone/mesosphere && make -j8 qemu_virt_a57_debug
     python build_mesosphere.py kernel_ldr/out/qemu_virt_arm64_armv8a/debug/kernel_ldr.bin \
       kernel/out/qemu_virt_arm64_armv8a/debug/kernel.bin out/qemu_virt_arm64_armv8a/debug/mesosphere.bin

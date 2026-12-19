@@ -1,0 +1,8 @@
+/romfs/
+/nand/
+/logs/
+/sdcard/
+/inventory/
+/local-paths.md
+/ounce-hostfs.cfg
+/tools/mknand/mknand.exe
