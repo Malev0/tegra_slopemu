@@ -94,6 +94,10 @@ arm_ss.add(files(
   't239_spi/icm426xx.c',
   't239_pcie/t239_pcie.c',
   't239_regs/t239_regs.c',
+  't239_nvdisplay/t239_nvdisplay.c',
+  't239_dpaux/t239_dpaux.c',
+  't239_falcon/t239_falcon.c',
+  't239_gpu/t239_gpu.c',
 
   'ahb/host1x/core/cdma/cdma.c',
   'ahb/host1x/core/cdma/cmd_processor.c',

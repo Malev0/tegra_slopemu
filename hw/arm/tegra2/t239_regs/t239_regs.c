@@ -33,6 +33,9 @@ struct T239RegsState {
     uint32_t *regs;
     unsigned long *read_seen;
     unsigned write_logs;
+    hwaddr poll_off;          /* polling detector: same register read in a row */
+    uint32_t poll_count;
+    unsigned poll_logs;
 };
 
 static uint64_t t239_regs_read(void *opaque, hwaddr off, unsigned size)
@@ -43,6 +46,16 @@ static uint64_t t239_regs_read(void *opaque, hwaddr off, unsigned size)
     if (!test_and_set_bit(off / 4, s->read_seen)) {
         qemu_log_mask(LOG_UNIMP, "%s: first read of 0x%03" HWADDR_PRIx " = 0x%08x\n",
                       s->name, off, v);
+    }
+    if (off == s->poll_off) {
+        if (++s->poll_count == 1000 && s->poll_logs < 32) {
+            s->poll_logs++;
+            qemu_log_mask(LOG_UNIMP, "%s: 0x%03" HWADDR_PRIx " polled 1000 times, still 0x%08x\n",
+                          s->name, off, v);
+        }
+    } else {
+        s->poll_off = off;
+        s->poll_count = 1;
     }
     return v;
 }
@@ -74,6 +87,8 @@ static void t239_regs_reset(DeviceState *dev)
 
     memset(s->regs, 0, s->size);
     s->regs[0] = s->reset0;
+    s->poll_off = (hwaddr)-1;
+    s->poll_count = 0;
     for (i = 0; i + 1 < s->num_init; i += 2) {
         if (s->init[i] < s->size) {
             s->regs[s->init[i] / 4] = s->init[i + 1];

@@ -7,7 +7,9 @@ param(
     [int]$Cpus = 4,
     [string]$Cpu = "max",
     # QEMU -d log items. "int" adds every exception; its output goes to logs\qemu-debug.log.
-    [string]$Debug = "guest_errors,unimp"
+    [string]$Debug = "guest_errors,unimp",
+    # Run the console window hidden (log-only runs). Show it for display tests.
+    [switch]$Hidden
 )
 $repo = Split-Path -Parent $PSScriptRoot
 
@@ -56,6 +58,6 @@ if (Test-Path $pidFile) {
     Remove-Item $pidFile -ErrorAction SilentlyContinue
 }
 
-$p = Start-Process powershell -ArgumentList @("-NoExit", "-NoProfile", "-Command", $inner) -PassThru -WindowStyle Normal -WorkingDirectory $PSScriptRoot
+$p = Start-Process powershell -ArgumentList @("-NoExit", "-NoProfile", "-Command", $inner) -PassThru -WindowStyle $(if ($Hidden) { "Hidden" } else { "Normal" }) -WorkingDirectory $PSScriptRoot
 Set-Content -Path $pidFile -Value $p.Id
 Write-Output "Started window PID $($p.Id); log: $Log"

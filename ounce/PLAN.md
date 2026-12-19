@@ -5,6 +5,14 @@ system modules run unmodified; the pieces we don't have (kernel, secure monitor,
 the other boot-package modules) are replaced Atmosphère-style by faithful
 reimplementations (Ozone / Mesosphère / stratosphere, plus our own FS).
 
+## Current priority
+
+Bring up the stock HOME menu using CPU rendering. Defer full Ampere GPU
+emulation, game rendering and GPU performance work until the menu is
+interactive and System Settings can be opened and closed reliably.
+Keep the memory mappings, synchronization and graphics commands needed
+by the firmware in scope.
+
 ## Pieces and where they live
 
 | Piece | Location | Notes |
@@ -155,8 +163,15 @@ Use only trusted inputs because the emulator enables native semihosting.
 3. Test GPU unlock, fragmented mappings, competing locks and process teardown
    independently. The observed boot path exercises setting the attribute and
    locking. Verify the exact hardware behavior before relying on it for DMA.
-   Implement remote memory when required. Validate display, rendering and
-   input with homebrew and then the firmware UI.
+   Implement remote memory when required.
+4. Get a known test framebuffer on screen through QEMU. Verify pixel format,
+   stride, buffer layout and frame updates. Then trace how the firmware
+   produces its display layers. If it submits GPU work, translate only the
+   commands and shaders needed for the UI and run them on a CPU backend.
+5. Composite the firmware layers on the CPU, including scaling and alpha
+   blending. Verify that controller input moves focus on the stock HOME
+   menu, opens System Settings and returns to HOME without a stalled frame.
+   Reassess full GPU emulation after this milestone.
 
 ## Bring-up reference
 

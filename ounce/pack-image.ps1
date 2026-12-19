@@ -19,6 +19,12 @@ if ($Boot) {
     $kips += (Resolve-Path (Join-Path $Ozone "stratosphere/boot_ounce/out/nintendo_ounce_arm64_armv8a/debug/boot_ounce.kip")).Path
 }
 if (-not $Out) { $Out = Join-Path $meso "out/$b/mesosphere-kips.bin" }
+# Index the emulated SD card's folders for the host file system (semihosting cannot list them).
+$sd = Join-Path $PSScriptRoot "sdcard"
+if (Test-Path $sd) {
+    python -I (Join-Path $PSScriptRoot "tools/mkdirlist.py") $sd | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "mkdirlist.py failed" }
+}
 Push-Location $meso
 try {
     python -I build_mesosphere.py "kernel_ldr/out/$b/kernel_ldr.bin" "kernel/out/$b/kernel.bin" $Out @kips | Out-Null

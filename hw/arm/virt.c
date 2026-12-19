@@ -93,6 +93,10 @@
 #include "tegra2/t239_spi/t239_spi.h"
 #include "tegra2/t239_pcie/t239_pcie.h"
 #include "tegra2/t239_regs/t239_regs.h"
+#include "tegra2/t239_nvdisplay/t239_nvdisplay.h"
+#include "tegra2/t239_dpaux/t239_dpaux.h"
+#include "tegra2/t239_falcon/t239_falcon.h"
+#include "tegra2/t239_gpu/t239_gpu.h"
 #include "hw/ssi/ssi.h"
 #include "hw/usb/xhci.h"
 #include "qemu/guest-random.h"
@@ -2219,7 +2223,7 @@ static void create_t239_regs_init(const char *name, hwaddr base, uint32_t size,
     sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, base);
 }
 
-static void create_t239_misc(void)
+static void create_t239_misc(DeviceState *smmu)
 {
     /*
      * host1x common block (0x13e00000): host1x checks 0x48ec bit 0 at
@@ -2228,11 +2232,21 @@ static void create_t239_misc(void)
      */
     static const uint32_t host1x_common_init[] = { 0x48ec, 0x3 };
     /*
-     * The display driver sizes its per-head tables from bits 3:0 and
-     * 11:8 of 0x610074 (offset 0x74 in the T239 aperture). Zero leaves
-     * the tables unallocated. Two heads and outputs are provisional.
+     * Display hardware configuration, which vi2's display RM copies into
+     * the capability area at 0x640000 (same layout nouveau uses for
+     * gv100+): 0x610060 head mask (7:0) and SOR mask (15:8), 0x610064
+     * window mask, 0x610074 head count (3:0), SOR count (11:8) and window
+     * count (25:20). vi2 hard-codes 6 windows. Two heads and two SORs are
+     * provisional. vi2's RM copies 0x610060 into the capability object's
+     * SYS_CAP (and 0x610064 into SYS_CAPB), so it uses SYS_CAP's layout:
+     * bit 20 is DSI0_EXISTS. The handheld panel is DSI; without it NVKMS
+     * fails ALLOC_DEVICE with "DSI connectors are unsupported!".
      */
-    static const uint32_t nvdisplay_init[] = { 0x74, 0x202 };
+    static const uint32_t nvdisplay_init[] = {
+        0x60, 0x00100303,
+        0x64, 0x0000003f,
+        0x74, 0x00600202,
+    };
 
     int i;
 
@@ -2240,12 +2254,45 @@ static void create_t239_misc(void)
     create_t239_regs("t239-adsp", 0x0a740000, 0x1000, 0);
     /* Tachometer: TACH0 period field (bits 19:0) of a fan spinning at a steady rate. */
     create_t239_regs("t239-tach", 0x039c0000, 0x10000, 0x00002000);
+    /* GPU (ga10f) BAR0, first 16 MiB: see t239_gpu.c. */
+    sysbus_create_simple(TYPE_T239_GPU, 0x17000000, NULL);
     /* ptm.prod's io range 0x0d280000+0x2000, read periodically in strides of 0xc: not identified yet. */
     create_t239_regs("t239-ptm-0d28", 0x0d280000, 0x2000, 0);
     create_t239_regs_init("t239-host1x-common", 0x13e00000, 0x10000,
                           host1x_common_init, ARRAY_SIZE(host1x_common_init));
-    create_t239_regs_init("t239-nvdisplay", 0x13800000, 0xf0000,
-                          nvdisplay_init, ARRAY_SIZE(nvdisplay_init));
+    /* VIC (host1x video image compositor): its Falcon is answered, not run. */
+    {
+        DeviceState *vic = qdev_new(TYPE_T239_FALCON);
+
+        qdev_prop_set_string(vic, "name", "t239-vic");
+        qdev_prop_set_uint32(vic, "size", 0x10000);
+        qdev_prop_set_uint32(vic, "falcon", 0x1000);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(vic), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(vic), 0, 0x15340000);
+    }
+    /* DisplayPort AUX channel (the dock's HDMI bridge): nothing attached. */
+    sysbus_create_simple(TYPE_T239_DPAUX, 0x155c0000, NULL);
+    /* NVDisplay (PDISP 0x610000-0x6fffff): channel allocation, see t239_nvdisplay.c. */
+    {
+        DeviceState *dev = qdev_new(TYPE_T239_NVDISPLAY);
+        QList *list = qlist_new();
+
+        for (i = 0; i < ARRAY_SIZE(nvdisplay_init); i++) {
+            qlist_append_int(list, nvdisplay_init[i]);
+        }
+        qdev_prop_set_array(dev, "init", list);
+        /* vi2 attaches its display address space to these devices; which is the front end is not known. */
+        static const uint32_t nvdisplay_dma_devices[] = { 32, 40, 48, 56, 10 };
+        QList *devs = qlist_new();
+
+        for (i = 0; i < ARRAY_SIZE(nvdisplay_dma_devices); i++) {
+            qlist_append_int(devs, nvdisplay_dma_devices[i]);
+        }
+        qdev_prop_set_array(dev, "dma-devices", devs);
+        object_property_set_link(OBJECT(dev), "smmu", OBJECT(smmu), &error_fatal);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, 0x13800000);
+    }
     /* Host1x syncpoint apertures. Counters start idle at zero. */
     create_t239_regs("t239-host1x-13e4", 0x13e40000, 0x10000, 0);
     /* vi2.autogen's io range in the host1x aperture, polled at 0x8000-0x8700. */
@@ -2682,10 +2729,12 @@ static void machvirt_init(MachineState *machine)
         create_unimplemented_device("t239-mmio", 0, VIRT_T239_DRAM_BASE);
         create_t239_i2c(vms);
         sysbus_create_simple(TYPE_T239_XUSB_PADCTL, T239_XUSB_PADCTL_BASE, NULL);
-        create_t239_usb(vms, sysbus_create_simple(TYPE_T239_SMMU, T239_SMMU_BASE, NULL));
+        DeviceState *t239_smmu = sysbus_create_simple(TYPE_T239_SMMU, T239_SMMU_BASE, NULL);
+
+        create_t239_usb(vms, t239_smmu);
         create_t239_spi(vms);
         create_t239_pcie(vms);
-        create_t239_misc();
+        create_t239_misc(t239_smmu);
     }
 
     if (machine->nvdimms_state->is_enabled) {
