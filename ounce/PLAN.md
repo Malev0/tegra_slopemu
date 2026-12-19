@@ -155,7 +155,19 @@ Use only trusted inputs because the emulator enables native semihosting.
 2. **Reimplement clkrst and bpmpmr.** Work out their command layouts from
    the clients (Bus, pcie, host1x, ptm, usb), as for dt, and serve them from a
    new boot module. Clocks and resets on T239 go through the BPMP, so bpmpmr is
-   likely the transport and clkrst a client of it.
+   likely the transport and clkrst a client of it. Known so far:
+   - [SwitchBrew: Switch 2 BPMP services](https://switchbrew.org/wiki/Switch_2:_BPMP_services):
+     bpmpmr is a KIP that talks to the BPMP firmware. bpmpmr:i command 0
+     (ExecuteI2cCommands) runs I2C transfers on buses only the BPMP can reach
+     (device tree `nintendo,driver = "bpmpmrq"`): a byte array of
+     [u8 address][u8 dir (0 write, 1 read)][u8 len][data], batched. bpmpmr:u
+     (USB) and bpmpmr:m (PTM) are undocumented.
+   - Bus opens clkrst through a CMIF object and calls the manager's
+     OpenSession(device code, 3), which matches the Switch 1 IClkrstManager
+     ([SwitchBrew: PCV services](https://switchbrew.org/wiki/PCV_services)).
+     SwitchBrew notes that on Switch 2 GetPossibleClockRates returns only the
+     minimum and maximum rate. Session layouts still need confirming from the
+     clients' code.
 3. **Model the T239 devices the firmware waits on.** The address map is done
    (see above). Next is the I2C controller and the PMIC behind it, so pcv can
    register clkrst; then clocks, GPIO and RTC, in the order the firmware asks for
