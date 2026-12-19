@@ -12,6 +12,7 @@ __maintainer__ = "Stefan Hajnoczi"
 __email__      = "stefanha@redhat.com"
 
 
+from pathlib import PurePath
 import re
 import sys
 import weakref
@@ -36,7 +37,7 @@ out_fobj = sys.stdout
 
 def out_open(filename):
     global out_filename, out_fobj
-    out_filename = filename
+    out_filename = PurePath(filename).as_posix()
     out_fobj = open(filename, 'wt')
 
 def out(*lines, **kwargs):
@@ -51,6 +52,9 @@ def out(*lines, **kwargs):
     added with the output filename.
     """
     global out_lineno
+    # Avoid C escape sequences in #line paths from Windows relpath().
+    if 'event_filename' in kwargs:
+        kwargs['event_filename'] = PurePath(kwargs['event_filename']).as_posix()
     output = []
     for l in lines:
         kwargs['out_lineno'] = out_lineno

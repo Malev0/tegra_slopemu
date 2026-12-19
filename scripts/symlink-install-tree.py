@@ -14,7 +14,11 @@ def destdir_join(d1: str, d2: str) -> str:
     return str(PurePath(d1, *PurePath(d2).parts[1:]))
 
 introspect = os.environ.get('MESONINTROSPECT')
-out = subprocess.run([*introspect.split(' '), '--installed'],
+# On Windows Meson quotes the executable path in MESONINTROSPECT.
+# Use the active build environment so spaces and backslashes survive.
+command = ([sys.executable, '-m', 'mesonbuild.mesonmain', 'introspect']
+           if os.name == 'nt' else introspect.split(' '))
+out = subprocess.run([*command, '--installed'],
                      stdout=subprocess.PIPE, check=True).stdout
 windows_no_symlinks = False
 for source, dest in json.loads(out).items():

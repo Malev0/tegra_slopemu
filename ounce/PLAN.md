@@ -135,13 +135,22 @@ Use only trusted inputs because the emulator enables native semihosting.
 
 ## Next steps, in order
 
-1. Trace vi2.autogen after it registers cec-mgr. Normal and diagnostic boots
-   both hit ESR 0x92000005, FAR 0x38 just after clkrst deasserts 0x400005cb.
-   Capture the faulting registers and module-relative PC, then identify the
-   missing display object or mapping. Check for vi2:v and gsv:s4 afterwards.
-2. Investigate audio and PCV breaks (result zero on the normal run), the
-   PGL request rejected by Loader (0x3480b) and gc's unsupported SPL command
-   2002 (0x25a0b). Programs ending d659 and d65f remain absent from the dump.
+1. Fix the display DMA mapping. The virt NVDisplay register bank reports
+   two heads and two outputs at 0x13800074 (provisional). This avoids the
+   previous null dereference in vi2.autogen cleanup at main+0x26e5f4.
+   The driver now reaches the per-head register writes. Its lookup of the
+   28 MiB IO aperture at 0x60000000 succeeds, but SVC 0x59 at main+0x598
+   returns 0xd401 (InvalidCurrentMemory). Trace the heap-only checks in
+   KDeviceAddressSpace::Map and Unmap and the physical backing for that
+   aperture. Keep DMA scoped to permitted ranges. Check vi2:v and gsv:s4.
+2. Investigate audio 0xc9c99 after successful ADSP vector readback at
+   0x0a740700, PCV's zero-result break, gc's unsupported SPL command 2002
+   (0x25a0b) and erpt 0x177202. PGL now gets successful Loader replies
+   using a type-A argument buffer. The latest normal boot logged 75 starts,
+   including repeat creport launches. This is not a count of live services.
+   The BH1730FVC model provides fixed lighting in polling mode. Interrupts,
+   manual integration and physical calibration remain untested.
+   Programs ending d659 and d65f remain absent from the dump.
    The diagnostic KIP occupies fatal:u, so use a normal boot to verify fatal.
 3. Test GPU unlock, fragmented mappings, competing locks and process teardown
    independently. The observed boot path exercises setting the attribute and

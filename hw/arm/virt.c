@@ -1034,7 +1034,7 @@ static void create_t239_i2c(const VirtMachineState *vms)
         { 0x03180000, 0x1b, { 0 } },                /* USB-C controller (ucsi_ccg), below */
         { 0x03190000, 0x1c, { 0x6b } },             /* MAX77986 charger */
         { 0x031b0000, 0x1e, { 0 } },
-        { 0x031c0000, 0x1f, { 0x4c, 0x29, 0x1a } }, /* TMP451, BH1730FVC, ALC5658 */
+        { 0x031c0000, 0x1f, { 0x4c, 0x1a } }, /* TMP451, ALC5658 */
         { 0x0c250000, 0x20, { 0x36 } },             /* MAX17050 fuel gauge */
         { 0x031e0000, 0x21, { 0 } },                /* disabled */
         /* BPMP-owned bus (nintendo,driver = "bpmpmrq"): the CPU reaches it only */
@@ -1052,6 +1052,9 @@ static void create_t239_i2c(const VirtMachineState *vms)
                            qdev_get_gpio_in(vms->gic, controllers[i].spi));
         for (size_t j = 0; j < ARRAY_SIZE(controllers[i].devices) && controllers[i].devices[j]; j++) {
             i2c_slave_create_simple(tegra_i2c_get_bus(dev), "dummyi2c", controllers[i].devices[j]);
+        }
+        if (controllers[i].base == 0x031c0000) {
+            i2c_slave_create_simple(tegra_i2c_get_bus(dev), "bh1730fvc", 0x29);
         }
         if (controllers[i].base == 0x03180000) {
             /* Cypress CCG6; its interrupt is AON pad 0x28 (device code 0x40000cb). */
@@ -2224,15 +2227,27 @@ static void create_t239_misc(void)
      * is not modelled yet.
      */
     static const uint32_t host1x_common_init[] = { 0x48ec, 0x3 };
+    /*
+     * The display driver sizes its per-head tables from bits 3:0 and
+     * 11:8 of 0x610074 (offset 0x74 in the T239 aperture). Zero leaves
+     * the tables unallocated. Two heads and outputs are provisional.
+     */
+    static const uint32_t nvdisplay_init[] = { 0x74, 0x202 };
 
     int i;
 
+    /* ADSP boot vectors at +0x700 are written and read back before DSP start. */
+    create_t239_regs("t239-adsp", 0x0a740000, 0x1000, 0);
     /* Tachometer: TACH0 period field (bits 19:0) of a fan spinning at a steady rate. */
     create_t239_regs("t239-tach", 0x039c0000, 0x10000, 0x00002000);
     /* ptm.prod's io range 0x0d280000+0x2000, read periodically in strides of 0xc: not identified yet. */
     create_t239_regs("t239-ptm-0d28", 0x0d280000, 0x2000, 0);
     create_t239_regs_init("t239-host1x-common", 0x13e00000, 0x10000,
                           host1x_common_init, ARRAY_SIZE(host1x_common_init));
+    create_t239_regs_init("t239-nvdisplay", 0x13800000, 0xf0000,
+                          nvdisplay_init, ARRAY_SIZE(nvdisplay_init));
+    /* Host1x syncpoint apertures. Counters start idle at zero. */
+    create_t239_regs("t239-host1x-13e4", 0x13e40000, 0x10000, 0);
     /* vi2.autogen's io range in the host1x aperture, polled at 0x8000-0x8700. */
     create_t239_regs("t239-host1x-13e9", 0x13e90000, 0xb000, 0);
     for (i = 0; i < 8; i++) {
