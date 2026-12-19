@@ -46,6 +46,8 @@ typedef struct TegraI2CState {
     I2CBus *bus;
     MemoryRegion iomem;
     bool is_dvc;
+    bool t239;
+    uint32_t mst_fifo_control;
     uint32_t dvc_ctrl[3];
     uint32_t dvc_status;
     uint32_t config;

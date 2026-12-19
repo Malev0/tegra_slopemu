@@ -84,6 +84,8 @@
 #include "hw/virtio/virtio-iommu.h"
 #include "hw/char/pl011.h"
 #include "hw/misc/unimp.h"
+#include "hw/i2c/i2c.h"
+#include "tegra2/apb/i2c/i2c.h"
 #include "qemu/guest-random.h"
 
 static GlobalProperty arm_virt_compat[] = {
@@ -971,6 +973,43 @@ static void create_uart(const VirtMachineState *vms, int uart,
     }
 
     g_free(nodename);
+}
+
+/*
+ * T239 I2C controllers and the devices on them, from the console's device
+ * tree. The bus at 0x031a0000 (PMICs, RTC) is reached only through the BPMP
+ * and so is served by the bpmpmr:i service, not modelled here. The devices are
+ * register banks that acknowledge every access; none has a behavioural model
+ * yet.
+ */
+static void create_t239_i2c(const VirtMachineState *vms)
+{
+    static const struct {
+        hwaddr base;
+        int spi;
+        uint8_t devices[4];
+    } controllers[] = {
+        { 0x03160000, 0x19, { 0 } },                /* disabled */
+        { 0x0c240000, 0x1a, { 0x51, 0x50 } },       /* extcon */
+        { 0x03180000, 0x1b, { 0x08 } },             /* USB-C controller (ucsi_ccg) */
+        { 0x03190000, 0x1c, { 0x6b } },             /* MAX77986 charger */
+        { 0x031b0000, 0x1e, { 0 } },
+        { 0x031c0000, 0x1f, { 0x4c, 0x29, 0x1a } }, /* TMP451, BH1730FVC, ALC5658 */
+        { 0x0c250000, 0x20, { 0x36 } },             /* MAX17050 fuel gauge */
+        { 0x031e0000, 0x21, { 0 } },                /* disabled */
+    };
+
+    for (size_t i = 0; i < ARRAY_SIZE(controllers); i++) {
+        DeviceState *dev = qdev_new(TYPE_TEGRA_I2C);
+        qdev_prop_set_bit(dev, "t239", true);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, controllers[i].base);
+        sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                           qdev_get_gpio_in(vms->gic, controllers[i].spi));
+        for (size_t j = 0; j < ARRAY_SIZE(controllers[i].devices) && controllers[i].devices[j]; j++) {
+            i2c_slave_create_simple(tegra_i2c_get_bus(dev), "dummyi2c", controllers[i].devices[j]);
+        }
+    }
 }
 
 static void create_rtc(const VirtMachineState *vms)
@@ -2440,6 +2479,7 @@ static void machvirt_init(MachineState *machine)
          * with "-d unimp". virt's GIC and UART stay mapped above it.
          */
         create_unimplemented_device("t239-mmio", 0, VIRT_T239_DRAM_BASE);
+        create_t239_i2c(vms);
     }
 
     if (machine->nvdimms_state->is_enabled) {

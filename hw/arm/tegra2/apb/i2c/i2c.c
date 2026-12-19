@@ -106,6 +106,17 @@ do { qemu_log_mask(LOG_GUEST_ERROR, "tegra_i2c: " fmt , ## __VA_ARGS__); } while
 #define I2C_HEADER_SLAVE_ADDR_SHIFT             1
 
 
+/* The Tegra X1 register set, also used by later SoCs (T239 sets the "t239" property). */
+#define TEGRA_I2C_X1_OR_LATER(s) (tegra_board >= TEGRAX1_BOARD || (s)->t239)
+
+/* T194 and later (T239): the FIFO is controlled through MST_FIFO_CONTROL/STATUS. */
+#define I2C_MST_FIFO_CONTROL                    0x0b4
+#define I2C_MST_FIFO_CONTROL_RX_FLUSH           (1<<0)
+#define I2C_MST_FIFO_CONTROL_TX_FLUSH           (1<<1)
+#define I2C_MST_FIFO_STATUS                     0x0b8
+#define I2C_MST_FIFO_STATUS_TX_SHIFT            16
+#define I2C_MST_FIFO_DEPTH_WORDS                8
+
 static void tegra_i2c_update(TegraI2CState *s, uint32_t it_bit,
                              uint32_t value)
 {
@@ -179,7 +190,7 @@ static void tegra_i2c_xfer_packet(TegraI2CState *s, uint32_t value)
         break;
     case I2C_HEADER1:
         s->payload_size = (value & 0xFF) + 1;
-        if (tegra_board >= TEGRAX1_BOARD) s->payload_size = (value & 0xFFF) + 1;
+        if (TEGRA_I2C_X1_OR_LATER(s)) s->payload_size = (value & 0xFFF) + 1;
         s->payload_transfered = 0;
         s->state = I2C_HEADER_SPECIFIC;
         break;
@@ -270,10 +281,10 @@ static uint64_t tegra_i2c_read(void *opaque, hwaddr offset, unsigned size)
     case 0x30 /* I2C_SL_ADDR2 */:
         return s->sl_addr2;
     case 0x34 /* I2C_I2C_TLOW_SEXT */:
-        if (tegra_board >= TEGRAX1_BOARD) return s->tlow_sext;
+        if (TEGRA_I2C_X1_OR_LATER(s)) return s->tlow_sext;
         break;
     case 0x3c /* I2C_I2C_SL_DELAY_COUNT */:
-        if (tegra_board >= TEGRAX1_BOARD) return s->sl_delay_count;
+        if (TEGRA_I2C_X1_OR_LATER(s)) return s->sl_delay_count;
         break;
     case 0x50 /* I2C_TX_FIFO */:
         return 0;
@@ -307,19 +318,26 @@ static uint64_t tegra_i2c_read(void *opaque, hwaddr offset, unsigned size)
     case 0x6c /* I2C_CLK_DIVISOR */:
         return s->clk_divisor;
     case 0x70: /* I2C_I2C_INTERRUPT_SOURCE_REGISTER */
-        if (tegra_board >= TEGRAX1_BOARD) return s->int_status & s->int_mask;
+        if (TEGRA_I2C_X1_OR_LATER(s)) return s->int_status & s->int_mask;
         break;
     case 0x84 /* I2C_I2C_BUS_CLEAR_CONFIG */:
-        if (tegra_board >= TEGRAX1_BOARD) return s->bus_clear_config;
+        if (TEGRA_I2C_X1_OR_LATER(s)) return s->bus_clear_config;
         break;
     case 0x88 /* I2C_BUS_CLEAR_STATUS */:
-        if (tegra_board >= TEGRAX1_BOARD) return s->bus_clear_status;
+        if (TEGRA_I2C_X1_OR_LATER(s)) return s->bus_clear_status;
         break;
     case 0x8c /* I2C_I2C_CONFIG_LOAD */:
-        if (tegra_board >= TEGRAX1_BOARD) return s->config_load;
+        if (TEGRA_I2C_X1_OR_LATER(s)) return s->config_load;
+        break;
+    case I2C_MST_FIFO_CONTROL:
+        if (s->t239) return s->mst_fifo_control;
+        break;
+    case I2C_MST_FIFO_STATUS:
+        /* RX words available in [7:0], free TX slots in [23:16]: transfers complete immediately. */
+        if (s->t239) return ((s->rx_len + 3) / 4) | (I2C_MST_FIFO_DEPTH_WORDS << I2C_MST_FIFO_STATUS_TX_SHIFT);
         break;
     case 0x94 ... 0xa0 /* I2C_I2C_INTERFACE_TIMING_0_0 - I2C_I2C_HS_INTERFACE_TIMING_1_0 */:
-        if (tegra_board >= TEGRAX1_BOARD) return s->regs[(offset - 0x94)>>2];
+        if (TEGRA_I2C_X1_OR_LATER(s)) return s->regs[(offset - 0x94)>>2];
         break;
     default:
         qemu_log_mask(LOG_UNIMP, "tegra_i2c_read: Bad offset 0x%" PRIx64 "\n", offset);
@@ -428,7 +446,7 @@ static void tegra_i2c_write(void *opaque, hwaddr offset,
         qemu_log_mask(LOG_GUEST_ERROR, "tegra_i2c_write: I2C_STATUS is read only\n");
         break;
     case 0x20 /* I2C_SL_CNFG */:
-        if (tegra_board < TEGRAX1_BOARD) value &= 0x7;
+        if (!TEGRA_I2C_X1_OR_LATER(s)) value &= 0x7;
         if (value & (1<<3)) {
             qemu_log_mask(LOG_UNIMP, "tegra_i2c_write: I2C_SL_CNFG ENABLE_SL=1, slave-mode is not implemented.\n");
         }
@@ -441,10 +459,10 @@ static void tegra_i2c_write(void *opaque, hwaddr offset,
         s->sl_addr2 = value;
         break;
     case 0x34 /* I2C_I2C_TLOW_SEXT */:
-        if (tegra_board >= TEGRAX1_BOARD) s->tlow_sext = value;
+        if (TEGRA_I2C_X1_OR_LATER(s)) s->tlow_sext = value;
         break;
     case 0x3c /* I2C_I2C_SL_DELAY_COUNT */:
-        if (tegra_board >= TEGRAX1_BOARD) s->sl_delay_count = value;
+        if (TEGRA_I2C_X1_OR_LATER(s)) s->sl_delay_count = value;
         break;
     case 0x50 /* I2C_TX_FIFO */:
         if (s->config & I2C_CNFG_PACKET_MODE_EN) {
@@ -473,7 +491,7 @@ static void tegra_i2c_write(void *opaque, hwaddr offset,
         qemu_log_mask(LOG_GUEST_ERROR, "tegra_i2c_write: I2C_FIFO_STATUS is read only\n");
         break;
     case 0x64 /* I2C_INT_MASK */:
-        if (tegra_board < TEGRAX1_BOARD) value &= 0x7f;
+        if (!TEGRA_I2C_X1_OR_LATER(s)) value &= 0x7f;
         s->int_mask = value;
         tegra_i2c_update(s, 0, 0);
         break;
@@ -485,10 +503,10 @@ static void tegra_i2c_write(void *opaque, hwaddr offset,
         s->clk_divisor = value;
         break;
     case 0x74: /* I2C_I2C_INTERRUPT_SET_REGISTER */
-        if (tegra_board >= TEGRAX1_BOARD) s->int_status |= value;
+        if (TEGRA_I2C_X1_OR_LATER(s)) s->int_status |= value;
         break;
     case 0x84 /* I2C_I2C_BUS_CLEAR_CONFIG */:
-        if (tegra_board >= TEGRAX1_BOARD) {
+        if (TEGRA_I2C_X1_OR_LATER(s)) {
             if (value & BIT(0)) { // BC_ENABLE, bus clear operation
                 value &= ~BIT(0);
                 tegra_i2c_update(s, I2C_INT_BUS_CLEAR_DONE, 1);
@@ -500,13 +518,28 @@ static void tegra_i2c_write(void *opaque, hwaddr offset,
         qemu_log_mask(LOG_GUEST_ERROR, "tegra_i2c_write: I2C_BUS_CLEAR_STATUS is read only\n");
         break;
     case 0x8c /* I2C_I2C_CONFIG_LOAD */:
-        if (tegra_board >= TEGRAX1_BOARD) {
+        if (TEGRA_I2C_X1_OR_LATER(s)) {
             value &= ~0x7;
             s->config_load = value;
         }
         break;
+    case I2C_MST_FIFO_CONTROL:
+        if (s->t239) {
+            if (value & I2C_MST_FIFO_CONTROL_TX_FLUSH) {
+                s->state = I2C_HEADER0;
+                tegra_i2c_update(s, I2C_INT_TX_FIFO_OVERFLOW, 0);
+            }
+            if (value & I2C_MST_FIFO_CONTROL_RX_FLUSH) {
+                s->rx_len = 0;
+                s->rx_ptr = 0;
+                tegra_i2c_update(s, I2C_INT_RX_FIFO_UNDERFLOW, 0);
+            }
+            /* Flushes complete at once, so the flush bits read back clear. */
+            s->mst_fifo_control = value & ~(I2C_MST_FIFO_CONTROL_RX_FLUSH | I2C_MST_FIFO_CONTROL_TX_FLUSH);
+        }
+        break;
     case 0x94 ... 0xa0 /* I2C_I2C_INTERFACE_TIMING_0_0 - I2C_I2C_HS_INTERFACE_TIMING_1_0 */:
-        if (tegra_board >= TEGRAX1_BOARD) s->regs[(offset - 0x94)>>2] = value;
+        if (TEGRA_I2C_X1_OR_LATER(s)) s->regs[(offset - 0x94)>>2] = value;
         break;
     default:
         qemu_log_mask(LOG_UNIMP, "tegra_i2c_write: Bad offset 0x%" PRIx64 "\n", offset);
@@ -557,6 +590,7 @@ static void tegra_i2c_reset(DeviceState *dev)
     s->int_mask = 0;
     s->int_status = 0;
     s->clk_divisor = 0;
+    s->mst_fifo_control = 0;
     s->bus_clear_config = 0x00090004;
     s->bus_clear_status = 0;
     s->config_load = 0;
@@ -565,7 +599,7 @@ static void tegra_i2c_reset(DeviceState *dev)
     s->regs[0x8>>2] = 0x00000308; // I2C_I2C_HS_INTERFACE_TIMING_0_0
     s->regs[0xC>>2] = 0x000B0B0B; // I2C_I2C_HS_INTERFACE_TIMING_1_0
 
-    if (tegra_board >= TEGRAX1_BOARD) {
+    if (TEGRA_I2C_X1_OR_LATER(s)) {
         s->sl_config = 0x00000004;
         s->clk_divisor = 0x00190001;
     }
@@ -621,6 +655,7 @@ static const VMStateDescription tegra_i2c_vmstate = {
 
 static Property tegra_i2c_props[] = {
     DEFINE_PROP_BOOL("is_dvc", TegraI2CState, is_dvc, false),
+    DEFINE_PROP_BOOL("t239", TegraI2CState, t239, false),
     DEFINE_PROP_END_OF_LIST()
 };
 

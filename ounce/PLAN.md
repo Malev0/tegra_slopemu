@@ -48,19 +48,38 @@ normal boot launched stock boot2, PCV, PSC, Bus, Settings, USB and HTC.
 - With PAuth enabled at EL2 (HCR_EL2.API/APK, in the kernel and in QEMU's PSCI
   CPU start), boot2 launches the whole system: 52 processes, including am, ns,
   account, audio, es, fatal and the GPU services (gsvm, gsv1/3/4).
-- Known failures at this point:
-  - Deadlock between pcv and Bus, found with the thread/handle dump: pcv's
-    only thread waits on an i2c request to Bus; Bus's server threads wait for
-    its init, which waits in sm for clkrst. On Switch 2, pcv hosts only bpc,
-    rtc and rgltr. **No dumped module hosts clkrst or bpmpmr:i/m/u** (BPMP
-    mailbox): they belong to a boot-package module we don't have, like FS and
-    dt. clkrst is used by 13 modules (Bus, audio, host1x, nvservices, vi2, ...).
-    Other services nobody in the dump hosts: csrng (spl hosts it on Switch 1),
-    bsdcfg, ethd:nd, nettc:*, htc*, banana.
-  - pcie: fatal 0xc06 after registering pcie and pcie:log.
-  - nvservices (0x19): the loader rejects its NPDM (0x809, InvalidMeta).
-  - nvkernel: fatal 0x1003. glue: fatal 0x7d402. fatal: 0x815.
+- bpmpmr (`stratosphere/bpmpmr_ounce`, program ID 0x0400000000000011, provisional)
+  serves clkrst (the Switch 1 IClkrstManager/IClkrstSession layout, which Bus's
+  proxies match), bpmpmr:i (PMIC and RTC I2C through the BPMP; reads return
+  zeros so far) and placeholders for bpmpmr:m/u that log every command. This
+  broke the pcv/Bus deadlock (Bus was waiting for clkrst): Bus registers gpio,
+  pinmux, i2c, uart, pwm, spi and pcv registers rgltr.
+- QEMU's Tegra I2C model (`hw/arm/tegra2/apb/i2c`) gained a `t239` mode with the
+  MST_FIFO registers. The T239 machine has the eight MMIO I2C controllers from
+  the device tree, with register-bank devices at every device-tree address. The
+  BPMP-only bus (0x031a0000) is served by bpmpmr:i instead.
+- dt: FindCompatibleNode takes a *list* of compatible strings and returns the
+  index of the one that matched (Bus uses it to tell the main GPIO controller
+  from the always-on one). Command 1 is GetNodeByPhandle (usb.gen2).
+- FS serves the CalibrationBinary (PRODINFO) BIS partition from
+  `ounce\dtb\CalibrationBinary.bin`, copied from the NAND dump (gitignored); it
+  is readable as dumped (CAL0). Settings needs it for set:cal (ptm).
+- `tools\build-data-romfs.ps1` packs every system data title in the dump (80);
+  glue needs 0x040000000000080e (time zones).
+- 61 processes run. Known failures:
+  - usb.gen2: fatal 0x58486 after polling its USB-C PD controller (Cypress
+    CYPD6228, I2C 0x08, HPI with 16-bit registers: 8 bytes at 0x0020, DEVICE_MODE
+    at 0x0000, then the response register 0x007E three times). Needs a CCG model.
+    eth, omm and ptm wait on usb:hs, usb:dock and usb:pm.
+  - glue (time:u, ectx, bgtc): fatal 0x322bf. ssl, account, capsrv, sdb, erpt,
+    sdcard and npns wait on it; nifm, nim, es and ns wait behind ssl.
+  - host1x: Break with result 0. vi2, tsec and camera wait on host1x/syncpt;
+    gsv1/3/4 on vi2:v.
+  - nvkernel: fatal 0x1003 (os OutOfMemory). nvservices (0x19): the loader
+    rejects its NPDM (0x809, InvalidMeta); am waits for nvdrv:s.
+  - pcie: fatal 0xc06 (dd OutOfResource) after registering pcie and pcie:log.
   - Programs 0x...d659 and 0x...d65f are not in the dump (0x7d402).
+  - gc waits for spl:gc, which our spl does not register.
 - Debug PM logs failed launches and Mesosphère logs four-byte panic results.
   An opt-in fatal:u logger captured Settings' error during bring-up. The normal
   KIP leaves fatal:u available for the firmware.
@@ -152,7 +171,8 @@ Use only trusted inputs because the emulator enables native semihosting.
    - Bus requests register ranges with command 18 after a match. It sends
      two output buffers and six u32 words in the order count, node,
      address width, size width, register index and flags.
-2. **Reimplement clkrst and bpmpmr.** Work out their command layouts from
+2. **Reimplement clkrst and bpmpmr.** Done for the commands Bus uses (see the
+   status above). Work out their command layouts from
    the clients (Bus, pcie, host1x, ptm, usb), as for dt, and serve them from a
    new boot module. Clocks and resets on T239 go through the BPMP, so bpmpmr is
    likely the transport and clkrst a client of it. Known so far:
@@ -168,10 +188,10 @@ Use only trusted inputs because the emulator enables native semihosting.
      SwitchBrew notes that on Switch 2 GetPossibleClockRates returns only the
      minimum and maximum rate. Session layouts still need confirming from the
      clients' code.
-3. **Model the T239 devices the firmware waits on.** The address map is done
-   (see above). Next is the I2C controller and the PMIC behind it, so pcv can
-   register clkrst; then clocks, GPIO and RTC, in the order the firmware asks for
-   them. The unimplemented-device log shows each register access. The Switch 2
+3. **Model the T239 devices the firmware waits on.** The address map and the
+   I2C controllers are done (see above). Next are the devices behind them that
+   the firmware checks (USB-C PD controller, PMIC, fuel gauge), then GPIO and
+   RTC, in the order the firmware asks for them. The unimplemented-device log shows each register access. The Switch 2
    device names, io pool extents and DRAM carveout layout are still provisional;
    the debug kernel logs AttachDeviceAddressSpace and CreateIoPool/CreateIoRegion.
 4. **Trace the next boot2 wave.** Verify service readiness for the remaining
@@ -197,6 +217,13 @@ shell has no `python`:
     cd <workspace>/Ozone/mesosphere && make -j8 qemu_virt_a57_debug
     python build_mesosphere.py kernel_ldr/out/qemu_virt_arm64_armv8a/debug/kernel_ldr.bin \
       kernel/out/qemu_virt_arm64_armv8a/debug/kernel.bin out/qemu_virt_arm64_armv8a/debug/mesosphere.bin
+
+### Diagnostics
+
+- `ounce\pack-image.ps1` packs the kernel with the KIPs (`-Boot fatal_log` for
+  the diagnostic boot module) and prints the image path for the launcher.
+- The debug kernel can log IPC requests and replies between chosen processes
+  (`TracedPairs` in `kern_k_server_session.cpp`), as raw message words.
 
 ### Optional early fatal report logging
 
