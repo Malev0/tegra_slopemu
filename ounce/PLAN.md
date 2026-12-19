@@ -49,8 +49,14 @@ normal boot launched stock boot2, PCV, PSC, Bus, Settings, USB and HTC.
   CPU start), boot2 launches the whole system: 52 processes, including am, ns,
   account, audio, es, fatal and the GPU services (gsvm, gsv1/3/4).
 - Known failures at this point:
-  - pcv gets i2c but never registers clkrst (it talks to the PMIC through Bus's
-    I2C, which has no controller model yet). Bus and host1x wait for clkrst.
+  - Deadlock between pcv and Bus, found with the thread/handle dump: pcv's
+    only thread waits on an i2c request to Bus; Bus's server threads wait for
+    its init, which waits in sm for clkrst. On Switch 2, pcv hosts only bpc,
+    rtc and rgltr. **No dumped module hosts clkrst or bpmpmr:i/m/u** (BPMP
+    mailbox): they belong to a boot-package module we don't have, like FS and
+    dt. clkrst is used by 13 modules (Bus, audio, host1x, nvservices, vi2, ...).
+    Other services nobody in the dump hosts: csrng (spl hosts it on Switch 1),
+    bsdcfg, ethd:nd, nettc:*, htc*, banana.
   - pcie: fatal 0xc06 after registering pcie and pcie:log.
   - nvservices (0x19): the loader rejects its NPDM (0x809, InvalidMeta).
   - nvkernel: fatal 0x1003. glue: fatal 0x7d402. fatal: 0x815.
@@ -146,16 +152,20 @@ Use only trusted inputs because the emulator enables native semihosting.
    - Bus requests register ranges with command 18 after a match. It sends
      two output buffers and six u32 words in the order count, node,
      address width, size width, register index and flags.
-2. **Model the T239 devices the firmware waits on.** The address map is done
+2. **Reimplement clkrst and bpmpmr.** Work out their command layouts from
+   the clients (Bus, pcie, host1x, ptm, usb), as for dt, and serve them from a
+   new boot module. Clocks and resets on T239 go through the BPMP, so bpmpmr is
+   likely the transport and clkrst a client of it.
+3. **Model the T239 devices the firmware waits on.** The address map is done
    (see above). Next is the I2C controller and the PMIC behind it, so pcv can
    register clkrst; then clocks, GPIO and RTC, in the order the firmware asks for
    them. The unimplemented-device log shows each register access. The Switch 2
    device names, io pool extents and DRAM carveout layout are still provisional;
    the debug kernel logs AttachDeviceAddressSpace and CreateIoPool/CreateIoRegion.
-3. **Trace the next boot2 wave.** Verify service readiness for the remaining
+4. **Trace the next boot2 wave.** Verify service readiness for the remaining
    boot modules. Use boot logs and the fatal reporter to identify failures.
    Validate the savedata and ROMFS operations that the newly launched modules use.
-4. **Complete the Ounce kernel and graphics path.** Move toward the T239 CPU,
+5. **Complete the Ounce kernel and graphics path.** Move toward the T239 CPU,
    memory and interrupt topology, implement the documented GPU memory behavior,
    and bring up host1x, the display stack and rendering. Validate a homebrew
    program and the firmware UI before declaring the emulator working.
@@ -192,4 +202,9 @@ settings plus these make overrides. APP_JSON must be an absolute MSYS path.
     APP_JSON=<absolute-msys-path-to-diagnostic-descriptor>
 
 Substitute the diagnostic KIP for boot_ounce when packing a separate debug image.
+The diagnostic KIP also asks the debug kernel (svcKernelDebug, 0x3C in the
+descriptor) for every thread's state and call stack, then every handle table
+and port, shortly after boot. A thread blocked in svcSendSyncRequest shows its
+session handle in X0; the handle dump names the process holding the server end
+and whether any of its threads is receiving.
 Keep the normal boot KIP for testing firmware ownership of fatal:u.
