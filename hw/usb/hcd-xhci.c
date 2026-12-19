@@ -2114,8 +2114,8 @@ static TRBCCode xhci_address_slot(XHCIState *xhci, unsigned int slotid,
         return CC_TRB_ERROR;
     }
 
-    xhci_dma_read_u32s(xhci, ictx+32, slot_ctx, sizeof(slot_ctx));
-    xhci_dma_read_u32s(xhci, ictx+64, ep0_ctx, sizeof(ep0_ctx));
+    xhci_dma_read_u32s(xhci, ictx + XHCI_CTX(xhci), slot_ctx, sizeof(slot_ctx));
+    xhci_dma_read_u32s(xhci, ictx + 2 * XHCI_CTX(xhci), ep0_ctx, sizeof(ep0_ctx));
 
     DPRINTF("xhci: input slot context: %08x %08x %08x %08x\n",
             slot_ctx[0], slot_ctx[1], slot_ctx[2], slot_ctx[3]);
@@ -2173,7 +2173,7 @@ static TRBCCode xhci_address_slot(XHCIState *xhci, unsigned int slotid,
         usb_packet_cleanup(&p);
     }
 
-    res = xhci_enable_ep(xhci, slotid, 1, octx+32, ep0_ctx);
+    res = xhci_enable_ep(xhci, slotid, 1, octx + XHCI_CTX(xhci), ep0_ctx);
 
     DPRINTF("xhci: output slot context: %08x %08x %08x %08x\n",
             slot_ctx[0], slot_ctx[1], slot_ctx[2], slot_ctx[3]);
@@ -2181,7 +2181,7 @@ static TRBCCode xhci_address_slot(XHCIState *xhci, unsigned int slotid,
             ep0_ctx[0], ep0_ctx[1], ep0_ctx[2], ep0_ctx[3], ep0_ctx[4]);
 
     xhci_dma_write_u32s(xhci, octx, slot_ctx, sizeof(slot_ctx));
-    xhci_dma_write_u32s(xhci, octx+32, ep0_ctx, sizeof(ep0_ctx));
+    xhci_dma_write_u32s(xhci, octx + XHCI_CTX(xhci), ep0_ctx, sizeof(ep0_ctx));
 
     xhci->slots[slotid-1].addressed = 1;
     return res;
@@ -2233,7 +2233,7 @@ static TRBCCode xhci_configure_slot(XHCIState *xhci, unsigned int slotid,
         return CC_TRB_ERROR;
     }
 
-    xhci_dma_read_u32s(xhci, ictx+32, islot_ctx, sizeof(islot_ctx));
+    xhci_dma_read_u32s(xhci, ictx + XHCI_CTX(xhci), islot_ctx, sizeof(islot_ctx));
     xhci_dma_read_u32s(xhci, octx, slot_ctx, sizeof(slot_ctx));
 
     if (SLOT_STATE(slot_ctx[3]) < SLOT_ADDRESSED) {
@@ -2248,19 +2248,19 @@ static TRBCCode xhci_configure_slot(XHCIState *xhci, unsigned int slotid,
             xhci_disable_ep(xhci, slotid, i);
         }
         if (ictl_ctx[1] & (1<<i)) {
-            xhci_dma_read_u32s(xhci, ictx+32+(32*i), ep_ctx, sizeof(ep_ctx));
+            xhci_dma_read_u32s(xhci, ictx + XHCI_CTX(xhci) * (i + 1), ep_ctx, sizeof(ep_ctx));
             DPRINTF("xhci: input ep%d.%d context: %08x %08x %08x %08x %08x\n",
                     i/2, i%2, ep_ctx[0], ep_ctx[1], ep_ctx[2],
                     ep_ctx[3], ep_ctx[4]);
             xhci_disable_ep(xhci, slotid, i);
-            res = xhci_enable_ep(xhci, slotid, i, octx+(32*i), ep_ctx);
+            res = xhci_enable_ep(xhci, slotid, i, octx + XHCI_CTX(xhci) * i, ep_ctx);
             if (res != CC_SUCCESS) {
                 return res;
             }
             DPRINTF("xhci: output ep%d.%d context: %08x %08x %08x %08x %08x\n",
                     i/2, i%2, ep_ctx[0], ep_ctx[1], ep_ctx[2],
                     ep_ctx[3], ep_ctx[4]);
-            xhci_dma_write_u32s(xhci, octx+(32*i), ep_ctx, sizeof(ep_ctx));
+            xhci_dma_write_u32s(xhci, octx + XHCI_CTX(xhci) * i, ep_ctx, sizeof(ep_ctx));
         }
     }
 
@@ -2316,7 +2316,7 @@ static TRBCCode xhci_evaluate_slot(XHCIState *xhci, unsigned int slotid,
     }
 
     if (ictl_ctx[1] & 0x1) {
-        xhci_dma_read_u32s(xhci, ictx+32, islot_ctx, sizeof(islot_ctx));
+        xhci_dma_read_u32s(xhci, ictx + XHCI_CTX(xhci), islot_ctx, sizeof(islot_ctx));
 
         DPRINTF("xhci: input slot context: %08x %08x %08x %08x\n",
                 islot_ctx[0], islot_ctx[1], islot_ctx[2], islot_ctx[3]);
@@ -2336,13 +2336,13 @@ static TRBCCode xhci_evaluate_slot(XHCIState *xhci, unsigned int slotid,
     }
 
     if (ictl_ctx[1] & 0x2) {
-        xhci_dma_read_u32s(xhci, ictx+64, iep0_ctx, sizeof(iep0_ctx));
+        xhci_dma_read_u32s(xhci, ictx + 2 * XHCI_CTX(xhci), iep0_ctx, sizeof(iep0_ctx));
 
         DPRINTF("xhci: input ep0 context: %08x %08x %08x %08x %08x\n",
                 iep0_ctx[0], iep0_ctx[1], iep0_ctx[2],
                 iep0_ctx[3], iep0_ctx[4]);
 
-        xhci_dma_read_u32s(xhci, octx+32, ep0_ctx, sizeof(ep0_ctx));
+        xhci_dma_read_u32s(xhci, octx + XHCI_CTX(xhci), ep0_ctx, sizeof(ep0_ctx));
 
         ep0_ctx[1] &= ~0xFFFF0000; /* max packet size*/
         ep0_ctx[1] |= iep0_ctx[1] & 0xFFFF0000;
@@ -2350,7 +2350,7 @@ static TRBCCode xhci_evaluate_slot(XHCIState *xhci, unsigned int slotid,
         DPRINTF("xhci: output ep0 context: %08x %08x %08x %08x %08x\n",
                 ep0_ctx[0], ep0_ctx[1], ep0_ctx[2], ep0_ctx[3], ep0_ctx[4]);
 
-        xhci_dma_write_u32s(xhci, octx+32, ep0_ctx, sizeof(ep0_ctx));
+        xhci_dma_write_u32s(xhci, octx + XHCI_CTX(xhci), ep0_ctx, sizeof(ep0_ctx));
     }
 
     return CC_SUCCESS;
@@ -2730,9 +2730,8 @@ static void xhci_reset(DeviceState *dev)
     xhci_mfwrap_update(xhci);
 }
 
-static uint64_t xhci_cap_read(void *ptr, hwaddr reg, unsigned size)
+static uint32_t xhci_cap_read_dword(XHCIState *xhci, hwaddr reg)
 {
-    XHCIState *xhci = ptr;
     uint32_t ret;
 
     switch (reg) {
@@ -2754,6 +2753,9 @@ static uint64_t xhci_cap_read(void *ptr, hwaddr reg, unsigned size)
             ret = 0x00080000 | (xhci->max_pstreams_mask << 12);
         } else {
             ret = 0x00080001 | (xhci->max_pstreams_mask << 12);
+        }
+        if (xhci->csz) {
+            ret |= 1 << 2; /* CSZ: 64-byte contexts */
         }
         break;
     case 0x14: /* DBOFF */
@@ -2795,6 +2797,17 @@ static uint64_t xhci_cap_read(void *ptr, hwaddr reg, unsigned size)
 
     trace_usb_xhci_cap_read(reg, ret);
     return ret;
+}
+
+/*
+ * The capability registers are read a byte at a time by some drivers
+ * (the Switch 2's usb.gen2 walks the extended capabilities that way).
+ * The memory core hands such reads over unaligned, so read the dword and
+ * shift.
+ */
+static uint64_t xhci_cap_read(void *ptr, hwaddr reg, unsigned size)
+{
+    return xhci_cap_read_dword(ptr, reg & ~3ULL) >> ((reg & 3) * 8);
 }
 
 static uint64_t xhci_port_read(void *ptr, hwaddr reg, unsigned size)
@@ -3474,7 +3487,7 @@ static int usb_xhci_post_load(void *opaque, int version_id)
         assert(slot->uport && slot->uport->dev);
 
         for (epid = 1; epid <= 31; epid++) {
-            pctx = slot->ctx + 32 * epid;
+            pctx = slot->ctx + XHCI_CTX(xhci) * epid;
             xhci_dma_read_u32s(xhci, pctx, ep_ctx, sizeof(ep_ctx));
             state = ep_ctx[0] & EP_STATE_MASK;
             if (state == EP_DISABLED) {
@@ -3606,6 +3619,7 @@ const VMStateDescription vmstate_xhci = {
 };
 
 static Property xhci_properties[] = {
+    DEFINE_PROP_BOOL("csz", XHCIState, csz, false),
     DEFINE_PROP_BIT("streams", XHCIState, flags,
                     XHCI_FLAG_ENABLE_STREAMS, true),
     DEFINE_PROP_UINT32("p2",    XHCIState, numports_2, 4),

@@ -35,6 +35,9 @@ OBJECT_DECLARE_SIMPLE_TYPE(XHCIState, XHCI)
 typedef struct XHCIStreamContext XHCIStreamContext;
 typedef struct XHCIEPContext XHCIEPContext;
 
+/* Size of one device/input context entry. */
+#define XHCI_CTX(xhci) ((xhci)->csz ? 64 : 32)
+
 enum xhci_flags {
     XHCI_FLAG_ENABLE_STREAMS = 1,
 };
@@ -191,6 +194,7 @@ typedef struct XHCIState {
     uint32_t numslots;
     uint32_t flags;
     uint32_t max_pstreams_mask;
+    bool csz;               /* 64-byte contexts (HCCPARAMS1.CSZ) */
     void (*intr_update)(XHCIState *s, int n, bool enable);
     bool (*intr_raise)(XHCIState *s, int n, bool level);
     DeviceState *hostOpaque;

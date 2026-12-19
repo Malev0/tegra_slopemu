@@ -88,6 +88,9 @@ arm_ss.add(files(
   't239_gpio/t239_gpio.c',
   'ccg6/ccg6.c',
   't239_xusb_padctl/t239_xusb_padctl.c',
+  't239_smmu/t239_smmu.c',
+  't239_spi/t239_spi.c',
+  't239_spi/icm426xx.c',
 
   'ahb/host1x/core/cdma/cdma.c',
   'ahb/host1x/core/cdma/cmd_processor.c',

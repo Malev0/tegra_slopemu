@@ -89,6 +89,10 @@
 #include "tegra2/t239_gpio/t239_gpio.h"
 #include "tegra2/ccg6/ccg6.h"
 #include "tegra2/t239_xusb_padctl/t239_xusb_padctl.h"
+#include "tegra2/t239_smmu/t239_smmu.h"
+#include "tegra2/t239_spi/t239_spi.h"
+#include "hw/ssi/ssi.h"
+#include "hw/usb/xhci.h"
 #include "qemu/guest-random.h"
 
 static GlobalProperty arm_virt_compat[] = {
@@ -2177,6 +2181,57 @@ static void virt_cpu_post_init(VirtMachineState *vms, MemoryRegion *sysmem)
     }
 }
 
+/*
+ * T239 SPI controllers (device tree spi@...). Bus drives them; the console
+ * sixaxis sensor (an InvenSense ICM-426xx) is chip select 0 of 0x0c260000.
+ */
+static void create_t239_spi(VirtMachineState *vms)
+{
+    static const struct { hwaddr base; int spi; } controllers[] = {
+        { 0x03210000, 0x24 },
+        { 0x0c260000, 0x25 },   /* sixaxis sensor */
+        { 0x03230000, 0x26 },   /* touch panel (Novatek NT36683) */
+        { 0x0c270000, 0x3f },
+        { 0x0c280000, 0x40 },   /* IG2200 */
+    };
+    int i;
+
+    for (i = 0; i < ARRAY_SIZE(controllers); i++) {
+        DeviceState *dev = sysbus_create_simple(TYPE_T239_SPI, controllers[i].base,
+                                                qdev_get_gpio_in(vms->gic, controllers[i].spi));
+        if (controllers[i].base == 0x0c260000) {
+            SSIBus *bus = (SSIBus *)qdev_get_child_bus(dev, "spi");
+            DeviceState *imu = ssi_create_peripheral(bus, "icm426xx");
+            qdev_connect_gpio_out_named(dev, "cs", 0, qdev_get_gpio_in_named(imu, SSI_GPIO_CS, 0));
+        }
+    }
+}
+
+/*
+ * T239 XUSB host: an xHCI with 64-byte contexts (usb.gen2 requires
+ * HCCPARAMS1.CSZ) at the address usb.gen2 maps, doing DMA through the
+ * device address space usb.gen2 attaches as device 25. Interrupt: SPI 163
+ * (GIC 195, the first interrupt usb.gen2 declares).
+ */
+#define T239_XUSB_HOST_BASE   0x03610000
+#define T239_XUSB_HOST_SPI    163
+#define T239_XUSB_HOST_DEVICE 25
+
+static void create_t239_usb(VirtMachineState *vms, DeviceState *smmu)
+{
+    DeviceState *dev = qdev_new(TYPE_XHCI_SYSBUS);
+
+    qdev_prop_set_bit(dev, "csz", true);
+    qdev_prop_set_uint32(dev, "intrs", 1);
+    object_property_set_link(OBJECT(dev), "dma",
+                             OBJECT(t239_smmu_dma_region(smmu, T239_XUSB_HOST_DEVICE)),
+                             &error_fatal);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, T239_XUSB_HOST_BASE);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                       qdev_get_gpio_in(vms->gic, T239_XUSB_HOST_SPI));
+}
+
 static void machvirt_init(MachineState *machine)
 {
     VirtMachineState *vms = VIRT_MACHINE(machine);
@@ -2527,6 +2582,8 @@ static void machvirt_init(MachineState *machine)
         create_unimplemented_device("t239-mmio", 0, VIRT_T239_DRAM_BASE);
         create_t239_i2c(vms);
         sysbus_create_simple(TYPE_T239_XUSB_PADCTL, T239_XUSB_PADCTL_BASE, NULL);
+        create_t239_usb(vms, sysbus_create_simple(TYPE_T239_SMMU, T239_SMMU_BASE, NULL));
+        create_t239_spi(vms);
     }
 
     if (machine->nvdimms_state->is_enabled) {
