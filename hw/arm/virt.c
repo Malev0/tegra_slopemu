@@ -86,6 +86,9 @@
 #include "hw/misc/unimp.h"
 #include "hw/i2c/i2c.h"
 #include "tegra2/apb/i2c/i2c.h"
+#include "tegra2/t239_gpio/t239_gpio.h"
+#include "tegra2/ccg6/ccg6.h"
+#include "tegra2/t239_xusb_padctl/t239_xusb_padctl.h"
 #include "qemu/guest-random.h"
 
 static GlobalProperty arm_virt_compat[] = {
@@ -982,8 +985,39 @@ static void create_uart(const VirtMachineState *vms, int uart,
  * register banks that acknowledge every access; none has a behavioural model
  * yet.
  */
+/*
+ * T239 GPIO controllers (device tree gpio@2200000 and gpio@c2f0000): returns
+ * the always-on one, whose pads carry the USB-C controller's interrupt.
+ */
+static DeviceState *create_t239_gpio(const VirtMachineState *vms)
+{
+    static const struct {
+        hwaddr scr_base, gpio_base, size;
+        uint32_t pins;
+        int spi;
+    } controllers[] = {
+        { 0x02200000, 0x02210000, 0x4000, 0xb0, 0x124 }, /* main (4 IRQs; the first is used) */
+        { 0x0c2f0000, 0x0c2f1000, 0x1000, 0x40, 0x38 },  /* always-on */
+    };
+    DeviceState *dev = NULL;
+
+    for (size_t i = 0; i < ARRAY_SIZE(controllers); i++) {
+        dev = qdev_new(TYPE_T239_GPIO);
+        qdev_prop_set_uint32(dev, "num-pins", controllers[i].pins);
+        qdev_prop_set_uint32(dev, "scr-size", controllers[i].size);
+        qdev_prop_set_uint32(dev, "gpio-size", controllers[i].size);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, controllers[i].scr_base);
+        sysbus_mmio_map(SYS_BUS_DEVICE(dev), 1, controllers[i].gpio_base);
+        sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, qdev_get_gpio_in(vms->gic, controllers[i].spi));
+    }
+    return dev;
+}
+
 static void create_t239_i2c(const VirtMachineState *vms)
 {
+    DeviceState *aon_gpio = create_t239_gpio(vms);
+
     static const struct {
         hwaddr base;
         int spi;
@@ -991,7 +1025,7 @@ static void create_t239_i2c(const VirtMachineState *vms)
     } controllers[] = {
         { 0x03160000, 0x19, { 0 } },                /* disabled */
         { 0x0c240000, 0x1a, { 0x51, 0x50 } },       /* extcon */
-        { 0x03180000, 0x1b, { 0x08 } },             /* USB-C controller (ucsi_ccg) */
+        { 0x03180000, 0x1b, { 0 } },                /* USB-C controller (ucsi_ccg), below */
         { 0x03190000, 0x1c, { 0x6b } },             /* MAX77986 charger */
         { 0x031b0000, 0x1e, { 0 } },
         { 0x031c0000, 0x1f, { 0x4c, 0x29, 0x1a } }, /* TMP451, BH1730FVC, ALC5658 */
@@ -1012,6 +1046,11 @@ static void create_t239_i2c(const VirtMachineState *vms)
                            qdev_get_gpio_in(vms->gic, controllers[i].spi));
         for (size_t j = 0; j < ARRAY_SIZE(controllers[i].devices) && controllers[i].devices[j]; j++) {
             i2c_slave_create_simple(tegra_i2c_get_bus(dev), "dummyi2c", controllers[i].devices[j]);
+        }
+        if (controllers[i].base == 0x03180000) {
+            /* Cypress CCG6; its interrupt is AON pad 0x28 (device code 0x40000cb). */
+            I2CSlave *ccg = i2c_slave_create_simple(tegra_i2c_get_bus(dev), TYPE_CCG6, 0x08);
+            qdev_connect_gpio_out_named(DEVICE(ccg), "int", 0, qdev_get_gpio_in(aon_gpio, 0x28));
         }
         if (controllers[i].base == 0x031a0000) {
             i2c_slave_create_simple(tegra_i2c_get_bus(dev), "max77851-rtc", 0x68);
@@ -2487,6 +2526,7 @@ static void machvirt_init(MachineState *machine)
          */
         create_unimplemented_device("t239-mmio", 0, VIRT_T239_DRAM_BASE);
         create_t239_i2c(vms);
+        sysbus_create_simple(TYPE_T239_XUSB_PADCTL, T239_XUSB_PADCTL_BASE, NULL);
     }
 
     if (machine->nvdimms_state->is_enabled) {

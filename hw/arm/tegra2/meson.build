@@ -85,6 +85,9 @@ arm_ss.add(files(
   'joycon/joycon.c',
   'dummyi2c/dummyi2c.c',
   'max77851_rtc/max77851_rtc.c',
+  't239_gpio/t239_gpio.c',
+  'ccg6/ccg6.c',
+  't239_xusb_padctl/t239_xusb_padctl.c',
 
   'ahb/host1x/core/cdma/cdma.c',
   'ahb/host1x/core/cdma/cmd_processor.c',
