@@ -97,6 +97,8 @@
 #include "tegra2/t239_dpaux/t239_dpaux.h"
 #include "tegra2/t239_falcon/t239_falcon.h"
 #include "tegra2/t239_gpu/t239_gpu.h"
+#include "tegra2/t239_host1x/t239_host1x.h"
+#include "tegra2/sensors.h"
 #include "hw/ssi/ssi.h"
 #include "hw/usb/xhci.h"
 #include "qemu/guest-random.h"
@@ -931,7 +933,8 @@ static void create_gic(VirtMachineState *vms, MemoryRegion *mem)
 
     if (vms->gic_version != VIRT_GIC_VERSION_2 && vms->its) {
         create_its(vms);
-    } else if (vms->gic_version == VIRT_GIC_VERSION_2) {
+    } else if (vms->gic_version == VIRT_GIC_VERSION_2 && !vms->t239_memmap) {
+        /* T239 has no GICv2m; its SPIs 48-111 belong to T239 devices. */
         create_v2m(vms);
     }
 }
@@ -1055,7 +1058,14 @@ static void create_t239_i2c(const VirtMachineState *vms)
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
                            qdev_get_gpio_in(vms->gic, controllers[i].spi));
         for (size_t j = 0; j < ARRAY_SIZE(controllers[i].devices) && controllers[i].devices[j]; j++) {
-            i2c_slave_create_simple(tegra_i2c_get_bus(dev), "dummyi2c", controllers[i].devices[j]);
+            I2CSlave *slave = i2c_slave_create_simple(tegra_i2c_get_bus(dev), "dummyi2c", controllers[i].devices[j]);
+            /* ptm reads the temperature sensor and the fuel gauge; with empty registers it */
+            /* sees an empty battery and shuts the console down through bpc.              */
+            if (controllers[i].base == 0x031c0000 && controllers[i].devices[j] == 0x4c) {
+                tegra_sensors_init_tmp451(slave);
+            } else if (controllers[i].base == 0x0c250000 && controllers[i].devices[j] == 0x36) {
+                tegra_sensors_init_max17050(slave);
+            }
         }
         if (controllers[i].base == 0x031c0000) {
             i2c_slave_create_simple(tegra_i2c_get_bus(dev), "bh1730fvc", 0x29);
@@ -2223,7 +2233,7 @@ static void create_t239_regs_init(const char *name, hwaddr base, uint32_t size,
     sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, base);
 }
 
-static void create_t239_misc(DeviceState *smmu)
+static void create_t239_misc(VirtMachineState *vms, DeviceState *smmu)
 {
     /*
      * host1x common block (0x13e00000): host1x checks 0x48ec bit 0 at
@@ -2255,7 +2265,17 @@ static void create_t239_misc(DeviceState *smmu)
     /* Tachometer: TACH0 period field (bits 19:0) of a fan spinning at a steady rate. */
     create_t239_regs("t239-tach", 0x039c0000, 0x10000, 0x00002000);
     /* GPU (ga10f) BAR0, first 16 MiB: see t239_gpu.c. */
-    sysbus_create_simple(TYPE_T239_GPU, 0x17000000, NULL);
+    {
+        /* Nonstall SPI 67, stall0-2 SPIs 68, 70, 71 (T234 GPU, which
+         * nvservices' interrupt events 100, 102 and 103 match). */
+        static const int gpu_spis[] = { 67, 68, 70, 71 };
+        DeviceState *gpu = sysbus_create_simple(TYPE_T239_GPU, 0x17000000, NULL);
+
+        for (i = 0; i < ARRAY_SIZE(gpu_spis); i++) {
+            sysbus_connect_irq(SYS_BUS_DEVICE(gpu), i,
+                               qdev_get_gpio_in(vms->gic, gpu_spis[i]));
+        }
+    }
     /* ptm.prod's io range 0x0d280000+0x2000, read periodically in strides of 0xc: not identified yet. */
     create_t239_regs("t239-ptm-0d28", 0x0d280000, 0x2000, 0);
     create_t239_regs_init("t239-host1x-common", 0x13e00000, 0x10000,
@@ -2293,10 +2313,18 @@ static void create_t239_misc(DeviceState *smmu)
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, 0x13800000);
     }
-    /* Host1x syncpoint apertures. Counters start idle at zero. */
-    create_t239_regs("t239-host1x-13e4", 0x13e40000, 0x10000, 0);
-    /* vi2.autogen's io range in the host1x aperture, polled at 0x8000-0x8700. */
-    create_t239_regs("t239-host1x-13e9", 0x13e90000, 0xb000, 0);
+    /* Host1x syncpoints through the per-VM apertures: see t239_host1x.c. */
+    {
+        DeviceState *sync = qdev_new(TYPE_T239_HOST1X_SYNC);
+
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(sync), &error_fatal);
+        for (i = 0; i < T239_HOST1X_NUM_VMS; i++) {
+            sysbus_mmio_map(SYS_BUS_DEVICE(sync), i,
+                            T239_HOST1X_SYNC_BASE + i * T239_HOST1X_SYNC_STRIDE);
+            sysbus_connect_irq(SYS_BUS_DEVICE(sync), i,
+                               qdev_get_gpio_in(vms->gic, T239_HOST1X_SYNC_SPI(i)));
+        }
+    }
     for (i = 0; i < 8; i++) {
         char name[16];
 
@@ -2734,7 +2762,7 @@ static void machvirt_init(MachineState *machine)
         create_t239_usb(vms, t239_smmu);
         create_t239_spi(vms);
         create_t239_pcie(vms);
-        create_t239_misc(t239_smmu);
+        create_t239_misc(vms, t239_smmu);
     }
 
     if (machine->nvdimms_state->is_enabled) {

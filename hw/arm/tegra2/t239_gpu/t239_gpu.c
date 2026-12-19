@@ -13,14 +13,21 @@
  *   0x100c80  fb_mmu_ctrl: the MMU request FIFO always reads empty
  *             (bit 15) with space for 16 requests (23:16), so TLB
  *             invalidates complete at once.
- *   0x10b388  PMU RISC-V cpuctl: starting the core does not run the boot
- *             ROM or NVIDIA's signed PMU firmware; the boot ROM result
- *             (br_retcode, 0x10b65c) reads PASS at once.
+ *   0x10b388  PMU and GSP RISC-V cpuctl (GSP at 0x111388): starting a
+ *             core does not run its boot ROM or NVIDIA's signed firmware;
+ *             the boot ROM result (br_retcode, +0x65c) reads PASS at once.
+ *             The GSP is started through its falcon cpuctl (0x110100).
  *   0x409xxx  FECS (graphics context-switch falcon): its microcode is not
  *             run. Starting the CPU (cpuctl 0x409100 or its alias 0x409130,
  *             STARTCPU bit 1) posts "init complete" (1) in mailbox 0, and
  *             each method pushed through 0x409504 is answered the way
  *             nvgpu's FECS op table waits for it; see fecs_method().
+ *   falcon ports: the IMEM (0x180 + 16 * port) and DMEM (0x1c0 + 8 * port)
+ *             control/data pairs of the PMU, GSP, FECS and GPCCS falcons
+ *             auto-increment on data access (aincw bit 24, aincr bit 25),
+ *             as nvgpu checks after each copy. DMEM is kept (64 KiB per
+ *             falcon) so later reads see what was written; IMEM data is
+ *             dropped because no falcon code runs.
  *   0x070000  flush: fb_flush, l2_system_invalidate (0x04),
  *             l2_clean_comptags (0x0c), l2_flush_dirty (0x10). nvgpu writes
  *             pending and waits for pending/outstanding to clear; there is
@@ -54,7 +61,8 @@
  *   GR    type 0,  runlist 0x3400 rleng 0, engine 0, PRI 0x400000
  *   LCE0  type 19, runlist 0x3400 rleng 1, engine 1 (GR copy engine)
  *   LCE1  type 19, runlist 0x3800 rleng 0, engine 2 (async copy engine)
- * Each runlist has its channel RAM offset, ESCHED thread and one PBDMA
+ * Runlist IDs are 0 (GR, LCE0) and 1 (LCE1), in each runlist's doorbell
+ * config. Each runlist has its channel RAM offset, ESCHED thread and one PBDMA
  * in its config registers, and per-engine status/debug registers.
  *
  * Unknown registers are logged on first read and first writes, and a
@@ -64,10 +72,12 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/bswap.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "qapi/error.h"
 #include "hw/sysbus.h"
+#include "hw/irq.h"
 #include "t239_gpu.h"
 
 OBJECT_DECLARE_SIMPLE_TYPE(T239GpuState, T239_GPU)
@@ -91,6 +101,64 @@ OBJECT_DECLARE_SIMPLE_TYPE(T239GpuState, T239_GPU)
 #define TRIGGER_12004C        0x12004c
 #define STATUS_120050         0x120050
 #define PMU_RISCV_BASE        0x10b000
+#define GSP_RISCV_BASE        0x111000
+#define GSP_FALCON_CPUCTL     0x110100
+
+/*
+ * GSP scheduler (high-level). nvservices loads NVIDIA's signed GSP
+ * scheduler firmware, which is not run. The model answers its message
+ * protocol, which follows nvgpu's open GSP scheduler (common/gsp_scheduler):
+ * queues live in EMEM, reached through four EMEMC/EMEMD ports at DMEM
+ * address 1 << (tag width + 8). Messages and commands start with a 4-byte
+ * header {unit_id, size, ctrl_flags, seq_id}.
+ */
+#define GSP_DMEM_TAG_WIDTH    8
+#define GSP_EMEM_START        (1u << (GSP_DMEM_TAG_WIDTH + 8))
+#define GSP_EMEM_SIZE         0x2000
+#define GSP_CMDQ_OFF          0x0000
+#define GSP_CMDQ_SIZE         0x1000
+#define GSP_MSGQ_OFF          0x1000
+#define GSP_MSGQ_SIZE         0x1000
+#define GSP_IRQSSET           0x110000
+#define GSP_IRQSCLR           0x110004
+#define GSP_IRQSTAT           0x110008
+#define GSP_IRQ_SWGEN0        0x40
+#define GSP_IRQ_SWGEN1        0x80
+#define GSP_EMEMC0            0x110ac0
+#define GSP_EMEM_PORTS        4
+#define GSP_EMEM_ADDR_MASK    0xfffcu
+#define GSP_QUEUE_HEAD0       0x110c00
+#define GSP_QUEUE_TAIL0       0x110c04
+#define GSP_MSGQ_HEAD         0x110c80
+#define GSP_MSGQ_TAIL         0x110c84
+#define GSP_RISCV_IRQMSET     0x111520
+#define GSP_RISCV_IRQMCLR     0x111524
+#define GSP_RISCV_IRQMASK     0x111528
+#define GSP_RISCV_IRQDEST     0x11152c
+
+/*
+ * Ampere CPU interrupt tree (func, BAR0 + 0xb80000). Units raise a vector;
+ * vector v sets bit v % 32 of leaf v / 32. Leaves 2n and 2n+1 form subtree
+ * n, which is bit n of top 0. Subtree 0 carries non-stalling interrupts and
+ * drives the nonstall line; subtrees 1-3 drive stall0-2. Leaves are
+ * write-1-to-clear; a unit that still asserts its vector re-sets the bit.
+ */
+#define FUNC_INTR_LEAF        0xb81000
+#define FUNC_INTR_LEAF_EN_SET 0xb81200
+#define FUNC_INTR_LEAF_EN_CLR 0xb81400
+#define FUNC_INTR_TOP         0xb81600
+#define FUNC_INTR_TOP_EN_SET  0xb81608
+#define FUNC_INTR_TOP_EN_CLR  0xb81610
+#define FUNC_INTR_LEAVES      8
+#define FUNC_INTR_SUBTREES    4
+#define GSP_INTR_VECTOR       0x9b
+
+#define GSP_UNIT_REWIND       0x00
+#define GSP_UNIT_INIT         0x02
+#define GSP_UNIT_QUERY_NO_OF_DOMAINS 0x0b
+#define GSP_UNIT_QUERY_ACTIVE_DOMAIN 0x0c
+#define GSP_UNIT_END          0x10
+#define GSP_FLAGS_STATUS      0x01
 #define PRISCV_CPUCTL         0x388
 #define PRISCV_CPUCTL_START   0x1
 #define PRISCV_BR_RETCODE     0x65c
@@ -116,6 +184,19 @@ OBJECT_DECLARE_SIMPLE_TYPE(T239GpuState, T239_GPU)
 #define FUSE_PDI_STATUS       0x823000
 #define FUSE_PDI_LOADED       (1u << 1)
 
+static const uint32_t t239_gpu_falcons[] = {
+    0x10a000,   /* PMU */
+    0x110000,   /* GSP */
+    0x409000,   /* FECS */
+    0x41a000,   /* GPCCS, all GPCs */
+    0x502000,   /* GPC0 GPCCS */
+};
+#define NUM_FALCONS           ARRAY_SIZE(t239_gpu_falcons)
+#define FALCON_DMEM_SIZE      0x10000
+#define FALCON_PORT_ADDR_MASK 0x00fffffcu
+#define FALCON_PORT_AINCW     (1u << 24)
+#define FALCON_PORT_AINCR     (1u << 25)
+
 #define FB_MMU_CTRL           0x100c80
 #define FB_MMU_CTRL_IDLE      0x00108000u   /* pri_fifo_space 16, pri_fifo_empty */
 
@@ -126,6 +207,7 @@ static const struct {
     { 0x022430, NUM_GPCS },     /* TOP num_gpcs */
     { 0x022434, NUM_TPC_PER_GPC }, /* TOP tpc_per_gpc */
     { 0x022438, 1 },            /* TOP num_fbps */
+    { 0x022444, 2 },            /* TOP num_ces (LCE0, LCE1) */
     { 0x022454, NUM_LTCS },     /* TOP num_ltcs */
     { 0x022460, 3 },            /* TOP num_pes_per_gpc */
     { 0x022480, 2 },            /* TOP num_rop_per_gpc */
@@ -141,6 +223,14 @@ static const struct {
     { 0x17e280, CTAG_LINE_BYTES_PER_SLICE },
     { 0x17e3f4, (NUM_SLICES_PER_LTC << 28) | GOBS_PER_CTAG_LINE_PER_SLICE },
     { 0x004c7c, 1 << 1 },       /* FB hshub_prg_config: 1 HSHUB */
+    /* GSP falcon hwcfg: IMEM 8:0 and DMEM 17:9 in 256-byte blocks, 64 KiB
+     * each (provisional). nvgpu refuses the scheduler image without IMEM. */
+    { 0x110108, 0x100 | (0x100 << 9) },
+    /* GSP falcon hwcfg1: one IMEM port (11:8), one DMEM port (15:12) and
+     * the DMEM tag width (25:21), which places EMEM at 1 << (width + 8). */
+    { 0x11012c, (1 << 8) | (1 << 12) | (GSP_DMEM_TAG_WIDTH << 21) },
+    /* GSP hwcfg: EMEM size in 256-byte blocks. */
+    { 0x110abc, GSP_EMEM_SIZE / 256 },
     { 0x820af8, 1 },            /* fuse_pmu_dcs: RISC-V core selected */
     { 0x820b00, 1 },            /* fuse_pmu_nvriscv_bre_en */
 };
@@ -171,6 +261,7 @@ static const uint32_t t239_gpu_devinfo[] = {
 
 /* Runlist registers, relative to the runlist base. */
 #define RL_CHANNEL_CONFIG     0x004
+#define RL_DOORBELL_CONFIG    0x008   /* bits 31:16: runlist ID */
 #define RL_FB_CONFIG          0x00c
 #define RL_PBDMA_CONFIG0      0x010
 #define RL_ENGINE_STATUS1(i)  (0x204 + (i) * 64)
@@ -190,7 +281,7 @@ static const struct {
     { 0x3800, 0xa12000, 1, 1, 0x042000, { 2, 0 }, { 2, 0 }, 1 },
 };
 
-#define MAX_WRITE_LOGS        512
+#define MAX_WRITE_LOGS        4096
 #define POLL_REPORT           50
 #define MAX_POLL_LOGS         64
 
@@ -204,6 +295,12 @@ struct T239GpuState {
     hwaddr poll_off;
     uint32_t poll_count;
     unsigned poll_logs;
+    uint8_t *falcon_dmem[5];
+    uint8_t *gsp_emem;
+    uint32_t intr_leaf[FUNC_INTR_LEAVES];
+    uint32_t intr_leaf_en[FUNC_INTR_LEAVES];
+    uint32_t intr_top_en;
+    qemu_irq irq[FUNC_INTR_SUBTREES];
 };
 
 /*
@@ -243,6 +340,267 @@ static void fecs_method(T239GpuState *s, uint32_t method, uint32_t data)
                   method, name, data);
 }
 
+/*
+ * Falcon IMEM/DMEM data ports. Returns true when off is a data register of
+ * a modelled falcon; *val is read or written and the matching control
+ * register's address advances by 4 when auto-increment is set.
+ */
+static bool falcon_port_access(T239GpuState *s, hwaddr off, uint32_t *val, bool write)
+{
+    for (unsigned f = 0; f < NUM_FALCONS; f++) {
+        hwaddr base = t239_gpu_falcons[f];
+        hwaddr rel = off - base;
+        hwaddr ctrl;
+        bool dmem;
+
+        if (off < base || rel >= 0x1000) {
+            continue;
+        }
+        if (rel >= 0x184 && rel < 0x1c0 && ((rel - 0x184) % 16) == 0) {
+            dmem = false;
+        } else if (rel >= 0x1c4 && rel < 0x200 && ((rel - 0x1c4) % 8) == 0) {
+            dmem = true;
+        } else {
+            return false;
+        }
+        ctrl = off - 4;
+
+        uint32_t c = s->regs[ctrl / 4];
+        uint32_t addr = c & FALCON_PORT_ADDR_MASK;
+
+        if (dmem && addr + 4 <= FALCON_DMEM_SIZE) {
+            if (write) {
+                stl_le_p(s->falcon_dmem[f] + addr, *val);
+            } else {
+                *val = ldl_le_p(s->falcon_dmem[f] + addr);
+            }
+        } else if (!write) {
+            *val = 0;
+        }
+        if (c & (write ? FALCON_PORT_AINCW : FALCON_PORT_AINCR)) {
+            s->regs[ctrl / 4] = (c & ~FALCON_PORT_ADDR_MASK) |
+                                ((addr + 4) & FALCON_PORT_ADDR_MASK);
+        }
+        return true;
+    }
+    return false;
+}
+
+/* Live unit sources: each returns whether the unit asserts its vector. */
+static bool gsp_intr_asserted(T239GpuState *s)
+{
+    return (s->regs[0x110008 / 4] & s->regs[0x111528 / 4] & s->regs[0x11152c / 4]) != 0;
+}
+
+static void intr_sample_sources(T239GpuState *s)
+{
+    if (gsp_intr_asserted(s)) {
+        s->intr_leaf[GSP_INTR_VECTOR / 32] |= 1u << (GSP_INTR_VECTOR % 32);
+    }
+}
+
+static uint32_t intr_top(T239GpuState *s)
+{
+    uint32_t top = 0;
+
+    for (unsigned t = 0; t < FUNC_INTR_SUBTREES; t++) {
+        if ((s->intr_leaf[2 * t] & s->intr_leaf_en[2 * t]) ||
+            (s->intr_leaf[2 * t + 1] & s->intr_leaf_en[2 * t + 1])) {
+            top |= 1u << t;
+        }
+    }
+    return top;
+}
+
+static void intr_update(T239GpuState *s)
+{
+    uint32_t top;
+
+    intr_sample_sources(s);
+    top = intr_top(s) & s->intr_top_en;
+    for (unsigned t = 0; t < FUNC_INTR_SUBTREES; t++) {
+        qemu_set_irq(s->irq[t], (top >> t) & 1);
+    }
+}
+
+/* Interrupt tree registers. Returns true when off is one of them. */
+static bool intr_access(T239GpuState *s, hwaddr off, uint32_t *val, bool write)
+{
+    unsigned i;
+
+    if (off >= FUNC_INTR_LEAF && off < FUNC_INTR_LEAF + 4 * FUNC_INTR_LEAVES) {
+        i = (off - FUNC_INTR_LEAF) / 4;
+        if (write) {
+            s->intr_leaf[i] &= ~*val;
+        } else {
+            intr_sample_sources(s);
+            *val = s->intr_leaf[i];
+        }
+    } else if (off >= FUNC_INTR_LEAF_EN_SET && off < FUNC_INTR_LEAF_EN_SET + 4 * FUNC_INTR_LEAVES) {
+        i = (off - FUNC_INTR_LEAF_EN_SET) / 4;
+        if (write) {
+            s->intr_leaf_en[i] |= *val;
+        } else {
+            *val = s->intr_leaf_en[i];
+        }
+    } else if (off >= FUNC_INTR_LEAF_EN_CLR && off < FUNC_INTR_LEAF_EN_CLR + 4 * FUNC_INTR_LEAVES) {
+        i = (off - FUNC_INTR_LEAF_EN_CLR) / 4;
+        if (write) {
+            s->intr_leaf_en[i] &= ~*val;
+        } else {
+            *val = s->intr_leaf_en[i];
+        }
+    } else if (off == FUNC_INTR_TOP) {
+        if (!write) {
+            intr_sample_sources(s);
+            *val = intr_top(s);
+        }
+    } else if (off == FUNC_INTR_TOP_EN_SET) {
+        if (write) {
+            s->intr_top_en |= *val;
+        } else {
+            *val = s->intr_top_en;
+        }
+    } else if (off == FUNC_INTR_TOP_EN_CLR) {
+        if (write) {
+            s->intr_top_en &= ~*val;
+        } else {
+            *val = s->intr_top_en;
+        }
+    } else {
+        return false;
+    }
+    if (write) {
+        intr_update(s);
+    }
+    return true;
+}
+
+/* GSP EMEM through EMEMC/EMEMD (port i at 0x110ac0 + 8 * i). */
+static bool gsp_emem_port_access(T239GpuState *s, hwaddr off, uint32_t *val, bool write)
+{
+    hwaddr rel = off - (GSP_EMEMC0 + 4);
+    hwaddr ctrl;
+    uint32_t c, addr;
+
+    if (off < GSP_EMEMC0 + 4 || rel >= GSP_EMEM_PORTS * 8 || (rel % 8) != 0) {
+        return false;
+    }
+    ctrl = off - 4;
+    c = s->regs[ctrl / 4];
+    addr = c & GSP_EMEM_ADDR_MASK;
+    if (addr + 4 <= GSP_EMEM_SIZE) {
+        if (write) {
+            stl_le_p(s->gsp_emem + addr, *val);
+        } else {
+            *val = ldl_le_p(s->gsp_emem + addr);
+        }
+    } else if (!write) {
+        *val = 0;
+    }
+    if (c & (write ? FALCON_PORT_AINCW : FALCON_PORT_AINCR)) {
+        s->regs[ctrl / 4] = (c & ~GSP_EMEM_ADDR_MASK) | ((addr + 4) & GSP_EMEM_ADDR_MASK);
+    }
+    return true;
+}
+
+static void gsp_raise(T239GpuState *s, uint32_t bits)
+{
+    s->regs[GSP_IRQSTAT / 4] |= bits;
+}
+
+/* Appends a message to the message queue, rewinding when it would not fit. */
+static void gsp_post_msg(T239GpuState *s, const uint8_t *msg, uint32_t size)
+{
+    uint32_t head = s->regs[GSP_MSGQ_HEAD / 4] - GSP_EMEM_START;
+    uint32_t aligned = ROUND_UP(size, 4);
+
+    if (head < GSP_MSGQ_OFF || head > GSP_MSGQ_OFF + GSP_MSGQ_SIZE) {
+        head = GSP_MSGQ_OFF;
+    }
+    if (head + aligned + 4 > GSP_MSGQ_OFF + GSP_MSGQ_SIZE) {
+        uint8_t rewind[4] = { GSP_UNIT_REWIND, 4, 0, 0 };
+
+        memcpy(s->gsp_emem + head, rewind, sizeof(rewind));
+        head = GSP_MSGQ_OFF;
+    }
+    memcpy(s->gsp_emem + head, msg, size);
+    head += aligned;
+    s->regs[GSP_MSGQ_HEAD / 4] = GSP_EMEM_START + head;
+    gsp_raise(s, GSP_IRQ_SWGEN0);
+}
+
+/* What the scheduler firmware does once started: announce its queues. */
+static void gsp_sched_start(T239GpuState *s)
+{
+    uint8_t msg[24] = { 0 };
+
+    memset(s->gsp_emem, 0, GSP_EMEM_SIZE);
+    s->regs[GSP_QUEUE_HEAD0 / 4] = GSP_EMEM_START + GSP_CMDQ_OFF;
+    s->regs[GSP_QUEUE_TAIL0 / 4] = GSP_EMEM_START + GSP_CMDQ_OFF;
+    s->regs[GSP_MSGQ_HEAD / 4] = GSP_EMEM_START + GSP_MSGQ_OFF;
+    s->regs[GSP_MSGQ_TAIL / 4] = GSP_EMEM_START + GSP_MSGQ_OFF;
+    /* The firmware routes its software interrupts to the host. */
+    s->regs[GSP_RISCV_IRQMASK / 4] = GSP_IRQ_SWGEN0 | GSP_IRQ_SWGEN1;
+    s->regs[GSP_RISCV_IRQDEST / 4] = GSP_IRQ_SWGEN0 | GSP_IRQ_SWGEN1;
+
+    msg[0] = GSP_UNIT_INIT;
+    msg[1] = sizeof(msg);
+    msg[4] = 0;                 /* msg_type: GSP_INIT */
+    msg[5] = 2;                 /* num_queues */
+    /* q_info[0]: command queue, physical 0, logical 0 */
+    stl_le_p(msg + 8, GSP_EMEM_START + GSP_CMDQ_OFF);
+    stw_le_p(msg + 12, GSP_CMDQ_SIZE);
+    msg[14] = 0;
+    msg[15] = 0;
+    /* q_info[1]: message queue, logical 1 */
+    stl_le_p(msg + 16, GSP_EMEM_START + GSP_MSGQ_OFF);
+    stw_le_p(msg + 20, GSP_MSGQ_SIZE);
+    msg[22] = 0;
+    msg[23] = 1;
+    gsp_post_msg(s, msg, sizeof(msg));
+    qemu_log_mask(LOG_UNIMP, "t239-gpu: GSP scheduler init message posted\n");
+}
+
+/* Commands written up to the new head of command queue 0 are acknowledged. */
+static void gsp_sched_doorbell(T239GpuState *s)
+{
+    uint32_t head = s->regs[GSP_QUEUE_HEAD0 / 4] - GSP_EMEM_START;
+    uint32_t tail = s->regs[GSP_QUEUE_TAIL0 / 4] - GSP_EMEM_START;
+    unsigned guard = 0;
+
+    while (tail != head && guard++ < 256) {
+        uint8_t hdr[4];
+        uint8_t reply[12] = { 0 };
+        uint32_t reply_size = 4;
+
+        if (tail + 4 > GSP_EMEM_SIZE) {
+            break;
+        }
+        memcpy(hdr, s->gsp_emem + tail, 4);
+        if (hdr[0] == GSP_UNIT_REWIND) {
+            tail = GSP_CMDQ_OFF;
+            continue;
+        }
+        qemu_log_mask(LOG_UNIMP, "t239-gpu: GSP command unit 0x%02x size %u seq %u\n",
+                      hdr[0], hdr[1], hdr[3]);
+        reply[0] = hdr[0];
+        reply[2] = GSP_FLAGS_STATUS;
+        reply[3] = hdr[3];
+        if (hdr[0] == GSP_UNIT_QUERY_NO_OF_DOMAINS) {
+            stl_le_p(reply + 8, 1);
+            reply_size = 12;
+        } else if (hdr[0] == GSP_UNIT_QUERY_ACTIVE_DOMAIN) {
+            stl_le_p(reply + 8, 0);
+            reply_size = 12;
+        }
+        reply[1] = reply_size;
+        gsp_post_msg(s, reply, reply_size);
+        tail += ROUND_UP(MAX(hdr[1], 4), 4);
+    }
+    s->regs[GSP_QUEUE_TAIL0 / 4] = GSP_EMEM_START + tail;
+}
+
 static uint64_t t239_gpu_read(void *opaque, hwaddr off, unsigned size)
 {
     T239GpuState *s = opaque;
@@ -256,6 +614,11 @@ static uint64_t t239_gpu_read(void *opaque, hwaddr off, unsigned size)
         v = 0;
     } else if (off == FB_MMU_CTRL) {
         v |= FB_MMU_CTRL_IDLE;
+    }
+    if (falcon_port_access(s, off, &v, false) ||
+        gsp_emem_port_access(s, off, &v, false) ||
+        intr_access(s, off, &v, false)) {
+        return v;
     }
 
     if (!test_and_set_bit(off / 4, s->read_seen)) {
@@ -277,6 +640,24 @@ static uint64_t t239_gpu_read(void *opaque, hwaddr off, unsigned size)
 static void t239_gpu_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
 {
     T239GpuState *s = opaque;
+
+    {
+        uint32_t data = v;
+
+        /* Microcode and data copies through falcon ports are not logged. */
+        if (falcon_port_access(s, off, &data, true) ||
+            gsp_emem_port_access(s, off, &data, true)) {
+            return;
+        }
+        if (intr_access(s, off, &data, true)) {
+            if (s->write_logs < MAX_WRITE_LOGS) {
+                s->write_logs++;
+                qemu_log_mask(LOG_UNIMP, "t239-gpu: write 0x%06" HWADDR_PRIx " = 0x%08x\n",
+                              off, data);
+            }
+            return;
+        }
+    }
 
     if (s->regs[off / 4] != v && s->write_logs < MAX_WRITE_LOGS) {
         s->write_logs++;
@@ -319,11 +700,47 @@ static void t239_gpu_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
         s->regs[off / 4] = v;
         fecs_method(s, v & 0xfff, s->regs[FECS_METHOD_DATA / 4]);
         return;
+    case GSP_FALCON_CPUCTL:
+        /* nvgpu starts the GSP through its falcon cpuctl (STARTCPU, bit 1)
+         * and then waits for the RISC-V boot ROM result. */
+        s->regs[off / 4] = v & ~2u;
+        if (v & 2u) {
+            qemu_log_mask(LOG_UNIMP, "t239-gpu: GSP started (firmware not run)\n");
+            s->regs[(GSP_RISCV_BASE + PRISCV_BR_RETCODE) / 4] = PRISCV_BR_PASS;
+            gsp_sched_start(s);
+            intr_update(s);
+        }
+        return;
+    case GSP_IRQSSET:
+        s->regs[GSP_IRQSTAT / 4] |= v;
+        intr_update(s);
+        return;
+    case GSP_IRQSCLR:
+        s->regs[GSP_IRQSTAT / 4] &= ~v;
+        intr_update(s);
+        return;
+    case GSP_RISCV_IRQMSET:
+        s->regs[GSP_RISCV_IRQMASK / 4] |= v;
+        intr_update(s);
+        return;
+    case GSP_RISCV_IRQMCLR:
+        s->regs[GSP_RISCV_IRQMASK / 4] &= ~v;
+        intr_update(s);
+        return;
+    case GSP_QUEUE_HEAD0:
+        s->regs[off / 4] = v;
+        gsp_sched_doorbell(s);
+        intr_update(s);
+        return;
     case PMU_RISCV_BASE + PRISCV_CPUCTL:
+    case GSP_RISCV_BASE + PRISCV_CPUCTL:
         s->regs[off / 4] = v;
         if (v & PRISCV_CPUCTL_START) {
-            qemu_log_mask(LOG_UNIMP, "t239-gpu: PMU RISC-V started (firmware not run)\n");
-            s->regs[(PMU_RISCV_BASE + PRISCV_BR_RETCODE) / 4] = PRISCV_BR_PASS;
+            hwaddr base = off - PRISCV_CPUCTL;
+
+            qemu_log_mask(LOG_UNIMP, "t239-gpu: %s RISC-V started (firmware not run)\n",
+                          base == PMU_RISCV_BASE ? "PMU" : "GSP");
+            s->regs[(base + PRISCV_BR_RETCODE) / 4] = PRISCV_BR_PASS;
         }
         return;
     case TRIGGER_12004C:
@@ -349,6 +766,10 @@ static void t239_gpu_reset(DeviceState *dev)
     T239GpuState *s = T239_GPU(dev);
 
     memset(s->regs, 0, GPU_SIZE);
+    for (unsigned f = 0; f < NUM_FALCONS; f++) {
+        memset(s->falcon_dmem[f], 0, FALCON_DMEM_SIZE);
+    }
+    memset(s->gsp_emem, 0, GSP_EMEM_SIZE);
     s->regs[PMC_BOOT_0 / 4] = PMC_BOOT_0_GA10F_A1;
     for (size_t i = 0; i < ARRAY_SIZE(t239_gpu_init); i++) {
         s->regs[t239_gpu_init[i].off / 4] = t239_gpu_init[i].val;
@@ -362,6 +783,9 @@ static void t239_gpu_reset(DeviceState *dev)
         uint32_t b = t239_gpu_runlists[i].base;
 
         s->regs[(b + RL_CHANNEL_CONFIG) / 4] = t239_gpu_runlists[i].chram;
+        /* Runlist ID = table index. nvgpu tells the GR copy engine from an
+         * async one by whether it shares GR's runlist ID. */
+        s->regs[(b + RL_DOORBELL_CONFIG) / 4] = (uint32_t)i << 16;
         s->regs[(b + RL_FB_CONFIG) / 4] = t239_gpu_runlists[i].fb_thread;
         s->regs[(b + RL_PBDMA_CONFIG0) / 4] = 0x80000000u |
             (t239_gpu_runlists[i].pbdma_base & 0x03fffc00u) | t239_gpu_runlists[i].pbdma_id;
@@ -379,9 +803,17 @@ static void t239_gpu_realize(DeviceState *dev, Error **errp)
     T239GpuState *s = T239_GPU(dev);
 
     s->regs = g_new0(uint32_t, GPU_SIZE / 4);
+    for (unsigned f = 0; f < NUM_FALCONS; f++) {
+        s->falcon_dmem[f] = g_malloc0(FALCON_DMEM_SIZE);
+    }
+    s->gsp_emem = g_malloc0(GSP_EMEM_SIZE);
     s->read_seen = bitmap_new(GPU_SIZE / 4);
     memory_region_init_io(&s->iomem, OBJECT(dev), &t239_gpu_ops, s, "t239-gpu", GPU_SIZE);
     sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem);
+    /* nonstall, stall0, stall1, stall2: subtrees 0-3 */
+    for (unsigned t = 0; t < FUNC_INTR_SUBTREES; t++) {
+        sysbus_init_irq(SYS_BUS_DEVICE(dev), &s->irq[t]);
+    }
 }
 
 static void t239_gpu_class_init(ObjectClass *klass, void *data)

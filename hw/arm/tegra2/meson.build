@@ -84,6 +84,7 @@ arm_ss.add(files(
   'buttons/buttons.c',
   'joycon/joycon.c',
   'dummyi2c/dummyi2c.c',
+  'sensors.c',
   'max77851_rtc/max77851_rtc.c',
   'bh1730fvc.c',
   't239_gpio/t239_gpio.c',
@@ -98,6 +99,7 @@ arm_ss.add(files(
   't239_dpaux/t239_dpaux.c',
   't239_falcon/t239_falcon.c',
   't239_gpu/t239_gpu.c',
+  't239_host1x/t239_host1x.c',
 
   'ahb/host1x/core/cdma/cdma.c',
   'ahb/host1x/core/cdma/cmd_processor.c',

@@ -123,16 +123,66 @@ normal boot launched stock boot2, PCV, PSC, Bus, Settings, USB and HTC.
     geometry describes a 64 KiB page across two LTCs with two slices each.
     The driver now allocates its 16 MiB compression-tag backing store.
     The virtual GPU exposes its zero-valued device identifier at reset.
-  - Normal and no-ASLR boots now reach a later scheduler setup failure.
-    Cleanup in nvservices faults at main+0x92048 with FAR 0x40. The normal
-    boot terminates nvservices before nvdrv:s registers. vi2:v remains absent.
-    A repeat headless boot after adding display scanout reached the same
-    nvservices termination and service waits. The clock and graphics geometry
-    are provisional.
+  - nvservices now finishes starting and registers nvdrvdbg, nvgem:c,
+    nvgem:cd, nvdrv:v, nvdrv:s and nvdrv:t; vi2 then registers vi2:v, vi2:m1
+    and vi2:m2. What it took (2026-12-19):
+    - GSP: hwcfg (0x110108: 64 KiB IMEM/DMEM; 0x11012c: one IMEM/DMEM port,
+      DMEM tag width 8 so EMEM starts at DMEM 0x10000) and 8 KiB of EMEM
+      (0x110abc). Starting it through the falcon CPUCTL (0x110100) sets the
+      boot ROM result (0x11165c) and runs a stand-in for the GSP scheduler
+      firmware. It posts the init message (command queue log id 0 at EMEM 0,
+      message queue log id 1 at 0x1000), answers every command with a STATUS
+      reply of the same unit and sequence, and answers QUERY_NO_OF_DOMAINS
+      with 1. The protocol is nvgpu rel-36's (gsp_cmd.h, gsp_msg.c).
+    - Falcon IMEM/DMEM ports (auto-increment) for the PMU, GSP, FECS, GPCCS
+      and GPC0 GPCCS; DMEM is stored, IMEM discarded.
+    - The Ampere interrupt tree at 0xb80000 (leaf, leaf enable set/clear,
+      top, top enable) drives four GIC lines: nonstall SPI 67, stall SPIs 68,
+      70 and 71 (nvservices' CreateInterruptEvent 100, 102 and 103). The
+      GSP's vector is 0x9b. GICv2m is no longer created with t239-memmap
+      (it claimed SPIs 48-111).
+    - Runlist doorbell IDs 0 and 1 and two copy engines (0x022444): nvgpu
+      needs an async copy engine on its own runlist (-22 otherwise).
+  - Host1x syncpoints (`hw/arm/tegra2/t239_host1x`): per-VM apertures at
+    0x13e40000 + n*0x10000 (n = 0 nvservices, 1 gsv1, 3 gsv3, 4 gsv4,
+    5 vi2.autogen; interrupt SPI 320 + 8n). Syncpoint values and thresholds
+    are shared, interrupt enable and status are per VM. CPU_INCR, INT_STATUS,
+    INT_ENABLE/DISABLE, SYNCPT and INT_THRESH offsets are inferred from
+    the clients' accesses. This ended gsv4's 44k-read poll.
   - The loader skips ASLR for a program when the SD card holds
     `atmosphere/config/no_aslr/<program id>`. nvservices is marked, so it
     loads at 0x8000000 and GDB breakpoints work. Attach right after
     `gdbserver` through `tools\qmp.py`.
+- Boot failures cleared on 2026-12-19 (the latest normal boot: 72 starts, one
+  termination, audio's):
+  - FS: IDeviceOperator (SD card inserted, eMMC HS400, no game card) and the
+    [S2] command 800 OpenStorageDeviceManager, IStorageDeviceManager (IsInserted
+    false; OpenOperator; OpenDetectionEvent, 3, OpenDevice, OpenStorage and
+    Invalidate fail with UnsupportedOperation as on the console) and
+    IStorageDeviceOperator (every operation unsupported, IDs logged). The
+    operator's signatures come from erpt's proxy; its buffers carry attribute
+    0x45/0x46 and arrive with HIPC mode 1 (NonSecure). erpt queries device
+    types 2, 3 and 4. Also SetSdCardEncryptionSeed (ignored),
+    SetSdCardAccessibility/IsSdCardAccessible, DeleteSaveDataFileSystem-
+    BySaveDataAttribute, OpenImageDirectoryFileSystem (/Album on User,
+    /Nintendo/Album on the SD card), commands 502/503 (awaken-ready
+    notifiers), GetAndClearErrorInfo and GetAndClearMemoryReportInfo (empty),
+    and save data info readers (commands 60, 61, 68; ISaveDataInfoReader).
+  - spl:gc 2002 (gc's first request): an output pointer buffer, three input
+    pointer buffers and a u32. gc sends 0x60 bytes, a 12-byte and a 16-byte
+    value with index 0 and wants 0x60 bytes back, which looks like AES-GCM
+    with a secure-monitor key. The inputs are logged; the output is zeroed.
+  - pcv's zero-result break was its power-off path: ptm asked bpc to shut the
+    console down, pcv wrote the PMIC and aborted when the machine kept
+    running. With empty TMP451 and MAX17050 registers ptm saw an empty
+    battery. Both now use the Switch 1 machine's register tables
+    (`hw/arm/tegra2/sensors.c`, shared with tegrax1.c). The MAX77986 charger
+    (0x6b on 0x03190000) is still blank.
+  - Diagnostics: sm logs each process's first connection to each service;
+    the sf server logs the command ID, buffer counts and buffer modes of a
+    request it rejects; the kernel logs CreateInterruptEvent calls and caps
+    the "[ipc] ... server side closed" report at 64; bpmpmr collapses
+    identical repeated I2C transactions (Bus polls PMIC register 0x1d).
 - Debug PM logs failed launches and Mesosphère logs four-byte panic results.
   An opt-in fatal:u logger captured Settings' error during bring-up. The normal
   KIP leaves fatal:u available for the firmware.
@@ -221,11 +271,12 @@ Use only trusted inputs because the emulator enables native semihosting.
    needs them. Track nvservices at its scheduler initialization failure.
    Use the normal boot to check for lasting nvdrv:s and vi2:v registration
    and to capture the first real window submissions.
-2. Investigate audio 0xc9c99 after successful ADSP vector readback at
-   0x0a740700, PCV's zero-result break, gc's unsupported SPL command 2002
-   (0x25a0b) and erpt 0x177202. PGL now gets successful Loader replies
-   using a type-A argument buffer. The latest normal boot logged 75 starts,
-   including repeat creport launches. This is not a count of live services.
+2. Audio 0xc9c99: audio writes the ADSP exception vectors (read back at
+   0x0a740700), opens fatal:u and panics, so it is probably waiting for the
+   ADSP firmware to answer. Decide between running the ADSP core and a
+   high-level mailbox stand-in, as for VIC and the GSP. Then model the
+   MAX77986 charger and check what Bus wants from PMIC register 0x1d. am
+   and appletAE do not register yet.
    The BH1730FVC model provides fixed lighting in polling mode. Interrupts,
    manual integration and physical calibration remain untested.
    Programs ending d659 and d65f remain absent from the dump.
