@@ -1,0 +1,78 @@
+# Switch 2 ("Ounce") research emulator: working plan
+
+Goal: run Switch 2 firmware as close to the real system as possible. Nintendo's own
+system modules run unmodified; the pieces we don't have (kernel, secure monitor, FS and
+the other boot-package modules) are replaced Atmosphère-style by faithful
+reimplementations (Ozone / Mesosphère / stratosphere, plus our own FS).
+
+## Pieces and where they live
+
+| Piece | Location | Notes |
+|---|---|---|
+| QEMU (machine models) | this repo (branch `slop`), built in `build\` with MSYS2 UCRT64 | Build: see "Building" below |
+| Kernel (Mesosphère), stratosphere | Ozone fork, checked out next to this repo | alula's Atmosphère fork with Ounce board work. Build with `LIBNX=<libnx-ounce>/nx`; never `make install` libnx-ounce |
+| Firmware 23.0.1 (decrypted userland) | `<FIRMWARE_DIR>` (local) | 90 system programs; no kernel, no boot-package modules |
+| FS reference | `<FS_ELF>` (stock code) and our own FS dumps (full data + memory map), kept locally | Same build. Neither copy has RELRO |
+| Module inventory | `ounce\inventory\` (generated locally, not committed) | Made by `ounce\tools\npdm_inventory.py` |
+
+## Status (2026-12-18)
+
+- QEMU builds from the fork on Windows. `scripts/symlink-install-tree.py` now skips the
+  `qemu-bundle` tree when Windows refuses symlinks (no Developer Mode); data files come from
+  `-L pc-bios` instead.
+- Mesosphère's `qemu_virt_a57_debug` target builds and **boots in QEMU**: through the kernel loader,
+  MMU and KASLR relocation, core init, and stops where expected because no initial processes
+  (INI1) are packed in yet. Three fixes in the Ozone fork:
+  1. `libmesosphere/.../board/qemu/virt/kern_k_memory_layout.hpp`: add the missing
+     `MinimumMemoryManagerAlignmentShifts`.
+  2. `mesosphere/kernel/source/arch/arm64/init/start.s`: include `kern_assembly_macros.h`
+     (the EL2-to-EL1 path, only built for non-NX boards, uses `ERET_WITH_SPECULATION_BARRIER`).
+  3. `mesosphere/kernel_ldr/kernel_ldr.ld`: align the end of `.data` to 8 bytes. A 1-byte
+     global left `__bss_start__` odd, and the loader's 8-byte BSS clear faults with the MMU off.
+     (The linker script isn't a make dependency: delete `kernel_ldr.elf` to relink.)
+- Launch: `ounce\run-mesosphere-virt.ps1` (visible console window, log in `ounce\logs\`,
+  QMP on 127.0.0.1:4444, `ounce\tools\qmp.py` sends monitor commands; `gdbserver tcp::1234`
+  through QMP then `aarch64-none-elf-gdb` for exception registers).
+
+## What the firmware needs (from the inventory)
+
+- **Kernel version declared: 27.0** by every module (Switch 1 firmware 20.x declares 19.x/20.x-era values).
+- **73 of 90 modules are pure software**: only system calls and IPC, no hardware. These are the
+  first ones that can run unmodified once the kernel and sm/pm/loader/fs are up.
+- **17 modules touch hardware**: Bus, nvservices, nvkernel, host1x, gsv1/3/4, vi2.autogen,
+  tsec.autogen, usb.gen2, pcie, audio, hid, sdcard, gc, ptm.prod, pcv. The physical ranges and
+  IRQs they declare are the T239 device map to model, in the locally generated inventory.
+- **New system calls** beyond Switch 1's table: 0x80 (SetMemoryAttribute-like, GpuSharable;
+  documented by ouncebrew) and **0x81, 0x82, 0x84, 0x85, 0x87, 0x88 (undocumented)**, used only by
+  nvkernel, gsv1 and nvservices: the GPU stack. They block the GPU path, not the early boot.
+
+## Next steps, in order
+
+1. **First userland on qemu-virt.** Pack Atmosphère's stratosphere boot modules as KIPs into the
+   image (`build_mesosphere.py ... *.kip`) and get sm + pm + loader running. Needs the
+   stratosphere build (libnx-ounce, not installed). Then a stub FS that serves a directory, so
+   loader can start a **real** pure-software module from the dump.
+2. **Kernel for Switch 2.** Switch the target from `qemu-virt`/A57 to the Ounce board and
+   A78C, declare kernel version 27.0 behaviour, add SVC 0x80. GICv3 driver if T239 needs it.
+3. **T239 machine in QEMU** (`hw/arm/t239/`), grown from `virt`: 8× cortex-A78C-class CPUs,
+   12 GB at 0x80000000, 31.25 MHz timer, interrupt controller, UART, then devices in the order
+   the firmware demands them (inventory).
+4. **FS reimplementation** guided by fs.elf (stock code) and the dump (memory map, data).
+5. **GPU stack**: identify SVC 0x81-0x88 from nvkernel/gsv1/nvservices code; host1x and the
+   Ampere GPU at register level.
+
+## Building
+
+QEMU (MSYS2 UCRT64 shell):
+
+    cd /d/ClaudeProj/tegra_slopemu_fork/build
+    ../configure --target-list=aarch64-softmmu --enable-gcrypt --enable-sdl3 --enable-opengl \
+      --enable-slirp --disable-werror --disable-docs --disable-gtk --disable-guest-agent --disable-tools
+    ninja qemu-system-aarch64.exe
+
+Mesosphère (devkitPro MSYS2 shell), then package with Windows Python because the devkitPro
+shell has no `python`:
+
+    cd /d/ClaudeProj/Ozone/mesosphere && make -j8 qemu_virt_a57_debug
+    python build_mesosphere.py kernel_ldr/out/qemu_virt_arm64_armv8a/debug/kernel_ldr.bin \
+      kernel/out/qemu_virt_arm64_armv8a/debug/kernel.bin out/qemu_virt_arm64_armv8a/debug/mesosphere.bin
