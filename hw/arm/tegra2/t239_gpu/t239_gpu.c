@@ -27,7 +27,7 @@
  *             no cache to flush, so they clear at once.
  *
  * Topology (provisional, Ampere register layout as nvgpu reads it):
- * 1 GPC with 6 TPCs (12 SMs) in 3 PES of 2 TPCs, 1 zcull unit, 2 ROPs,
+ * 1 GPC with 6 TPCs (12 SMs) in 3 PES of 2 TPCs, 4 ZCULL banks, 2 ROPs,
  * 1 FBP, 2 LTCs with 2 slices each.
  *   0x022430/34/38  TOP num_gpcs / tpc_per_gpc / num_fbps
  *   0x022454        TOP num_ltcs
@@ -36,8 +36,9 @@
  *   0x500c30+4*pes  GPC0 PD pes_tpc_id_mask
  *   0x12006c/74/78  PRI ringmaster enum_ltc / enum_fbp / enum_gpc
  *   0x004c7c        FB hshub_prg_config: num_hshubs (2:1) = 1
- *   0x17e3f4        LTCS cbc_param: slices_per_ltc in 31:28,
- *                   cache line size 512 << 27:24
+ *   0x17e280        LTCS CBC_PARAM: bytes per compression tag line per slice
+ *   0x17e3f4        LTCS CBC_PARAM2: slices per LTC, cache line size,
+ *                   and GOBs per compression tag line per slice
  * The fuse block (0x820000) reads 0 (nothing floorswept) except the PMU
  * fuses: nvgpu requires the PMU's RISC-V core (fuse_pmu_dcs, 0x820af8)
  * and its boot ROM (fuse_pmu_nvriscv_bre_en, 0x820b00).
@@ -75,6 +76,14 @@ OBJECT_DECLARE_SIMPLE_TYPE(T239GpuState, T239_GPU)
 
 #define NUM_GPCS              1
 #define NUM_TPC_PER_GPC       6
+#define NUM_ZCULL_BANKS       4
+#define NUM_LTCS              2
+#define NUM_SLICES_PER_LTC    2
+
+/* Each compression tag line describes a 64 KiB page spread across all
+ * slices. A 512-byte GOB has two bytes of compression status. */
+#define GOBS_PER_CTAG_LINE_PER_SLICE ((64 * 1024) / (512 * NUM_LTCS * NUM_SLICES_PER_LTC))
+#define CTAG_LINE_BYTES_PER_SLICE (2 * GOBS_PER_CTAG_LINE_PER_SLICE)
 
 #define PMC_BOOT_0            0x000000
 #define PMC_BOOT_0_GA10F_A1   0x17e000a1
@@ -102,6 +111,11 @@ OBJECT_DECLARE_SIMPLE_TYPE(T239GpuState, T239_GPU)
 #define FECS_REGLIST_IMAGE_SIZE  0x1000u
 #define FECS_PREEMPT_IMAGE_SIZE  0x40000u
 
+#define FUSE_PDI_LO           0x820344
+#define FUSE_PDI_HI           0x820348
+#define FUSE_PDI_STATUS       0x823000
+#define FUSE_PDI_LOADED       (1u << 1)
+
 #define FB_MMU_CTRL           0x100c80
 #define FB_MMU_CTRL_IDLE      0x00108000u   /* pri_fifo_space 16, pri_fifo_empty */
 
@@ -112,17 +126,20 @@ static const struct {
     { 0x022430, NUM_GPCS },     /* TOP num_gpcs */
     { 0x022434, NUM_TPC_PER_GPC }, /* TOP tpc_per_gpc */
     { 0x022438, 1 },            /* TOP num_fbps */
-    { 0x022454, 2 },            /* TOP num_ltcs */
+    { 0x022454, NUM_LTCS },     /* TOP num_ltcs */
     { 0x022460, 3 },            /* TOP num_pes_per_gpc */
     { 0x022480, 2 },            /* TOP num_rop_per_gpc */
-    { 0x502608, (1 << 16) | NUM_TPC_PER_GPC }, /* GPC0 fs_gpc */
+    /* GA10B's full ZCULL bank count. The driver rejects a partial count below
+     * the number of TPCs. Use the same provisional geometry for GA10F. */
+    { 0x502608, (NUM_ZCULL_BANKS << 16) | NUM_TPC_PER_GPC }, /* GPC0 fs_gpc */
     { 0x500c30, 0x03 },         /* GPC0 PES0: TPC 0-1 */
     { 0x500c34, 0x0c },         /* GPC0 PES1: TPC 2-3 */
     { 0x500c38, 0x30 },         /* GPC0 PES2: TPC 4-5 */
-    { 0x12006c, 2 },            /* PRI ringmaster enum_ltc */
+    { 0x12006c, NUM_LTCS },     /* PRI ringmaster enum_ltc */
     { 0x120074, 1 },            /* PRI ringmaster enum_fbp */
     { 0x120078, NUM_GPCS },     /* PRI ringmaster enum_gpc */
-    { 0x17e3f4, 0x20000000 },   /* LTCS cbc_param: 2 slices, 512 B lines */
+    { 0x17e280, CTAG_LINE_BYTES_PER_SLICE },
+    { 0x17e3f4, (NUM_SLICES_PER_LTC << 28) | GOBS_PER_CTAG_LINE_PER_SLICE },
     { 0x004c7c, 1 << 1 },       /* FB hshub_prg_config: 1 HSHUB */
     { 0x820af8, 1 },            /* fuse_pmu_dcs: RISC-V core selected */
     { 0x820b00, 1 },            /* fuse_pmu_nvriscv_bre_en */
@@ -231,7 +248,13 @@ static uint64_t t239_gpu_read(void *opaque, hwaddr off, unsigned size)
     T239GpuState *s = opaque;
     uint32_t v = s->regs[off / 4];
 
-    if (off == FB_MMU_CTRL) {
+    /* The virtual GPU has no fused device identifier. Its zero-valued
+     * identifier is available at reset, so no shadow-load wait is needed. */
+    if (off == FUSE_PDI_STATUS) {
+        v = FUSE_PDI_LOADED;
+    } else if (off == FUSE_PDI_LO || off == FUSE_PDI_HI) {
+        v = 0;
+    } else if (off == FB_MMU_CTRL) {
         v |= FB_MMU_CTRL_IDLE;
     }
 

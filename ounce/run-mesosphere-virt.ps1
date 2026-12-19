@@ -9,7 +9,9 @@ param(
     # QEMU -d log items. "int" adds every exception; its output goes to logs\qemu-debug.log.
     [string]$Debug = "guest_errors,unimp",
     # Run the console window hidden (log-only runs). Show it for display tests.
-    [switch]$Hidden
+    [switch]$Hidden,
+    # Open the SDL display while retaining serial and semihosting logs.
+    [switch]$ShowDisplay
 )
 $repo = Split-Path -Parent $PSScriptRoot
 
@@ -26,12 +28,16 @@ $qemuArgs = @(
     "-m", "4G",
     "-kernel", $Image,
     "-semihosting-config", "enable=on,target=native,userspace=on",
-    "-nographic",
     "-nic", "none",
     "-L", (Join-Path $repo "pc-bios"),
     "-qmp", "tcp:127.0.0.1:4444,server,wait=off",
     "-d", $Debug
 )
+if ($ShowDisplay) {
+    $qemuArgs += @("-display", "sdl3", "-serial", "mon:stdio")
+} else {
+    $qemuArgs += "-nographic"
+}
 if ($Debug -match '\bint\b') {
     # Exception logs are large: keep them out of the console log.
     $qemuArgs += @("-D", (Join-Path (Split-Path $Log) "qemu-debug.log"))

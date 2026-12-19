@@ -115,10 +115,20 @@ normal boot launched stock boot2, PCV, PSC, Bus, Settings, USB and HTC.
   - FECS is high level. Starting it posts init complete in mailbox 0, and
     pushed methods get the mailbox answers nvgpu's op table waits for.
     Context image sizes are provisional.
-  - nvservices then registers nvdrv:s/v/t, nvgem:c/cd and nvdrvdbg. The GPU
-    power-on (nvservices+0x67240 through thunk 0x1724) still fails after
-    FECS starts, now with -1, so nvservices later dereferences its null
-    host1x global (0x105868) and vi2/gc see 0x25a0b.
+  - GPU power-on now completes its initial callback table. FECS accepted
+    init complete before the former -1. The driver rejected a zero rate from
+    clkrst clock 0x40000429 when it configured the FECS watchdog. The board
+    now starts that clock at a provisional 300 MHz.
+  - Four ZCULL banks per GPC pass the driver's topology check. The CBC
+    geometry describes a 64 KiB page across two LTCs with two slices each.
+    The driver now allocates its 16 MiB compression-tag backing store.
+    The virtual GPU exposes its zero-valued device identifier at reset.
+  - Normal and no-ASLR boots now reach a later scheduler setup failure.
+    Cleanup in nvservices faults at main+0x92048 with FAR 0x40. The normal
+    boot terminates nvservices before nvdrv:s registers. vi2:v remains absent.
+    A repeat headless boot after adding display scanout reached the same
+    nvservices termination and service waits. The clock and graphics geometry
+    are provisional.
   - The loader skips ASLR for a program when the SD card holds
     `atmosphere/config/no_aslr/<program id>`. nvservices is marked, so it
     loads at 0x8000000 and GDB breakpoints work. Attach right after
@@ -126,6 +136,35 @@ normal boot launched stock boot2, PCV, PSC, Bus, Settings, USB and HTC.
 - Debug PM logs failed launches and Mesosphère logs four-byte panic results.
   An opt-in fatal:u logger captured Settings' error during bring-up. The normal
   KIP leaves fatal:u available for the firmware.
+
+### Display scanout and Ampere code reuse
+
+- QEMU ramfb on the T239 board displayed two pixel-checked XRGB8888 frames
+  with a padded stride. The NVDisplay model now also handles guest C67E
+  window 0 DMA commands. On UPDATE it reads the image through the T239
+  SMMU and presents it on a QEMU display console. It accepts 32-bit RGB and
+  BGR pixels in pitch-linear and block-linear layouts, supports cropping
+  and uses nearest-neighbor scaling. The old Tegra display engine and
+  NVDisplay now share the same block-linear address calculation.
+- Synthetic qtest and QMP runs pixel-checked RGB/BGR scanout, padded linear
+  and tiled layouts, crop and scaling, a wrapped pushbuffer, and window
+  disable. An out-of-bounds DMA context and an unmapped page each preserved
+  the last complete frame. This verified single-window scanout without
+  relying on the stock menu booting. Multi-window blending, YUV, window
+  completion and display timing remain open.
+- [SeriyOunce](https://github.com/ouncebrew/seriyounce) at `c8db0d47f1c8` is
+  an MIT-licensed reference. Its shader translator is the smallest reuse
+  boundary. A standalone .NET probe used `IGpuAccessor` to translate a
+  synthetic SM80 compute shader to a 901-byte GLSL string and a 1,016-byte
+  SPIR-V module. This verified translation only. QEMU has no integration
+  with the translator yet.
+- For Ampere command handling, start with SeriyOunce's
+  `RootTableUpdater.cs`, `ComputeQmdV3.cs` and `ThreedClassState.cs` for
+  root-table slots, compute queue metadata and shader addresses. Its GPU
+  engine depends on Ryujinx guest memory, synchronization and graphics
+  APIs. The existing Maxwell implementation in
+  `hw/arm/tegra2/ahb/gpu/core` is a candidate for reusing host backend code
+  once the required Ampere command subset is known.
 
 ### Running the userland image
 
@@ -139,6 +178,7 @@ Use tools/mknand/mknand.exe only on a new image path. Rebuilding a disk erases i
 Run tools/build-data-romfs.ps1 for the system data titles in the dump.
 Rebuild the QEMU executable before running the updated launcher.
 Run run-mesosphere-virt.ps1 with the default max CPU and mesosphere-kips.bin.
+Use `-ShowDisplay` to open the SDL3 display while keeping the serial log.
 The cortex-a57 CPU stopped after listing the initial processes in testing.
 Use only trusted inputs because the emulator enables native semihosting.
 `-Debug "guest_errors,unimp,int"` also logs every exception, to logs\qemu-debug.log.
@@ -175,13 +215,12 @@ Use only trusted inputs because the emulator enables native semihosting.
 
 ## Next steps, in order
 
-1. Find the -1 in nvservices' GPU power-on after FECS starts. Trace from
-   nvservices+0x67240 (no_aslr base 0x8000000) and the GPU log
-   (`t239-gpu:` lines, polls are reported). Expect more FECS methods, GR
-   status registers and the PMU's command queues. Answer them at a high
-   level, not by running NVIDIA's firmware. Then check that nvservices
-   stays up and that vi2 and gc no longer get 0x25a0b. The earlier display
-   DMA 0xd401 is fixed (see the status above).
+1. Extend the synthetic NVDisplay test to two windows. Implement window
+   ownership and position, depth ordering, alpha blending and completion
+   behavior. Exercise frame timing and add pixel formats as the client
+   needs them. Track nvservices at its scheduler initialization failure.
+   Use the normal boot to check for lasting nvdrv:s and vi2:v registration
+   and to capture the first real window submissions.
 2. Investigate audio 0xc9c99 after successful ADSP vector readback at
    0x0a740700, PCV's zero-result break, gc's unsupported SPL command 2002
    (0x25a0b) and erpt 0x177202. PGL now gets successful Loader replies
@@ -195,13 +234,13 @@ Use only trusted inputs because the emulator enables native semihosting.
    independently. The observed boot path exercises setting the attribute and
    locking. Verify the exact hardware behavior before relying on it for DMA.
    Implement remote memory when required.
-4. Get a known test framebuffer on screen through QEMU. Verify pixel format,
-   stride, buffer layout and frame updates. Then trace how the firmware
-   produces its display layers. If it submits GPU work, translate only the
-   commands and shaders needed for the UI and run them on a CPU backend.
-5. Composite the firmware layers on the CPU, including scaling and alpha
-   blending. Verify that controller input moves focus on the stock HOME
-   menu, opens System Settings and returns to HOME without a stalled frame.
+4. Trace how the firmware produces its display layers once the services
+   are available. If it submits GPU work, use SeriyOunce as a reference
+   for the required Ampere methods and use its shader translator where
+   the HOME menu needs it. Validate the command and memory interfaces
+   against synthetic submissions before wiring up a CPU rendering backend.
+5. Verify the first stock HOME frame and steady presentation. Verify that
+   controller input moves focus, opens System Settings and returns to HOME.
    Reassess full GPU emulation after this milestone.
 
 ## Bring-up reference

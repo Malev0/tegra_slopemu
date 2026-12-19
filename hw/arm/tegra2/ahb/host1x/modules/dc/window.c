@@ -18,6 +18,7 @@
  */
 
 #include "tegra_common.h"
+#include "tegra_block_linear.h"
 
 #include "exec/memory.h"
 #include "ui/console.h"
@@ -173,41 +174,6 @@ uint32_t read_window(display_window *win, uint32_t offset, int st)
     return 0;
 }
 
-/* A GOB is 64 bytes by 8 rows; see the Tegra X1 TRM, block linear surfaces. */
-#define GOB_WIDTH_SHIFT  6
-#define GOB_HEIGHT_SHIFT 3
-#define GOB_SHIFT        (GOB_WIDTH_SHIFT + GOB_HEIGHT_SHIFT)
-
-/* Scatter the low bits of @value into the set bits of @mask. */
-static uint32_t pdep32(uint32_t value, uint32_t mask)
-{
-    uint32_t result = 0;
-
-    for (uint32_t bit = 1; mask; bit <<= 1) {
-        uint32_t lowest = mask & -mask;
-
-        if (value & bit) {
-            result |= lowest;
-        }
-        mask &= mask - 1;
-    }
-    return result;
-}
-
-/* Byte offset of byte column @xb, row @y in a block linear surface. */
-static uint64_t block_linear_offset(uint32_t xb, uint32_t y, uint32_t gobs_x,
-                                    uint32_t block_height_log2)
-{
-    uint64_t block_size = (uint64_t)gobs_x << (GOB_SHIFT + block_height_log2);
-    uint32_t block_y = y >> (GOB_HEIGHT_SHIFT + block_height_log2);
-    uint32_t gob_y = (y >> GOB_HEIGHT_SHIFT) & ((1u << block_height_log2) - 1);
-
-    return block_y * block_size +
-           ((uint64_t)(xb >> GOB_WIDTH_SHIFT) << (GOB_SHIFT + block_height_log2)) +
-           ((uint64_t)gob_y << GOB_SHIFT) +
-           pdep32(xb, 0x12f) + pdep32(y, 0xd0);
-}
-
 static void free_window_surface(display_window *win)
 {
     qemu_free_displaysurface(win->surface);
@@ -294,11 +260,11 @@ static WindowSource window_source(display_window *win, uint32_t width, uint32_t 
     } else {
         /* Block linear: the line stride is the surface width in bytes. */
         uint32_t rows = src.v_offset + height;
-        uint32_t blocks_y = DIV_ROUND_UP(rows, 1u << (GOB_HEIGHT_SHIFT + src.bh));
+        uint32_t blocks_y = DIV_ROUND_UP(rows, 1u << (TEGRA_GOB_HEIGHT_SHIFT + src.bh));
 
-        src.gobs_x = DIV_ROUND_UP(src.stride, 1u << GOB_WIDTH_SHIFT);
+        src.gobs_x = DIV_ROUND_UP(src.stride, 1u << TEGRA_GOB_WIDTH_SHIFT);
         src.begin = 0;
-        src.size = ((uint64_t)src.gobs_x << (GOB_SHIFT + src.bh)) * blocks_y;
+        src.size = ((uint64_t)src.gobs_x << (TEGRA_GOB_SHIFT + src.bh)) * blocks_y;
     }
     return src;
 }
@@ -330,7 +296,7 @@ static void fetch_surface(display_window *win, const WindowSource *src, uint8_t 
         for (uint32_t x = 0; x < src->linesize;) {
             uint64_t xb = (uint64_t)src->h_offset + x;
             uint32_t n = MIN(16 - (xb & 15), src->linesize - x);
-            uint64_t off = block_linear_offset(xb, src->v_offset + y, src->gobs_x, src->bh);
+            uint64_t off = tegra_block_linear_offset(xb, src->v_offset + y, src->gobs_x, src->bh);
 
             /* Bytes outside the surface (bad offsets or sizes) are black. */
             if (xb + n > src->stride || off + n > src->size) {
