@@ -37,8 +37,24 @@ normal boot launched stock boot2, PCV, PSC, Bus, Settings, USB and HTC.
 - QEMU virt now accepts num-spis. The launcher sets 672 SPIs for 704 total IRQs.
   The monitor confirmed both the original 288-IRQ default and the 704-IRQ
   configuration. This clears Bus's kernel OutOfRange launch error.
-- PCV, Bus and USB now wait for dt. PCIe returns kernel InvalidAddress
-  (0xcc01) during process creation, before its entry point runs.
+- dt (`stratosphere/dt_ounce`, program ID 0x0400000000000007, provisional) serves
+  the console's own device tree from the DeviceTreeBlob BIS partition. Copy
+  `DeviceTreeBlob.bin` from the NAND dump to `ounce\dtb\` (gitignored); FS serves
+  it as BIS partition 35. See the command table below.
+- QEMU runs virt with `t239-memmap=on`: DRAM at 0x80000000, the kernel loaded at
+  0x84000000 above the firmware's DRAM carveouts, no flash/PCIe/RTC/GPIO/virtio,
+  and an unimplemented-device region over 0x0-0x80000000 that logs every
+  register access the firmware makes (`-d unimp`). virt's GIC and UART stay.
+- With PAuth enabled at EL2 (HCR_EL2.API/APK, in the kernel and in QEMU's PSCI
+  CPU start), boot2 launches the whole system: 52 processes, including am, ns,
+  account, audio, es, fatal and the GPU services (gsvm, gsv1/3/4).
+- Known failures at this point:
+  - pcv gets i2c but never registers clkrst (it talks to the PMIC through Bus's
+    I2C, which has no controller model yet). Bus and host1x wait for clkrst.
+  - pcie: fatal 0xc06 after registering pcie and pcie:log.
+  - nvservices (0x19): the loader rejects its NPDM (0x809, InvalidMeta).
+  - nvkernel: fatal 0x1003. glue: fatal 0x7d402. fatal: 0x815.
+  - Programs 0x...d659 and 0x...d65f are not in the dump (0x7d402).
 - Debug PM logs failed launches and Mesosphère logs four-byte panic results.
   An opt-in fatal:u logger captured Settings' error during bring-up. The normal
   KIP leaves fatal:u available for the firmware.
@@ -48,7 +64,7 @@ normal boot launched stock boot2, PCV, PSC, Bus, Settings, USB and HTC.
 From the Ozone mesosphere directory in PowerShell after building the debug modules:
 
     $b = 'qemu_virt_arm64_armv8a/debug'
-    $kips = foreach ($k in 'sm','pm','loader','spl','fs','ncm','boot_ounce') {
+    $kips = foreach ($k in 'sm','pm','loader','spl','fs','ncm','dt_ounce','boot_ounce') {
         (Resolve-Path "../stratosphere/$k/out/nintendo_ounce_arm64_armv8a/debug/$k.kip" -ErrorAction Stop).Path
     }
     python build_mesosphere.py "kernel_ldr/out/$b/kernel_ldr.bin" "kernel/out/$b/kernel.bin" "out/$b/mesosphere-kips.bin" @kips
@@ -61,6 +77,7 @@ Rebuild the QEMU executable before running the updated launcher.
 Run run-mesosphere-virt.ps1 with the default max CPU and mesosphere-kips.bin.
 The cortex-a57 CPU stopped after listing the initial processes in testing.
 Use only trusted inputs because the emulator enables native semihosting.
+`-Debug "guest_errors,unimp,int"` also logs every exception, to logs\qemu-debug.log.
 
 ## Earlier kernel bring-up (2026-12-18)
 - QEMU builds from the fork on Windows. `scripts/symlink-install-tree.py` now skips the
@@ -94,11 +111,30 @@ Use only trusted inputs because the emulator enables native semihosting.
 
 ## Next steps, in order
 
-1. **Serve the emulated device tree.** Add a read-only dt TIPC service with a
-   validated DTB and actual emulated devices. A libfdt-backed service is the
-   proposed starting point. Preserve the distinction between a successful
-   lookup with no match and an IPC failure.
-   [Public DT service reference](https://www.switchbrew.org/wiki/Switch_2%3A_DT_services).
+1. **Serve the emulated device tree.** Done for the commands pcv, Bus and USB
+   use. [Public DT service reference](https://www.switchbrew.org/wiki/Switch_2%3A_DT_services).
+   Layouts come from the clients' code. Node offsets are struct-block offsets
+   (root 0). Results are module 28: description 1 (0x21c) when a node lookup
+   finds nothing (first child, next sibling, child by path, path), description 2
+   (0x41c) for a missing property or the root's parent.
+
+   | Cmd | Request | Reply |
+   |---|---|---|
+   | 0 | A: path | node |
+   | 4 | node | parent |
+   | 5 | A: path, node | child |
+   | 7 | B: s32[count], count, node | written count |
+   | 9 | node | bool enabled (status absent, "okay" or "ok") |
+   | 10 | A: name, node | bool |
+   | 11 | A: name, node | size |
+   | 12 | A: name, B: out, node, byte offset | bytes written |
+   | 15 | node | interrupt count |
+   | 16 | B: 12-byte entries, count, node, index | written count; entry = GIC id (SPI n + 32), flags, 0 |
+   | 18 | B: addresses, B: sizes, count, node, address width, size width, index, u8 flags | written count |
+   | 19, 20 | node | first child / next sibling |
+   | 21 | B: path, node | (none) |
+   | 24 | A: compatible, start (-1 = root) | node, status (negative ends the search) |
+
    - PCV and Bus first send command 24 with a compatible string and start
      offset -1. The reply is Result, signed node offset, then signed lookup
      status. A negative lookup status ends the search. PCV first looks for
@@ -110,11 +146,12 @@ Use only trusted inputs because the emulator enables native semihosting.
    - Bus requests register ranges with command 18 after a match. It sends
      two output buffers and six u32 words in the order count, node,
      address width, size width, register index and flags.
-2. **Separate T239 MMIO from guest RAM.** Investigate the exact PCIe capability
-   rejected with 0xcc01. The current virt RAM starts at 0x40000000 and overlaps
-   some of PCIe's requested T239 ranges. Build the T239 memory map and preserve
-   the kernel's mapping checks. Bring up clocks, GPIO, I2C, RTC and other devices
-   in the order the firmware asks for them.
+2. **Model the T239 devices the firmware waits on.** The address map is done
+   (see above). Next is the I2C controller and the PMIC behind it, so pcv can
+   register clkrst; then clocks, GPIO and RTC, in the order the firmware asks for
+   them. The unimplemented-device log shows each register access. The Switch 2
+   device names, io pool extents and DRAM carveout layout are still provisional;
+   the debug kernel logs AttachDeviceAddressSpace and CreateIoPool/CreateIoRegion.
 3. **Trace the next boot2 wave.** Verify service readiness for the remaining
    boot modules. Use boot logs and the fatal reporter to identify failures.
    Validate the savedata and ROMFS operations that the newly launched modules use.

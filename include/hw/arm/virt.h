@@ -40,6 +40,10 @@
 #include "hw/intc/arm_gicv3_common.h"
 #include "qom/object.h"
 
+/* Tegra T239 (Switch 2) address map, enabled with the t239-memmap property. */
+#define VIRT_T239_DRAM_BASE    0x80000000ULL
+#define VIRT_T239_KERNEL_BASE  0x84000000ULL
+
 #define NUM_GICV2M_SPIS       64
 #define NUM_VIRTIO_TRANSPORTS 32
 #define NUM_SMMU_IRQS          4
@@ -158,6 +162,7 @@ struct VirtMachineState {
     OnOffAuto acpi;
     VirtGICType gic_version;
     uint32_t num_spis;
+    bool t239_memmap;
     VirtIOMMUType iommu;
     bool default_bus_bypass_iommu;
     VirtMSIControllerType msi_controller;

@@ -5,7 +5,9 @@ param(
     [string]$Log = (Join-Path $PSScriptRoot "logs\mesosphere-virt.log"),
     [string]$Msys = "C:\msys64\ucrt64\bin",
     [int]$Cpus = 4,
-    [string]$Cpu = "max"
+    [string]$Cpu = "max",
+    # QEMU -d log items. "int" adds every exception; its output goes to logs\qemu-debug.log.
+    [string]$Debug = "guest_errors,unimp"
 )
 $repo = Split-Path -Parent $PSScriptRoot
 
@@ -16,7 +18,7 @@ New-Item -ItemType Directory -Force (Split-Path $Log) | Out-Null
 $env:PATH = "$Msys;$env:PATH"
 
 $qemuArgs = @(
-    "-machine", "virt,virtualization=on,gic-version=2,num-spis=672",
+    "-machine", "virt,virtualization=on,gic-version=2,num-spis=672,t239-memmap=on",
     "-cpu", $Cpu,
     "-smp", "$Cpus",
     "-m", "4G",
@@ -26,8 +28,13 @@ $qemuArgs = @(
     "-nic", "none",
     "-L", (Join-Path $repo "pc-bios"),
     "-qmp", "tcp:127.0.0.1:4444,server,wait=off",
-    "-d", "guest_errors,unimp"
-) -join ' '
+    "-d", $Debug
+)
+if ($Debug -match '\bint\b') {
+    # Exception logs are large: keep them out of the console log.
+    $qemuArgs += @("-D", (Join-Path (Split-Path $Log) "qemu-debug.log"))
+}
+$qemuArgs = $qemuArgs -join ' '
 
 $inner = "`$env:PATH='$Msys;' + `$env:PATH; " +
          "`$host.UI.RawUI.WindowTitle = 'Mesosphere on QEMU virt (Ctrl+A then X to quit)'; " +

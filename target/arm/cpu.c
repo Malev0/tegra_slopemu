@@ -647,6 +647,13 @@ void arm_emulate_firmware_reset(CPUState *cpustate, int target_el)
         /* Set EL2 state so code can run at EL1. */
         if (env->aarch64) {
             env->cp15.hcr_el2 |= HCR_RW;
+            /*
+             * Firmware that drops to EL1 lets it use pointer authentication,
+             * as the EL3 setup above does with SCR_EL3.API/APK.
+             */
+            if (cpu_isar_feature(aa64_pauth, cpu)) {
+                env->cp15.hcr_el2 |= HCR_API | HCR_APK;
+            }
         }
     }
 

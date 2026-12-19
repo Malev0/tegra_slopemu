@@ -83,6 +83,7 @@
 #include "hw/virtio/virtio-md-pci.h"
 #include "hw/virtio/virtio-iommu.h"
 #include "hw/char/pl011.h"
+#include "hw/misc/unimp.h"
 #include "qemu/guest-random.h"
 
 static GlobalProperty arm_virt_compat[] = {
@@ -1838,6 +1839,11 @@ static void virt_set_memmap(VirtMachineState *vms, int pa_bits)
         vms->memmap[i] = base_memmap[i];
     }
 
+    if (vms->t239_memmap) {
+        /* Tegra DRAM starts at 0x80000000; everything below is device space. */
+        vms->memmap[VIRT_MEM].base = VIRT_T239_DRAM_BASE;
+    }
+
     if (ms->ram_slots > ACPI_MAX_RAM_SLOTS) {
         error_report("unsupported number of memory slots: %"PRIu64,
                      ms->ram_slots);
@@ -2147,8 +2153,20 @@ static void machvirt_init(MachineState *machine)
         memory_region_add_subregion_overlap(secure_sysmem, 0, sysmem, -1);
     }
 
-    firmware_loaded = virt_firmware_init(vms, sysmem,
-                                         secure_sysmem ?: sysmem);
+    /*
+     * With the T239 map there is no boot flash: virt's flash banks would sit on
+     * T239 registers (GPIO at 0x02200000, for one).
+     */
+    if (vms->t239_memmap) {
+        for (n = 0; n < ARRAY_SIZE(vms->flash); n++) {
+            object_unparent(OBJECT(vms->flash[n]));
+            vms->flash[n] = NULL;
+        }
+        firmware_loaded = false;
+    } else {
+        firmware_loaded = virt_firmware_init(vms, sysmem,
+                                             secure_sysmem ?: sysmem);
+    }
 
     /* If we have an EL3 boot ROM then the assumption is that it will
      * implement PSCI itself, so disable QEMU's internal implementation
@@ -2327,7 +2345,9 @@ static void machvirt_init(MachineState *machine)
     memory_region_add_subregion(sysmem, vms->memmap[VIRT_MEM].base,
                                 machine->ram);
 
-    virt_flash_fdt(vms, sysmem, secure_sysmem ?: sysmem);
+    if (!vms->t239_memmap) {
+        virt_flash_fdt(vms, sysmem, secure_sysmem ?: sysmem);
+    }
 
     create_gic(vms, sysmem);
 
@@ -2379,13 +2399,16 @@ static void machvirt_init(MachineState *machine)
 
     vms->highmem_ecam &= (!firmware_loaded || aarch64);
 
-    create_rtc(vms);
+    if (!vms->t239_memmap) {
+        create_rtc(vms);
 
-    create_pcie(vms);
+        /* virt's PCIe windows cover T239 host1x, PCIe and GPU registers. */
+        create_pcie(vms);
+    }
 
     if (has_ged && aarch64 && firmware_loaded && virt_is_acpi_enabled(vms)) {
         vms->acpi_dev = create_acpi_ged(vms);
-    } else {
+    } else if (!vms->t239_memmap) {
         create_gpio_devices(vms, VIRT_GPIO, sysmem);
     }
 
@@ -2401,12 +2424,23 @@ static void machvirt_init(MachineState *machine)
      * (which will be automatically plugged in to the transports). If
      * no backend is created the transport will just sit harmlessly idle.
      */
-    create_virtio_devices(vms);
+    if (!vms->t239_memmap) {
+        create_virtio_devices(vms);
+    }
 
     vms->fw_cfg = create_fw_cfg(vms, &address_space_memory);
     rom_set_fw(vms->fw_cfg);
 
-    create_platform_bus(vms);
+    if (!vms->t239_memmap) {
+        create_platform_bus(vms);
+    } else {
+        /*
+         * T239 device space: every register the firmware touches that no
+         * modelled device claims lands here, reads as zero and is logged
+         * with "-d unimp". virt's GIC and UART stay mapped above it.
+         */
+        create_unimplemented_device("t239-mmio", 0, VIRT_T239_DRAM_BASE);
+    }
 
     if (machine->nvdimms_state->is_enabled) {
         const struct AcpiGenericAddress arm_virt_nvdimm_acpi_dsmio = {
@@ -2423,6 +2457,14 @@ static void machvirt_init(MachineState *machine)
     vms->bootinfo.ram_size = machine->ram_size;
     vms->bootinfo.board_id = -1;
     vms->bootinfo.loader_start = vms->memmap[VIRT_MEM].base;
+    if (vms->t239_memmap) {
+        /*
+         * Load the kernel above the firmware's DRAM carveouts (host1x at
+         * 0x80c00000, nvkernel at 0x82000000-0x83400000). A raw AArch64 image
+         * is placed 0x80000 past loader_start.
+         */
+        vms->bootinfo.loader_start = VIRT_T239_KERNEL_BASE - 0x80000;
+    }
     vms->bootinfo.get_dtb = machvirt_dtb;
     vms->bootinfo.skip_dtb_autoload = true;
     vms->bootinfo.firmware_loaded = firmware_loaded;
@@ -3027,6 +3069,20 @@ static int virt_kvm_type(MachineState *ms, const char *type_str)
     return fixed_ipa ? 0 : requested_pa_size;
 }
 
+static bool virt_get_t239_memmap(Object *obj, Error **errp)
+{
+    VirtMachineState *vms = VIRT_MACHINE(obj);
+
+    return vms->t239_memmap;
+}
+
+static void virt_set_t239_memmap(Object *obj, bool value, Error **errp)
+{
+    VirtMachineState *vms = VIRT_MACHINE(obj);
+
+    vms->t239_memmap = value;
+}
+
 static void virt_get_num_spis(Object *obj, Visitor *v, const char *name,
                              void *opaque, Error **errp)
 {
@@ -3192,6 +3248,15 @@ static void virt_machine_class_init(ObjectClass *oc, void *data)
                               virt_get_num_spis, virt_set_num_spis, NULL, NULL);
     object_class_property_set_description(oc, "num-spis",
                                           "Number of GIC shared peripheral interrupts");
+
+    object_class_property_add_bool(oc, "t239-memmap", virt_get_t239_memmap,
+                                   virt_set_t239_memmap);
+    object_class_property_set_description(oc, "t239-memmap",
+                                          "Use the Tegra T239 (Switch 2) address map: "
+                                          "DRAM at 0x80000000, the kernel loaded at "
+                                          "0x84000000, no flash, PCIe, RTC, GPIO or "
+                                          "virtio-mmio, and an unimplemented-device "
+                                          "region over the rest of device space");
 
     object_class_property_add_str(oc, "iommu", virt_get_iommu, virt_set_iommu);
     object_class_property_set_description(oc, "iommu",
