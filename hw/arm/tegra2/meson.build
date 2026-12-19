@@ -84,6 +84,7 @@ arm_ss.add(files(
   'buttons/buttons.c',
   'joycon/joycon.c',
   'dummyi2c/dummyi2c.c',
+  'max77851_rtc/max77851_rtc.c',
 
   'ahb/host1x/core/cdma/cdma.c',
   'ahb/host1x/core/cdma/cmd_processor.c',

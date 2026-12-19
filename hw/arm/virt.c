@@ -997,6 +997,10 @@ static void create_t239_i2c(const VirtMachineState *vms)
         { 0x031c0000, 0x1f, { 0x4c, 0x29, 0x1a } }, /* TMP451, BH1730FVC, ALC5658 */
         { 0x0c250000, 0x20, { 0x36 } },             /* MAX17050 fuel gauge */
         { 0x031e0000, 0x21, { 0 } },                /* disabled */
+        /* BPMP-owned bus (nintendo,driver = "bpmpmrq"): the CPU reaches it only */
+        /* through bpmpmr:i, whose reimplementation drives this controller.       */
+        /* MAX77851 PMIC, DA9092 x2, MAX77801; the MAX77851 RTC is added below.   */
+        { 0x031a0000, 0x1d, { 0x3c, 0x6a, 0x69, 0x18 } },
     };
 
     for (size_t i = 0; i < ARRAY_SIZE(controllers); i++) {
@@ -1008,6 +1012,9 @@ static void create_t239_i2c(const VirtMachineState *vms)
                            qdev_get_gpio_in(vms->gic, controllers[i].spi));
         for (size_t j = 0; j < ARRAY_SIZE(controllers[i].devices) && controllers[i].devices[j]; j++) {
             i2c_slave_create_simple(tegra_i2c_get_bus(dev), "dummyi2c", controllers[i].devices[j]);
+        }
+        if (controllers[i].base == 0x031a0000) {
+            i2c_slave_create_simple(tegra_i2c_get_bus(dev), "max77851-rtc", 0x68);
         }
     }
 }
