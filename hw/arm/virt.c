@@ -91,6 +91,8 @@
 #include "tegra2/t239_xusb_padctl/t239_xusb_padctl.h"
 #include "tegra2/t239_smmu/t239_smmu.h"
 #include "tegra2/t239_spi/t239_spi.h"
+#include "tegra2/t239_pcie/t239_pcie.h"
+#include "tegra2/t239_regs/t239_regs.h"
 #include "hw/ssi/ssi.h"
 #include "hw/usb/xhci.h"
 #include "qemu/guest-random.h"
@@ -2182,6 +2184,89 @@ static void virt_cpu_post_init(VirtMachineState *vms, MemoryRegion *sysmem)
 }
 
 /*
+ * T239 blocks that only hold register values but are polled in a loop:
+ * the fan tachometer (ptm.prod) and the PWM controllers (Bus).
+ */
+static void create_t239_regs(const char *name, hwaddr base, uint32_t size, uint32_t reset0)
+{
+    DeviceState *dev = qdev_new(TYPE_T239_REGS);
+
+    qdev_prop_set_string(dev, "name", name);
+    qdev_prop_set_uint32(dev, "size", size);
+    qdev_prop_set_uint32(dev, "reset0", reset0);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, base);
+}
+
+/* A register file with initial values given as offset, value pairs. */
+static void create_t239_regs_init(const char *name, hwaddr base, uint32_t size,
+                                  const uint32_t *init, int count)
+{
+    DeviceState *dev = qdev_new(TYPE_T239_REGS);
+    QList *list = qlist_new();
+    int i;
+
+    for (i = 0; i < count; i++) {
+        qlist_append_int(list, init[i]);
+    }
+    qdev_prop_set_string(dev, "name", name);
+    qdev_prop_set_uint32(dev, "size", size);
+    qdev_prop_set_array(dev, "init", list);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, base);
+}
+
+static void create_t239_misc(void)
+{
+    /*
+     * host1x common block (0x13e00000): host1x checks 0x48ec bit 0 at
+     * start-up and waits for bit 1, so both are set. The rest of host1x
+     * is not modelled yet.
+     */
+    static const uint32_t host1x_common_init[] = { 0x48ec, 0x3 };
+
+    int i;
+
+    /* Tachometer: TACH0 period field (bits 19:0) of a fan spinning at a steady rate. */
+    create_t239_regs("t239-tach", 0x039c0000, 0x10000, 0x00002000);
+    /* ptm.prod's io range 0x0d280000+0x2000, read periodically in strides of 0xc: not identified yet. */
+    create_t239_regs("t239-ptm-0d28", 0x0d280000, 0x2000, 0);
+    create_t239_regs_init("t239-host1x-common", 0x13e00000, 0x10000,
+                          host1x_common_init, ARRAY_SIZE(host1x_common_init));
+    /* vi2.autogen's io range in the host1x aperture, polled at 0x8000-0x8700. */
+    create_t239_regs("t239-host1x-13e9", 0x13e90000, 0xb000, 0);
+    for (i = 0; i < 8; i++) {
+        char name[16];
+
+        snprintf(name, sizeof(name), "t239-pwm%d", i + 1);
+        create_t239_regs(name, 0x03280000 + i * 0x10000, 0x10000, 0);
+    }
+}
+
+/*
+ * T239 PCIe root complexes C1-C3 (pcie's io ranges and interrupts): APPL
+ * glue, DBI, unrolled iATU and the downstream configuration window.
+ */
+static void create_t239_pcie(VirtMachineState *vms)
+{
+    int c;
+
+    for (c = 0; c < 3; c++) {
+        DeviceState *dev = qdev_new(TYPE_T239_PCIE);
+        SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
+        hwaddr cfg = 0x30000000 + c * 0x02000000;
+
+        qdev_prop_set_uint32(dev, "controller", c + 1);
+        sysbus_realize_and_unref(sbd, &error_fatal);
+        sysbus_mmio_map(sbd, 0, 0x14100000 + c * 0x20000);  /* APPL */
+        sysbus_mmio_map(sbd, 1, cfg + 0x80000);              /* DBI */
+        sysbus_mmio_map(sbd, 2, cfg + 0x40000);              /* iATU */
+        sysbus_mmio_map(sbd, 3, cfg);                        /* configuration window */
+        sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(vms->gic, 45 + 2 * c));
+    }
+}
+
+/*
  * T239 SPI controllers (device tree spi@...). Bus drives them; the console
  * sixaxis sensor (an InvenSense ICM-426xx) is chip select 0 of 0x0c260000.
  */
@@ -2584,6 +2669,8 @@ static void machvirt_init(MachineState *machine)
         sysbus_create_simple(TYPE_T239_XUSB_PADCTL, T239_XUSB_PADCTL_BASE, NULL);
         create_t239_usb(vms, sysbus_create_simple(TYPE_T239_SMMU, T239_SMMU_BASE, NULL));
         create_t239_spi(vms);
+        create_t239_pcie(vms);
+        create_t239_misc();
     }
 
     if (machine->nvdimms_state->is_enabled) {

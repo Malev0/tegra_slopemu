@@ -91,6 +91,8 @@ arm_ss.add(files(
   't239_smmu/t239_smmu.c',
   't239_spi/t239_spi.c',
   't239_spi/icm426xx.c',
+  't239_pcie/t239_pcie.c',
+  't239_regs/t239_regs.c',
 
   'ahb/host1x/core/cdma/cdma.c',
   'ahb/host1x/core/cdma/cmd_processor.c',

@@ -17,7 +17,8 @@ reimplementations (Ozone / Mesosphère / stratosphere, plus our own FS).
 
 ## Userland boot status
 
-The seven initial processes are sm, pm, loader, spl, fs, ncm and boot_ounce, in that order.
+The nine initial processes are sm, pm, loader, spl, fs, ncm, dt_ounce,
+bpmpmr_ounce and boot_ounce, in that order.
 FS mounts four FAT partitions from a sparse GPT image. System saves use working and
 committed directories plus metadata, without the console's journal format.
 The partition order follows Switch 1 and remains provisional.
@@ -46,13 +47,12 @@ normal boot launched stock boot2, PCV, PSC, Bus, Settings, USB and HTC.
   and an unimplemented-device region over 0x0-0x80000000 that logs every
   register access the firmware makes (`-d unimp`). virt's GIC and UART stay.
 - With PAuth enabled at EL2 (HCR_EL2.API/APK, in the kernel and in QEMU's PSCI
-  CPU start), boot2 launches the whole system: 52 processes, including am, ns,
+  CPU start), boot2 launches system processes including am, ns,
   account, audio, es, fatal and the GPU services (gsvm, gsv1/3/4).
 - bpmpmr (`stratosphere/bpmpmr_ounce`, program ID 0x0400000000000011, provisional)
   serves clkrst (the Switch 1 IClkrstManager/IClkrstSession layout, which Bus's
-  proxies match), bpmpmr:i (PMIC and RTC I2C through the BPMP; reads return
-  zeros so far) and placeholders for bpmpmr:m/u that log every command. This
-  broke the pcv/Bus deadlock (Bus was waiting for clkrst): Bus registers gpio,
+  proxies match), bpmpmr:i (PMIC and RTC I2C through the BPMP), and partial
+  management and user interfaces. This broke the pcv/Bus deadlock (Bus was waiting for clkrst): Bus registers gpio,
   pinmux, i2c, uart, pwm, spi and pcv registers rgltr.
 - QEMU's Tegra I2C model (`hw/arm/tegra2/apb/i2c`) gained a `t239` mode with the
   MST_FIFO registers. The T239 machine has the eight MMIO I2C controllers from
@@ -66,38 +66,37 @@ normal boot launched stock boot2, PCV, PSC, Bus, Settings, USB and HTC.
   is readable as dumped (CAL0). Settings needs it for set:cal (ptm).
 - `tools\build-data-romfs.ps1` packs every system data title in the dump (80);
   glue needs 0x040000000000080e (time zones).
-- 61 processes run. Known failures:
-  - usb.gen2: fatal 0x58486 after polling its USB-C PD controller (Cypress
-    CYPD6228, I2C 0x08, HPI with 16-bit registers: 8 bytes at 0x0020, DEVICE_MODE
-    at 0x0000, then the response register 0x007E three times). Needs a CCG model.
-    eth, omm and ptm wait on usb:hs, usb:dock and usb:pm.
-  - glue (time:u, ectx, bgtc): fatal 0x322bf. ssl, account, capsrv, sdb, erpt,
-    sdcard and npns wait on it; nifm, nim, es and ns wait behind ssl.
-  - host1x: Break with result 0. vi2, tsec and camera wait on host1x/syncpt;
-    gsv1/3/4 on vi2:v.
-  - nvkernel: fatal 0x1003 (os OutOfMemory). nvservices (0x19): the loader
-    rejects its NPDM (0x809, InvalidMeta); am waits for nvdrv:s.
-  - pcie: fatal 0xc06 (dd OutOfResource) after registering pcie and pcie:log.
-  - Programs 0x...d659 and 0x...d65f are not in the dump (0x7d402).
-  - gc waits for spl:gc, which our spl does not register.
+- The virt board now models the CCG6, GPIO, XUSB, SPI, IMU, BPMP RTC, DMA
+  translation, empty PCIe ports and selected register banks. USB registers
+  usb:hs, usb:dock and usb:pm. Glue registers time:u, ectx and bgtc services.
+  Host1x and syncpt:s register too. Registration alone does not test the devices.
+- The 4 GiB configuration has 1 GiB application, 512 MiB applet and a provisional
+  256 MiB SystemNonSecure pool. SVC 0x90 uses SystemNonSecure and the system
+  resource limit. The earlier 128 MiB test ran out when chat requested 128 MiB
+  after nvkernel and nvservices had mapped 6 and 10 MiB. SVC 0x48 is separate.
+- The loader applies the [19.0.0+ NPDM descriptor rules](https://switchbrew.org/wiki/NPDM#DescVersion).
+  nvservices has DescVersion 3 and DescVersion2 19. It now launches without 0x809.
+- The virt kernel implements SetGpuMemoryAttribute and exclusive GPU
+  share transitions (0x80 through 0x82). Lock returns the first contiguous
+  physical run from an opted-in mapping. Duplicate locks are rejected.
+  Both the normal and fatal_log images reached gpuk:gsv, gpuk:drv, nvdrv:v,
+  nvdrv:s and nvdrv:t. The normal run logged 71 process starts. AM passed
+  nvdrv:s and later waited on caps:sc. Chat passed its allocation and waited
+  on appletAE. There is no display output yet.
 - Debug PM logs failed launches and Mesosphère logs four-byte panic results.
   An opt-in fatal:u logger captured Settings' error during bring-up. The normal
   KIP leaves fatal:u available for the firmware.
 
 ### Running the userland image
 
-From the Ozone mesosphere directory in PowerShell after building the debug modules:
+After building the debug modules, pack them in PowerShell.
 
-    $b = 'qemu_virt_arm64_armv8a/debug'
-    $kips = foreach ($k in 'sm','pm','loader','spl','fs','ncm','dt_ounce','boot_ounce') {
-        (Resolve-Path "../stratosphere/$k/out/nintendo_ounce_arm64_armv8a/debug/$k.kip" -ErrorAction Stop).Path
-    }
-    python build_mesosphere.py "kernel_ldr/out/$b/kernel_ldr.bin" "kernel/out/$b/kernel.bin" "out/$b/mesosphere-kips.bin" @kips
+    # From the QEMU checkout, with the sibling Ozone build in place
+    ./ounce/pack-image.ps1
 
 From this repo's ounce directory, configure ounce-hostfs.cfg using the example.
 Use tools/mknand/mknand.exe only on a new image path. Rebuilding a disk erases its saves.
-Run tools/build-data-romfs.ps1 to pack the extracted Settings data directory into
-romfs/0400000000000818.romfs. Use -DataId for additional extracted system data titles.
+Run tools/build-data-romfs.ps1 for the system data titles in the dump.
 Rebuild the QEMU executable before running the updated launcher.
 Run run-mesosphere-virt.ps1 with the default max CPU and mesosphere-kips.bin.
 The cortex-a57 CPU stopped after listing the initial processes in testing.
@@ -130,13 +129,29 @@ Use only trusted inputs because the emulator enables native semihosting.
 - **17 modules touch hardware**: Bus, nvservices, nvkernel, host1x, gsv1/3/4, vi2.autogen,
   tsec.autogen, usb.gen2, pcie, audio, hid, sdcard, gc, ptm.prod, pcv. The physical ranges and
   IRQs they declare are the T239 device map to model, in the locally generated inventory.
-- **New system calls** beyond Switch 1's table: 0x80 (SetMemoryAttribute-like, GpuSharable;
-  documented by ouncebrew) and **0x81, 0x82, 0x84, 0x85, 0x87, 0x88 (undocumented)**, used only by
-  nvkernel, gsv1 and nvservices: the GPU stack. They block the GPU path, not the early boot.
+- [Switch 2 SVC table](https://switchbrew.org/wiki/SVC) lists GPU attributes
+  (0x80), GPU lock/unlock (0x81/0x82) and remote mapping (0x84/0x85).
+  Remote memory and 0x87/0x88 still need investigation.
 
 ## Next steps, in order
 
-1. **Serve the emulated device tree.** Done for the commands pcv, Bus and USB
+1. Trace vi2.autogen after it registers cec-mgr. Normal and diagnostic boots
+   both hit ESR 0x92000005, FAR 0x38 just after clkrst deasserts 0x400005cb.
+   Capture the faulting registers and module-relative PC, then identify the
+   missing display object or mapping. Check for vi2:v and gsv:s4 afterwards.
+2. Investigate audio and PCV breaks (result zero on the normal run), the
+   PGL request rejected by Loader (0x3480b) and gc's unsupported SPL command
+   2002 (0x25a0b). Programs ending d659 and d65f remain absent from the dump.
+   The diagnostic KIP occupies fatal:u, so use a normal boot to verify fatal.
+3. Test GPU unlock, fragmented mappings, competing locks and process teardown
+   independently. The observed boot path exercises setting the attribute and
+   locking. Verify the exact hardware behavior before relying on it for DMA.
+   Implement remote memory when required. Validate display, rendering and
+   input with homebrew and then the firmware UI.
+
+## Bring-up reference
+
+1. **Serve the firmware device tree.** Done for the commands pcv, Bus and USB
    use. [Public DT service reference](https://www.switchbrew.org/wiki/Switch_2%3A_DT_services).
    Layouts come from the clients' code. Node offsets are struct-block offsets
    (root 0). Results are module 28: description 1 (0x21c) when a node lookup
@@ -174,7 +189,7 @@ Use only trusted inputs because the emulator enables native semihosting.
 2. **Reimplement clkrst and bpmpmr.** Done for the commands Bus uses (see the
    status above). Work out their command layouts from
    the clients (Bus, pcie, host1x, ptm, usb), as for dt, and serve them from a
-   new boot module. Clocks and resets on T239 go through the BPMP, so bpmpmr is
+   boot module. Clocks and resets on T239 go through the BPMP, so bpmpmr is
    likely the transport and clkrst a client of it. Known so far:
    - [SwitchBrew: Switch 2 BPMP services](https://switchbrew.org/wiki/Switch_2:_BPMP_services):
      bpmpmr is a KIP that talks to the BPMP firmware. bpmpmr:i command 0
@@ -188,20 +203,6 @@ Use only trusted inputs because the emulator enables native semihosting.
      SwitchBrew notes that on Switch 2 GetPossibleClockRates returns only the
      minimum and maximum rate. Session layouts still need confirming from the
      clients' code.
-3. **Model the T239 devices the firmware waits on.** The address map and the
-   I2C controllers are done (see above). Next are the devices behind them that
-   the firmware checks (USB-C PD controller, PMIC, fuel gauge), then GPIO and
-   RTC, in the order the firmware asks for them. The unimplemented-device log shows each register access. The Switch 2
-   device names, io pool extents and DRAM carveout layout are still provisional;
-   the debug kernel logs AttachDeviceAddressSpace and CreateIoPool/CreateIoRegion.
-4. **Trace the next boot2 wave.** Verify service readiness for the remaining
-   boot modules. Use boot logs and the fatal reporter to identify failures.
-   Validate the savedata and ROMFS operations that the newly launched modules use.
-5. **Complete the Ounce kernel and graphics path.** Move toward the T239 CPU,
-   memory and interrupt topology, implement the documented GPU memory behavior,
-   and bring up host1x, the display stack and rendering. Validate a homebrew
-   program and the firmware UI before declaring the emulator working.
-
 ## Building
 
 QEMU (MSYS2 UCRT64 shell):
