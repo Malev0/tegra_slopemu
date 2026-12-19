@@ -16,7 +16,7 @@ New-Item -ItemType Directory -Force (Split-Path $Log) | Out-Null
 $env:PATH = "$Msys;$env:PATH"
 
 $qemuArgs = @(
-    "-machine", "virt,virtualization=on,gic-version=2",
+    "-machine", "virt,virtualization=on,gic-version=2,num-spis=672",
     "-cpu", $Cpu,
     "-smp", "$Cpus",
     "-m", "4G",

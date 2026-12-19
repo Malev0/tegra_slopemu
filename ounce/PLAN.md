@@ -22,16 +22,26 @@ FS mounts four FAT partitions from a sparse GPT image. System saves use working 
 committed directories plus metadata, without the console's journal format.
 The partition order follows Switch 1 and remains provisional.
 
-On a fresh test NAND and a second boot with the same NAND, NCM and LR came up.
-The original boot2 launched pcv, psc, settings, usb.gen2 and htc.stub.
-Process creation alone does not mean the services are ready.
+NCM and LR started on both a fresh test NAND and a reused image. The latest
+normal boot launched stock boot2, PCV, PSC, Bus, Settings, USB and HTC.
 
-- Settings opened 0400000000000818 twice. SPL (pid 4) then closed a session with
-  0x3480b (InvalidCmifRequest, type 6, apparent command 3). Settings waited for
-  fatal:u and boot2 and USB waited for set:sys. Identify the SPL port and compare
-  the request descriptors with the service interface before changing dispatch.
-- pcv and psc both called svc::Break(0). Inspect the four-byte result supplied
-  by each process. htc.stub waited for psc:m.
+- SM accepts the existing and Ounce wire layouts for service registration and
+  unregistration. It stores Ounce and NX registrations separately and preserves
+  the existing access and ownership checks. Client lookup still uses the native
+  namespace. PSC no longer closes its startup session and HTC passes its PSC wait.
+- SPL sends the Ounce general commands on spl:mig. Settings can read its system
+  RomFS and passes the observed SPL calls with the virtual device ID and a zero
+  response to command 4, whose full meaning is still undocumented. Boot2 and
+  USB got past their set:sys wait. See the
+  [SPL command table](https://www.switchbrew.org/wiki/SPL_services).
+- QEMU virt now accepts num-spis. The launcher sets 672 SPIs for 704 total IRQs.
+  The monitor confirmed both the original 288-IRQ default and the 704-IRQ
+  configuration. This clears Bus's kernel OutOfRange launch error.
+- PCV, Bus and USB now wait for dt. PCIe returns kernel InvalidAddress
+  (0xcc01) during process creation, before its entry point runs.
+- Debug PM logs failed launches and Mesosphère logs four-byte panic results.
+  An opt-in fatal:u logger captured Settings' error during bring-up. The normal
+  KIP leaves fatal:u available for the firmware.
 
 ### Running the userland image
 
@@ -47,6 +57,7 @@ From this repo's ounce directory, configure ounce-hostfs.cfg using the example.
 Use tools/mknand/mknand.exe only on a new image path. Rebuilding a disk erases its saves.
 Run tools/build-data-romfs.ps1 to pack the extracted Settings data directory into
 romfs/0400000000000818.romfs. Use -DataId for additional extracted system data titles.
+Rebuild the QEMU executable before running the updated launcher.
 Run run-mesosphere-virt.ps1 with the default max CPU and mesosphere-kips.bin.
 The cortex-a57 CPU stopped after listing the initial processes in testing.
 Use only trusted inputs because the emulator enables native semihosting.
@@ -83,15 +94,34 @@ Use only trusted inputs because the emulator enables native semihosting.
 
 ## Next steps, in order
 
-1. Resolve the Settings and PSC startup failures described above and trace subsequent module launches.
-2. **Kernel for Switch 2.** Switch the target from `qemu-virt`/A57 to the Ounce board and
-   A78C, declare kernel version 27.0 behaviour, add SVC 0x80. GICv3 driver if T239 needs it.
-3. **T239 machine in QEMU** (`hw/arm/t239/`), grown from `virt`: 8× cortex-A78C-class CPUs,
-   12 GB at 0x80000000, 31.25 MHz timer, interrupt controller, UART, then devices in the order
-   the firmware demands them (inventory).
-4. **FS reimplementation** guided by fs.elf (stock code) and the dump (memory map, data).
-5. **GPU stack**: identify SVC 0x81-0x88 from nvkernel/gsv1/nvservices code; host1x and the
-   Ampere GPU at register level.
+1. **Serve the emulated device tree.** Add a read-only dt TIPC service with a
+   validated DTB and actual emulated devices. A libfdt-backed service is the
+   proposed starting point. Preserve the distinction between a successful
+   lookup with no match and an IPC failure.
+   [Public DT service reference](https://www.switchbrew.org/wiki/Switch_2%3A_DT_services).
+   - PCV and Bus first send command 24 with a compatible string and start
+     offset -1. The reply is Result, signed node offset, then signed lookup
+     status. A negative lookup status ends the search. PCV first looks for
+     dlg,da9092 and Bus for nvidia,tegra239-aowake.
+   - PCV follows a match with command 4 to get the parent. It then uses
+     command 12 to read #nintendo,devicecode-cells. The latter takes the
+     property-name input buffer, an output buffer, the node and a byte offset.
+     It returns the number of bytes written.
+   - Bus requests register ranges with command 18 after a match. It sends
+     two output buffers and six u32 words in the order count, node,
+     address width, size width, register index and flags.
+2. **Separate T239 MMIO from guest RAM.** Investigate the exact PCIe capability
+   rejected with 0xcc01. The current virt RAM starts at 0x40000000 and overlaps
+   some of PCIe's requested T239 ranges. Build the T239 memory map and preserve
+   the kernel's mapping checks. Bring up clocks, GPIO, I2C, RTC and other devices
+   in the order the firmware asks for them.
+3. **Trace the next boot2 wave.** Verify service readiness for the remaining
+   boot modules. Use boot logs and the fatal reporter to identify failures.
+   Validate the savedata and ROMFS operations that the newly launched modules use.
+4. **Complete the Ounce kernel and graphics path.** Move toward the T239 CPU,
+   memory and interrupt topology, implement the documented GPU memory behavior,
+   and bring up host1x, the display stack and rendering. Validate a homebrew
+   program and the firmware UI before declaring the emulator working.
 
 ## Building
 
@@ -108,3 +138,21 @@ shell has no `python`:
     cd <workspace>/Ozone/mesosphere && make -j8 qemu_virt_a57_debug
     python build_mesosphere.py kernel_ldr/out/qemu_virt_arm64_armv8a/debug/kernel_ldr.bin \
       kernel/out/qemu_virt_arm64_armv8a/debug/kernel.bin out/qemu_virt_arm64_armv8a/debug/mesosphere.bin
+
+### Optional early fatal report logging
+
+Use this diagnostic image if a module waits for fatal:u before the firmware
+crash reporter starts. It logs the caller, Result and policy for fatal reports.
+To build it, copy boot_ounce.json to a separate descriptor and add
+svcCreateSession (0x40), svcAcceptSession (0x41), svcReplyAndReceive (0x43),
+svcReplyAndReceiveWithUserBuffer (0x44) and svcCreateEvent (0x45) under the
+existing syscalls capability. Build boot_ounce with the usual Ounce debug
+settings plus these make overrides. APP_JSON must be an absolute MSYS path.
+
+    'ATMOSPHERE_BUILD_SETTINGS=-DAMS_BUILD_FOR_DEBUGGING -DAMS_OUNCE_BOOT_FATAL_LOG'
+    ATMOSPHERE_BUILD_DIR=build/fatal_log
+    ATMOSPHERE_OUT_DIR=out/fatal_log
+    APP_JSON=<absolute-msys-path-to-diagnostic-descriptor>
+
+Substitute the diagnostic KIP for boot_ounce when packing a separate debug image.
+Keep the normal boot KIP for testing firmware ownership of fatal:u.

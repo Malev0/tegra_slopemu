@@ -98,6 +98,10 @@ Machine-specific options
 
 The following machine-specific options are supported:
 
+num-spis
+  Set the number of GIC shared peripheral interrupt inputs. The default is
+  256. The value must be a multiple of 32 between 256 and 960, inclusive.
+
 secure
   Set ``on``/``off`` to enable/disable emulating a guest CPU which implements the
   Arm Security Extensions (TrustZone). The default is ``off``.

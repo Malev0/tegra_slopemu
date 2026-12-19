@@ -135,7 +135,7 @@ static void arm_virt_compat_set(MachineClass *mc)
 
 
 /* Number of external interrupt lines to configure the GIC with */
-#define NUM_IRQS 256
+#define VIRT_DEFAULT_SPIS 256
 
 #define PLATFORM_BUS_NUM_IRQS 64
 
@@ -796,7 +796,7 @@ static void create_gic(VirtMachineState *vms, MemoryRegion *mem)
     /* Note that the num-irq property counts both internal and external
      * interrupts; there are always 32 of the former (mandated by GIC spec).
      */
-    qdev_prop_set_uint32(vms->gic, "num-irq", NUM_IRQS + 32);
+    qdev_prop_set_uint32(vms->gic, "num-irq", vms->num_spis + GIC_INTERNAL);
     if (!kvm_irqchip_in_kernel()) {
         qdev_prop_set_bit(vms->gic, "has-security-extensions", vms->secure);
     }
@@ -862,7 +862,7 @@ static void create_gic(VirtMachineState *vms, MemoryRegion *mem)
      */
     for (i = 0; i < smp_cpus; i++) {
         DeviceState *cpudev = DEVICE(qemu_get_cpu(i));
-        int intidbase = NUM_IRQS + i * GIC_INTERNAL;
+        int intidbase = vms->num_spis + i * GIC_INTERNAL;
         /* Mapping from the output timer irq lines from the CPU to the
          * GIC PPI inputs we use for the virt board.
          */
@@ -3027,6 +3027,34 @@ static int virt_kvm_type(MachineState *ms, const char *type_str)
     return fixed_ipa ? 0 : requested_pa_size;
 }
 
+static void virt_get_num_spis(Object *obj, Visitor *v, const char *name,
+                             void *opaque, Error **errp)
+{
+    VirtMachineState *vms = VIRT_MACHINE(obj);
+    uint32_t value = vms->num_spis;
+
+    visit_type_uint32(v, name, &value, errp);
+}
+
+static void virt_set_num_spis(Object *obj, Visitor *v, const char *name,
+                             void *opaque, Error **errp)
+{
+    VirtMachineState *vms = VIRT_MACHINE(obj);
+    uint32_t value;
+
+    if (!visit_type_uint32(v, name, &value, errp)) {
+        return;
+    }
+    if (value < VIRT_DEFAULT_SPIS || value > GIC_MAXIRQ - GIC_INTERNAL ||
+        value % 32 != 0) {
+        error_setg(errp, "num-spis must be a multiple of 32 from %d to %d",
+                   VIRT_DEFAULT_SPIS,
+                   (GIC_MAXIRQ - GIC_INTERNAL) / 32 * 32);
+        return;
+    }
+    vms->num_spis = value;
+}
+
 static void virt_machine_class_init(ObjectClass *oc, void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
@@ -3160,6 +3188,11 @@ static void virt_machine_class_init(ObjectClass *oc, void *data)
                                           "Set GIC version. "
                                           "Valid values are 2, 3, 4, host and max");
 
+    object_class_property_add(oc, "num-spis", "uint32",
+                              virt_get_num_spis, virt_set_num_spis, NULL, NULL);
+    object_class_property_set_description(oc, "num-spis",
+                                          "Number of GIC shared peripheral interrupts");
+
     object_class_property_add_str(oc, "iommu", virt_get_iommu, virt_set_iommu);
     object_class_property_set_description(oc, "iommu",
                                           "Set the IOMMU type. "
@@ -3226,6 +3259,8 @@ static void virt_instance_init(Object *obj)
 {
     VirtMachineState *vms = VIRT_MACHINE(obj);
     VirtMachineClass *vmc = VIRT_MACHINE_GET_CLASS(vms);
+
+    vms->num_spis = VIRT_DEFAULT_SPIS;
 
     /* EL3 is disabled by default on virt: this makes us consistent
      * between KVM and TCG for this board, and it also allows us to
