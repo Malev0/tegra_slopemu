@@ -13,6 +13,7 @@
  *   0x100c80  fb_mmu_ctrl: the MMU request FIFO always reads empty
  *             (bit 15) with space for 16 requests (23:16), so TLB
  *             invalidates complete at once.
+ *   0x404170  gr_fe_pwr_mode: power-mode requests complete at once
  *   0x10b388  PMU and GSP RISC-V cpuctl (GSP at 0x111388): starting a
  *             core does not run its boot ROM or NVIDIA's signed firmware;
  *             the boot ROM result (br_retcode, +0x65c) reads PASS at once.
@@ -199,6 +200,8 @@ static const uint32_t t239_gpu_falcons[] = {
 #define FALCON_PORT_AINCR     (1u << 25)
 
 #define FB_MMU_CTRL           0x100c80
+#define GR_FE_PWR_MODE        0x404170
+#define GR_FE_PWR_MODE_REQ    (1u << 4)
 #define FB_MMU_CTRL_IDLE      0x00108000u   /* pri_fifo_space 16, pri_fifo_empty */
 
 static const struct {
@@ -693,6 +696,12 @@ static void t239_gpu_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
     case 0x07000c:
     case 0x070010:
         s->regs[off / 4] = 0;
+        return;
+    case GR_FE_PWR_MODE:
+        /* nvgpu forces FE power on (mode 1:0) with REQ (bit 4) = SEND and
+         * polls until REQ reads DONE (0); the FE has no power gating here,
+         * so the request completes at once. */
+        s->regs[off / 4] = v & ~GR_FE_PWR_MODE_REQ;
         return;
     case FECS_CPUCTL:
     case FECS_CPUCTL_ALIAS:

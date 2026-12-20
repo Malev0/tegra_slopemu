@@ -408,6 +408,17 @@ Use only trusted inputs because the emulator enables native semihosting.
   0x22e6f8. Retail consoles do not need debug mode for HOME.
 - HOME's 0x350ac0 only builds device path strings; HOME's open() is
   0x1f3370, dispatching by path at 0x1f3cb0.
+- NVN queue init (HOME 0x2e1d80 -> 0x2edcc0 -> channel create 0x330100)
+  then failed with NvError 0x3000F: the channel ioctl ALLOC_OBJ_CTX
+  (0xC0104809) returned ETIMEDOUT while nvgpu built the golden context.
+  nvgpu writes `gr_fe_pwr_mode` (0x404170) = 0x12 (force on, REQ=SEND)
+  and polls for REQ (bit 4) to read DONE. The model now completes the
+  request at once. FECS then gets bind_pointer and wfi_golden_save,
+  channel creation returns 0, and HOME and Overlay no longer panic.
+- Tracing nvgpu ioctl errors: nvservices calls each device's ioctl
+  handler at 0x48f30/0x493f8/0x498b8 (command in w1) and maps the
+  returned errno at 0x48f34/0x493fc/0x498bc. Gate GDB breakpoints there
+  on the instruction word, since HOME also runs at 0x8000000.
 - GDB: HOME (0400000000001000) can be put in `no_aslr`. vi2 also loads
   at 0x8000000 and its code is executed at the same addresses, so take
   vi2 out of `no_aslr` while tracing HOME. QEMU's `-s` (launcher
@@ -416,13 +427,15 @@ Use only trusted inputs because the emulator enables native semihosting.
 
 ## Next steps, in order
 
-1. HOME now passes nvnDeviceInitialize and fails in what looks like
-   nvnQueueInitialize (HOME text 0x2e1d80, reached through proc-table
-   entry +1576 from 0x663fb0; the caller aborts at 0x66407c). Find the
-   failing step (channel/TSG/GPFIFO setup through nvservices) with GDB,
-   fix the GPU model, then capture the first stock display and GPU
-   submissions. Check vblank and completion handling on IRQ 226 and keep
-   nvdrv:s, vi2:v and audctl registration in the normal boot check.
+1. HOME and Overlay now pass NVN device and queue initialization and keep
+   running; the usermode doorbell (0xbb0090) is rung. The GPU model does
+   not execute GPFIFO/pushbuffer work yet, so HOME presumably waits on
+   its first submissions. Next: capture the runlist/GPFIFO entries the
+   doorbell announces, decode the pushbuffer methods HOME sends
+   (SeriyOunce as reference), complete semaphores/syncpoint increments
+   so waits finish, then capture the first stock display submission.
+   Check vblank and completion handling on IRQ 226 and keep nvdrv:s,
+   vi2:v and audctl registration in the normal boot check.
 2. Historical audio diagnostics for panic 0xc9c99. The current board
    runs audio successfully with the split AGIC and private GIC. `t239-ape` runs the ADSP
    firmware that audio carries in its rodata (ARMv7 "AudioAdsp.nss"; a
