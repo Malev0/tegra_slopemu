@@ -76,6 +76,35 @@ OBJECT_DECLARE_SIMPLE_TYPE(T239NvDisplayState, T239_NVDISPLAY)
 #define FE_INTR_DISPATCH      PDISP(0x611ec0)
 #define HEAD_VBLANK           (1u << 2)
 #define CTRL_AWAKEN           (1u << 8)
+
+/*
+ * Modeset supervisor (Volta+ display, as nouveau's gv100 driver programs it).
+ * A core UPDATE that changes a head or output raises SUPERVISOR1-3 in turn
+ * (FE_EVT_STAT_CTRL_DISP bits 0-2, reported in 0x611c30 bits 0-2 and acked
+ * at 0x611860). 0x6107ac + 4*head says what each head takes part in
+ * (0x1000: the head changes, 0x10000: its pixel clock changes); RM writes
+ * 0x80000000 to 0x6107a8 to restart the hardware after each stage. The
+ * UPDATE completes after the third stage. Core channel state is readable
+ * at 0x680000 + method (assembly) and 0x688000 + method (armed).
+ */
+#define FE_EVT_CTRL_DISP      PDISP(0x611860)
+#define CTRL_SUPERVISOR_MASK  0x7u
+#define FE_SUPERVISOR_MAIN    PDISP(0x6107a8)
+#define FE_SUPERVISOR_HEAD(h) PDISP(0x6107ac + (h) * 4)
+#define SUPERVISOR_RESTART    (1u << 31)
+#define SUPERVISOR_HEAD_MODESET (1u << 12)
+#define SUPERVISOR_HEAD_CLOCK (1u << 16)
+/* Per-head frame counters, 0x800 apart (dev_disp.h v03_00/v05_01). */
+#define HEAD_LOADV_COUNTER(h)  PDISP(0x61611c + (h) * 0x800)
+#define RG_IN_LOADV_COUNTER(h) PDISP(0x616320 + (h) * 0x800)
+#define RG_DPCA(h)             PDISP(0x616330 + (h) * 0x800)
+#define CORE_STATE_ASSY       PDISP(0x680000)
+#define CORE_STATE_ARMED      PDISP(0x688000)
+#define CORE_STATE_SIZE       0x8000
+#define CORE_HEAD_BASE        0x2000
+#define CORE_HEAD_STRIDE      0x400
+#define CORE_OR_BASE          0x300
+#define CORE_OR_END           0x600
 #define DISPATCH_CTRL         (1u << 12)
 
 /*
@@ -212,6 +241,12 @@ struct T239NvDisplayState {
     /* Core channel state latched from its methods. */
     uint32_t core_notifier_handle;
     uint32_t core_notifier_ctl;
+    /* Modeset supervisor: stage 0 idle, 1-3 waiting for RM's restart. */
+    unsigned supervisor_stage;
+    uint32_t supervisor_heads[T239_NUM_HEADS];
+    AddressSpace *supervisor_as;
+    uint32_t supervisor_update;
+    unsigned supervisor_logs;
 };
 
 /*
@@ -351,7 +386,8 @@ static void update_irq(T239NvDisplayState *s)
     uint32_t *r = s->regs;
     uint32_t head = r[FE_EVT_HEAD0 / 4] & HEAD_VBLANK &
                     r[FE_INTR_MASK_HEAD0 / 4] & r[FE_INTR_EN_HEAD0 / 4];
-    uint32_t ctrl = r[FE_EVT_AWAKEN_WIN / 4] ? CTRL_AWAKEN : 0;
+    uint32_t ctrl = (r[FE_EVT_AWAKEN_WIN / 4] ? CTRL_AWAKEN : 0) |
+                    (r[FE_EVT_CTRL_DISP / 4] & CTRL_SUPERVISOR_MASK);
     uint32_t pending;
 
     ctrl &= r[FE_INTR_MASK_CTRL / 4] & r[FE_INTR_EN_CTRL / 4];
@@ -365,7 +401,13 @@ static void update_irq(T239NvDisplayState *s)
 static void vblank_tick(void *opaque)
 {
     T239NvDisplayState *s = opaque;
+    uint32_t frames;
 
+    /* Head 0 finished a frame: its load-v and frame counters advance. */
+    s->regs[HEAD_LOADV_COUNTER(0) / 4]++;
+    s->regs[RG_IN_LOADV_COUNTER(0) / 4]++;
+    frames = (s->regs[RG_DPCA(0) / 4] >> 16) + 1;
+    s->regs[RG_DPCA(0) / 4] = (frames & 0xffff) << 16;
     s->regs[FE_EVT_HEAD0 / 4] |= HEAD_VBLANK;
     update_irq(s);
     timer_mod(s->vblank_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
@@ -400,14 +442,115 @@ static void update_frame_period(T239NvDisplayState *s)
     }
 }
 
-/* UPDATE: the state is latched at once, so report completion straight away. */
+static void core_update_finish(T239NvDisplayState *s, AddressSpace *as, uint32_t data);
+
+/* Heads an UPDATE reconfigures: compare assembly and armed core state. */
+static void supervisor_heads(T239NvDisplayState *s, uint32_t *heads, bool *any)
+{
+    const uint32_t *assy = &s->regs[CORE_STATE_ASSY / 4];
+    const uint32_t *armed = &s->regs[CORE_STATE_ARMED / 4];
+
+    *any = false;
+    for (unsigned h = 0; h < T239_NUM_HEADS; h++) {
+        unsigned base = (CORE_HEAD_BASE + h * CORE_HEAD_STRIDE) / 4;
+
+        heads[h] = 0;
+        for (unsigned i = 0; i < CORE_HEAD_STRIDE / 4; i++) {
+            if (assy[base + i] != armed[base + i]) {
+                heads[h] |= SUPERVISOR_HEAD_MODESET;
+            }
+        }
+        if (assy[(NVC67D_HEAD0_PIXEL_CLOCK + h * CORE_HEAD_STRIDE) / 4] !=
+            armed[(NVC67D_HEAD0_PIXEL_CLOCK + h * CORE_HEAD_STRIDE) / 4]) {
+            heads[h] |= SUPERVISOR_HEAD_CLOCK;
+        }
+    }
+    /* An output's SET_CONTROL carries the owning heads in bits 7:0. */
+    for (unsigned i = CORE_OR_BASE / 4; i < CORE_OR_END / 4; i++) {
+        if (assy[i] != armed[i]) {
+            uint32_t owners = (assy[i] | armed[i]) & 0xff;
+
+            for (unsigned h = 0; h < T239_NUM_HEADS; h++) {
+                if (owners & (1u << h)) {
+                    heads[h] |= SUPERVISOR_HEAD_MODESET;
+                }
+            }
+        }
+    }
+    for (unsigned h = 0; h < T239_NUM_HEADS; h++) {
+        *any |= heads[h] != 0;
+    }
+}
+
+static void supervisor_raise(T239NvDisplayState *s)
+{
+    /* RM clears the head words after each stage; reload them. */
+    for (unsigned h = 0; h < T239_NUM_HEADS; h++) {
+        s->regs[FE_SUPERVISOR_HEAD(h) / 4] = s->supervisor_heads[h];
+    }
+    s->regs[FE_EVT_CTRL_DISP / 4] |= 1u << (s->supervisor_stage - 1);
+    if (s->supervisor_logs < 64) {
+        s->supervisor_logs++;
+        qemu_log_mask(LOG_UNIMP, "t239-nvdisplay: supervisor %u (heads 0x%x 0x%x)\n",
+                      s->supervisor_stage, s->regs[FE_SUPERVISOR_HEAD(0) / 4],
+                      s->regs[FE_SUPERVISOR_HEAD(1) / 4]);
+    }
+    update_irq(s);
+}
+
+/* RM's restart after a supervisor stage. */
+static void supervisor_restart(T239NvDisplayState *s)
+{
+    if (!s->supervisor_stage) {
+        return;
+    }
+    if (s->supervisor_stage < 3) {
+        s->supervisor_stage++;
+        supervisor_raise(s);
+        return;
+    }
+    s->supervisor_stage = 0;
+    for (unsigned h = 0; h < T239_NUM_HEADS; h++) {
+        s->regs[FE_SUPERVISOR_HEAD(h) / 4] = 0;
+    }
+    core_update_finish(s, s->supervisor_as, s->supervisor_update);
+}
+
+/*
+ * UPDATE: a modeset runs the supervisor sequence first; otherwise the state
+ * is latched at once and completion reported straight away.
+ */
 static void core_update(T239NvDisplayState *s, AddressSpace *as, uint32_t data)
+{
+    uint32_t heads[T239_NUM_HEADS];
+    bool modeset;
+
+    if (s->supervisor_stage) {
+        qemu_log_mask(LOG_GUEST_ERROR, "t239-nvdisplay: core UPDATE during supervisor %u\n",
+                      s->supervisor_stage);
+    }
+    supervisor_heads(s, heads, &modeset);
+    if (modeset && !s->supervisor_stage) {
+        for (unsigned h = 0; h < T239_NUM_HEADS; h++) {
+            s->supervisor_heads[h] = heads[h];
+        }
+        s->supervisor_as = as;
+        s->supervisor_update = data;
+        s->supervisor_stage = 1;
+        supervisor_raise(s);
+        return;
+    }
+    core_update_finish(s, as, data);
+}
+
+static void core_update_finish(T239NvDisplayState *s, AddressSpace *as, uint32_t data)
 {
     uint32_t ctl = s->core_notifier_ctl;
     uint64_t base, limit, addr;
     uint32_t v = cpu_to_le32(NV_DISP_NOTIFIER_STATUS_FINISHED);
     bool changed = s->viewport != s->pending_viewport;
 
+    memcpy(&s->regs[CORE_STATE_ARMED / 4], &s->regs[CORE_STATE_ASSY / 4], CORE_STATE_SIZE);
     s->viewport = s->pending_viewport;
     update_frame_period(s);
     for (unsigned i = 0; i < T239_NUM_WINDOWS; i++) {
@@ -439,6 +582,10 @@ static void core_update(T239NvDisplayState *s, AddressSpace *as, uint32_t data)
 
 static void core_method(T239NvDisplayState *s, AddressSpace *as, uint32_t method, uint32_t data)
 {
+    /* The assembly copy; PUT/GET share its first words. */
+    if (method >= 0x10 && method < CORE_STATE_SIZE && method != NVC67D_UPDATE) {
+        s->regs[(CORE_STATE_ASSY + method) / 4] = data;
+    }
     switch (method) {
     case NVC67D_SET_CONTEXT_DMA_NOTIFIER:
         s->core_notifier_handle = data;
@@ -1135,8 +1282,19 @@ static void t239_nvdisplay_write(void *opaque, hwaddr off, uint64_t v, unsigned 
     switch (off) {
     case FE_EVT_HEAD0:
     case FE_EVT_AWAKEN_WIN:
+    case FE_EVT_CTRL_DISP:
         s->regs[off / 4] &= ~v;
         update_irq(s);
+        return;
+    case FE_SUPERVISOR_MAIN:
+        if (s->supervisor_logs < 64) {
+            s->supervisor_logs++;
+            qemu_log_mask(LOG_UNIMP, "t239-nvdisplay: supervisor restart 0x%08x (stage %u)\n",
+                          (uint32_t)v, s->supervisor_stage);
+        }
+        if (v & SUPERVISOR_RESTART) {
+            supervisor_restart(s);
+        }
         return;
     case FE_INTR_MASK_HEAD0:
     case FE_INTR_MASK_CTRL:
@@ -1174,6 +1332,7 @@ static void t239_nvdisplay_reset(DeviceState *dev)
     memset(s->regs, 0, NVDISP_SIZE);
     s->core_notifier_handle = 0;
     s->core_notifier_ctl = 0;
+    s->supervisor_stage = 0;
     s->pb_device = UINT32_MAX;
     s->pending_viewport = 0;
     s->viewport = 0;
@@ -1191,6 +1350,19 @@ static void t239_nvdisplay_reset(DeviceState *dev)
         if (s->init[i] < NVDISP_SIZE) {
             s->regs[s->init[i] / 4] = s->init[i + 1];
         }
+    }
+    /*
+     * A mode the bootloader left armed on head 0 (see "init") keeps
+     * running: start its frame timer as if an UPDATE had applied it.
+     */
+    {
+        const uint32_t *armed = &s->regs[CORE_STATE_ARMED / 4];
+
+        s->pending_pixel_clock = armed[NVC67D_HEAD0_PIXEL_CLOCK / 4];
+        s->pending_raster_size = armed[NVC67D_HEAD0_RASTER_SIZE / 4];
+        s->pending_viewport = armed[NVC67D_HEAD0_VIEWPORT_SIZE_IN / 4] & 0x7fff7fff;
+        s->viewport = s->pending_viewport;
+        update_frame_period(s);
     }
     update_irq(s);
 }

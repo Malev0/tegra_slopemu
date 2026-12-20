@@ -1633,9 +1633,13 @@ static bool trans_BRA(DisasContext *s, arg_bra *a)
     if (!dc_isar_feature(aa64_pauth, s)) {
         return false;
     }
+    /*
+     * The guarded-page check reads the current PC, which is unknown once
+     * gen_a64_set_pc() has run: do it first, as trans_BR does.
+     */
+    set_btype_for_br(s, a->rn);
     dst = auth_branch_target(s, cpu_reg(s,a->rn), cpu_reg_sp(s, a->rm), !a->m);
     gen_a64_set_pc(s, dst);
-    set_btype_for_br(s, a->rn);
     s->base.is_jmp = DISAS_JUMP;
     return true;
 }

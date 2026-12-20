@@ -2260,6 +2260,54 @@ static void create_t239_misc(VirtMachineState *vms, DeviceState *smmu)
         0x60, 0x00100303,
         0x64, 0x0000003f,
         0x74, 0x00600202,
+        /*
+         * Bootloader handoff: the boot logo leaves the panel lit, so the
+         * core channel's DSI_SET_CONTROL(0) (method 0x500) shows head 0
+         * owning DSI0 in both the assembly (0x680000) and armed (0x688000)
+         * copies, and HEAD_SET_DISPLAY_ID(0, 0) (method 0x2020) holds the
+         * panel's display ID, 0x100. RM reads a head's display IDs from the
+         * assembly copy when it services a supervisor (vi2+0x2a03c0);
+         * without them it refuses the panel's extended VFP and the first
+         * modeset fails.
+         */
+        0x70500, 0x00000001,
+        0x78500, 0x00000001,
+        0x72020, 0x00000100,
+        0x7a020, 0x00000100,
+        /*
+         * ... and head 0 scanning out the 1080x1920 panel at 120 Hz. The
+         * porches are placeholders (the real panel timings come from RM's
+         * DSI tables); RM only needs a running head whose frame counters
+         * advance. Assembly copies first, then the armed ones.
+         *   0x200c PIXEL_CLOCK_FREQUENCY  282.24 MHz
+         *   0x204c VIEWPORT_SIZE_IN       1080x1920
+         *   0x2058 VIEWPORT_SIZE_OUT      1080x1920
+         *   0x2064 RASTER_SIZE            1200x1960
+         *   0x2068 RASTER_SYNC_END        16, 4
+         *   0x206c RASTER_BLANK_END       76, 24
+         *   0x2070 RASTER_BLANK_START     1156, 1944
+         */
+        0x7200c, 0x10d2a400, 0x7204c, 0x07800438, 0x72058, 0x07800438,
+        0x72064, 0x07a804b0, 0x72068, 0x00040010, 0x7206c, 0x0018004c,
+        0x72070, 0x07980484,
+        0x7a00c, 0x10d2a400, 0x7a04c, 0x07800438, 0x7a058, 0x07800438,
+        0x7a064, 0x07a804b0, 0x7a068, 0x00040010, 0x7a06c, 0x0018004c,
+        0x7a070, 0x07980484,
+        /*
+         * Window scalers. RM builds each window's PRECOMP_WIN_PIPE_HDR
+         * caps (CAPA-CAPF, caps +0x780 + w*32) from hardware words at
+         * 0x630100 + w*0x800 (vi2+0x2943b0). CAPA: SCLR_PRESENT, 16-bit
+         * units; CAPD: 4x vertical and horizontal downscaling, 12-bit
+         * scale-factor precision; CAPF: 4096 pixels with 2 taps, 2048
+         * with 5. NVKMS's layer usage bounds come from these; without a
+         * scaler it allows no downscaling and rejects vi2's first modeset.
+         */
+        0x20100, 0x00080210, 0x2010c, 0x5000c000, 0x20114, 0x08001000,
+        0x20900, 0x00080210, 0x2090c, 0x5000c000, 0x20914, 0x08001000,
+        0x21100, 0x00080210, 0x2110c, 0x5000c000, 0x21114, 0x08001000,
+        0x21900, 0x00080210, 0x2190c, 0x5000c000, 0x21914, 0x08001000,
+        0x22100, 0x00080210, 0x2210c, 0x5000c000, 0x22114, 0x08001000,
+        0x22900, 0x00080210, 0x2290c, 0x5000c000, 0x22914, 0x08001000,
     };
 
     int i;
