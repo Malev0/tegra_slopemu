@@ -10,6 +10,10 @@
  * Registers (little endian):
  *   0x000  ID            "T2S1" (0x54325331), read only
  *   0x004  VERSION       1, read only
+ *   0x008  INVALIDATE    64-bit write: bit n set = STREAM[n]'s tables
+ *                        changed. Device models walk the tables on every
+ *                        access; models that mirror a stream's mappings (the
+ *                        ADSP's bus) rebuild their copy.
  *   0x100 + 8 * n        STREAM[n], n = svc::DeviceName (0..63), 64-bit:
  *                        bit 0 valid, bits 47:12 root table physical address.
  *                        0 = device not attached: its DMA faults.
@@ -17,7 +21,7 @@
  * Tables: three levels of 512 64-bit entries over a 39-bit device address,
  * 4 KiB pages only. Entry bit 0 valid, bit 1 read, bit 2 write,
  * bits 47:12 next table or page. Tables are walked on every access (no
- * TLB), so the kernel needs no invalidation.
+ * TLB of our own); the kernel writes INVALIDATE after it changes them.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -36,6 +40,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(T239SmmuState, T239_SMMU)
 
 #define T239_SMMU_ID       0x54325331
 #define T239_SMMU_VERSION  1
+#define REG_INVALIDATE     0x008
 #define REG_STREAM_TABLE   0x100
 
 #define ENTRY_VALID   (1ULL << 0)
@@ -143,9 +148,37 @@ static uint64_t t239_smmu_read(void *opaque, hwaddr offset, unsigned size)
     return 0;
 }
 
+/* Drop cached translations of a stream (emulated CPUs' TLBs). */
+static void t239_smmu_invalidate(T239SmmuStream *st)
+{
+    IOMMUTLBEvent event = {
+        .type = IOMMU_NOTIFIER_UNMAP,
+        .entry = {
+            .target_as = &address_space_memory,
+            .iova = 0,
+            .translated_addr = 0,
+            .addr_mask = (1ULL << ADDRESS_BITS) - 1,
+            .perm = IOMMU_NONE,
+        },
+    };
+
+    memory_region_notify_iommu(&st->iommu, 0, event);
+}
+
 static void t239_smmu_write(void *opaque, hwaddr offset, uint64_t value, unsigned size)
 {
     T239SmmuState *s = opaque;
+
+    if (offset == REG_INVALIDATE || offset == REG_INVALIDATE + 4) {
+        uint64_t mask = size == 8 ? value : (offset & 4) ? value << 32 : (uint32_t)value;
+
+        for (int i = 0; i < T239_SMMU_STREAMS; i++) {
+            if ((mask >> i) & 1) {
+                t239_smmu_invalidate(&s->streams[i]);
+            }
+        }
+        return;
+    }
 
     if (offset >= REG_STREAM_TABLE && offset < REG_STREAM_TABLE + 8 * T239_SMMU_STREAMS) {
         unsigned n = (offset - REG_STREAM_TABLE) / 8;
@@ -165,6 +198,9 @@ static void t239_smmu_write(void *opaque, hwaddr offset, uint64_t value, unsigne
                           s->stream[n] & ENTRY_ADDRESS);
         }
         s->streams[n].faults = 0;
+        if (s->stream[n] != old) {
+            t239_smmu_invalidate(&s->streams[n]);
+        }
         return;
     }
     qemu_log_mask(LOG_GUEST_ERROR, "t239-smmu: write of unknown register 0x%" HWADDR_PRIx "\n", offset);
@@ -177,6 +213,53 @@ static const MemoryRegionOps t239_smmu_ops = {
     .valid = { .min_access_size = 4, .max_access_size = 8 },
     .impl = { .min_access_size = 4, .max_access_size = 8 },
 };
+
+void t239_smmu_walk(DeviceState *smmu, int device_name,
+                    void (*fn)(void *opaque, uint64_t iova, uint64_t pa, uint64_t size),
+                    void *opaque)
+{
+    T239SmmuState *s = T239_SMMU(smmu);
+    uint64_t root = s->stream[device_name];
+    uint64_t run_iova = 0, run_pa = 0, run_size = 0;
+
+    if (!(root & ENTRY_VALID)) {
+        return;
+    }
+    for (unsigned i0 = 0; i0 < 512; i0++) {
+        uint64_t e0 = ldq_le_phys(&address_space_memory, (root & ENTRY_ADDRESS) + i0 * 8);
+        if (!(e0 & ENTRY_VALID)) {
+            continue;
+        }
+        for (unsigned i1 = 0; i1 < 512; i1++) {
+            uint64_t e1 = ldq_le_phys(&address_space_memory, (e0 & ENTRY_ADDRESS) + i1 * 8);
+            if (!(e1 & ENTRY_VALID)) {
+                continue;
+            }
+            for (unsigned i2 = 0; i2 < 512; i2++) {
+                uint64_t e2 = ldq_le_phys(&address_space_memory, (e1 & ENTRY_ADDRESS) + i2 * 8);
+                uint64_t iova = ((uint64_t)i0 << 30) | ((uint64_t)i1 << 21) | ((uint64_t)i2 << 12);
+                uint64_t pa = e2 & ENTRY_ADDRESS;
+
+                if (!(e2 & ENTRY_VALID)) {
+                    continue;
+                }
+                if (run_size && iova == run_iova + run_size && pa == run_pa + run_size) {
+                    run_size += 0x1000;
+                    continue;
+                }
+                if (run_size) {
+                    fn(opaque, run_iova, run_pa, run_size);
+                }
+                run_iova = iova;
+                run_pa = pa;
+                run_size = 0x1000;
+            }
+        }
+    }
+    if (run_size) {
+        fn(opaque, run_iova, run_pa, run_size);
+    }
+}
 
 MemoryRegion *t239_smmu_dma_region(DeviceState *smmu, int device_name)
 {
@@ -220,11 +303,18 @@ static void t239_smmu_class_init(ObjectClass *klass, void *data)
     dc->desc = "T239 research emulator DMA translation unit";
 }
 
+static int t239_smmu_attrs_to_index(IOMMUMemoryRegion *iommu, MemTxAttrs attrs)
+{
+    return 0;
+}
+
 static void t239_smmu_iommu_class_init(ObjectClass *klass, void *data)
 {
     IOMMUMemoryRegionClass *imrc = IOMMU_MEMORY_REGION_CLASS(klass);
 
     imrc->translate = t239_smmu_translate;
+    /* Called unconditionally when a CPU (the ADSP) accesses memory through us. */
+    imrc->attrs_to_index = t239_smmu_attrs_to_index;
 }
 
 static const TypeInfo t239_smmu_types[] = {

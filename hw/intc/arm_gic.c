@@ -62,6 +62,9 @@ static inline int gic_get_remap_cpu(GICState *s, int cpu)
         if (s->cpu_remap[i] == cpu) return i;
     }
 
+    if (s->cpu_remap_default >= 0) {
+        return s->cpu_remap_default;
+    }
     return cpu;
 }
 

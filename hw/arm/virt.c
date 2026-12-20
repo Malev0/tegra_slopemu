@@ -90,6 +90,7 @@
 #include "tegra2/ccg6/ccg6.h"
 #include "tegra2/t239_xusb_padctl/t239_xusb_padctl.h"
 #include "tegra2/t239_smmu/t239_smmu.h"
+#include "tegra2/t239_ape/t239_ape.h"
 #include "tegra2/t239_spi/t239_spi.h"
 #include "tegra2/t239_pcie/t239_pcie.h"
 #include "tegra2/t239_regs/t239_regs.h"
@@ -2260,8 +2261,26 @@ static void create_t239_misc(VirtMachineState *vms, DeviceState *smmu)
 
     int i;
 
-    /* ADSP boot vectors at +0x700 are written and read back before DSP start. */
-    create_t239_regs("t239-adsp", 0x0a740000, 0x1000, 0);
+    /*
+     * Audio processing engine: the ADSP runs its own firmware on Cortex-A9
+     * cores (see t239_ape.c). Exception vectors at 0x0a740000 + 0x700, the
+     * AGIC at 0x0abb1000/0x0abb2000, host interrupt 177 (SPI 145), DRAM
+     * through SMMU device name 1, which audio attaches.
+     */
+    {
+        DeviceState *ape = qdev_new(TYPE_T239_APE);
+        SysBusDevice *sbd = SYS_BUS_DEVICE(ape);
+
+        object_property_set_link(OBJECT(ape), "smmu", OBJECT(smmu), &error_abort);
+        object_property_set_link(OBJECT(ape), "sysmem", OBJECT(get_system_memory()),
+                                 &error_abort);
+        sysbus_realize_and_unref(sbd, &error_fatal);
+        sysbus_mmio_map(sbd, 0, T239_APE_EVP_BASE);
+        sysbus_mmio_map(sbd, 1, T239_APE_AGIC_BASE + 0x1000);
+        sysbus_mmio_map(sbd, 2, T239_APE_AGIC_BASE + 0x2000);
+        sysbus_mmio_map(sbd, 3, T239_APE_RESET_PORT);
+        sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(vms->gic, 145));
+    }
     /* Tachometer: TACH0 period field (bits 19:0) of a fan spinning at a steady rate. */
     create_t239_regs("t239-tach", 0x039c0000, 0x10000, 0x00002000);
     /* GPU (ga10f) BAR0, first 16 MiB: see t239_gpu.c. */

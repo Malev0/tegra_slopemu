@@ -271,12 +271,36 @@ Use only trusted inputs because the emulator enables native semihosting.
    needs them. Track nvservices at its scheduler initialization failure.
    Use the normal boot to check for lasting nvdrv:s and vi2:v registration
    and to capture the first real window submissions.
-2. Audio 0xc9c99: audio writes the ADSP exception vectors (read back at
-   0x0a740700), opens fatal:u and panics, so it is probably waiting for the
-   ADSP firmware to answer. Decide between running the ADSP core and a
-   high-level mailbox stand-in, as for VIC and the GSP. Then model the
-   MAX77986 charger and check what Bus wants from PMIC register 0x1d. am
-   and appletAE do not register yet.
+2. Audio 0xc9c99, ADSP now running (2026-12-19). `t239-ape` runs the ADSP
+   firmware that audio carries in its rodata (ARMv7 "AudioAdsp.nss"; a
+   ADSP DRAM dump matches its code) on emulated Cortex-A9 cores:
+   - Start-up: audio writes the EVP vectors (0x0a740700, reset -> 0xd06cb000),
+     programs the AGIC (dist 0x0abb1000, CPU interface 0x0abb2000; interface 0
+     is the host, output -> SPI 145 = IRQ 177), attaches SMMU device 1 and
+     releases reset 0x40001402 through clkrst. bpmpmr reports every clkrst
+     operation to a paravirtual port at 0x12010000, which starts and stops
+     the cores.
+   - DRAM: QEMU's TCG path through an IOMMU region crashed (a JIT load from
+     the guest address with addend 0). The ADSP's bus now mirrors SMMU
+     stream 1 as RAM aliases (`t239_smmu_walk`), rebuilt on the kernel's
+     INVALIDATE write (0x008, now a 64-bit device mask). Unmapped addresses
+     read zero and are logged.
+   - Four cores: core 0 waits for each core's boot flag, and the firmware
+     names per-core interrupts for cores 1-3. All four leave reset together.
+   - Local RAM: the firmware's memory table lists 0x70000000 (0x18000 bytes)
+     beside DRAM, and its page tables map into it; with four cores, boot
+     copied its stub there. Added as ADSP-private RAM. Built, not yet booted.
+   - Still to do: boot with the local RAM, then follow the ADSP until it
+     answers audio. Audio's unmodelled accesses are the candidates: 0x0a760000,
+     0x0a770000, 0x0a790000 (+0x20 = 0x201, +0 = 0xc0000000, +0x100..0x1f8
+     cleared: probably mailbox or AMC/translation blocks), eight words at
+     0x0a7c0000 + n*0x8000, and A9 SCU offset 0x54 (unmodelled). Audio
+     retries 7 times, then panics 0xc9c99.
+   - Debug: `-Debug "guest_errors,unimp,in_asm" -Extra "-dfilter
+     0x0+0x1000,0xc0000000+0x20000000"` logs ADSP code blocks to
+     `logs\qemu-debug.log`.
+   Then model the MAX77986 charger and check what Bus wants from PMIC
+   register 0x1d. am and appletAE do not register yet.
    The BH1730FVC model provides fixed lighting in polling mode. Interrupts,
    manual integration and physical calibration remain untested.
    Programs ending d659 and d65f remain absent from the dump.

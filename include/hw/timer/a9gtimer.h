@@ -77,6 +77,8 @@ struct A9GTimerState {
     MemoryRegion iomem;
     /* static props */
     uint32_t num_cpu;
+    /* cpu_index of the first CPU this timer serves (CPUs of another cluster). */
+    uint32_t first_cpu_index;
 
     QEMUTimer *timer;
 

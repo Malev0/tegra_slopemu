@@ -53,11 +53,12 @@ static inline int a9_gtimer_get_current_cpu(A9GTimerState *s)
         return 0;
     }
 
-    if (current_cpu->cpu_index >= s->num_cpu) {
-        hw_error("a9gtimer: num-cpu %d but this cpu is %d!\n",
-                 s->num_cpu, current_cpu->cpu_index);
+    if (current_cpu->cpu_index < s->first_cpu_index ||
+        current_cpu->cpu_index - s->first_cpu_index >= s->num_cpu) {
+        hw_error("a9gtimer: num-cpu %d (from %d) but this cpu is %d!\n",
+                 s->num_cpu, s->first_cpu_index, current_cpu->cpu_index);
     }
-    return current_cpu->cpu_index;
+    return current_cpu->cpu_index - s->first_cpu_index;
 }
 
 static inline uint64_t a9_gtimer_get_conv(A9GTimerState *s)
@@ -375,6 +376,7 @@ static const VMStateDescription vmstate_a9_gtimer = {
 
 static Property a9_gtimer_properties[] = {
     DEFINE_PROP_UINT32("num-cpu", A9GTimerState, num_cpu, 0),
+    DEFINE_PROP_UINT32("first-cpu-index", A9GTimerState, first_cpu_index, 0),
     DEFINE_PROP_END_OF_LIST()
 };
 

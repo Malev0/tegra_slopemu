@@ -19,4 +19,13 @@
 /* The address space a device with this svc::DeviceName does DMA through. */
 MemoryRegion *t239_smmu_dma_region(DeviceState *smmu, int device_name);
 
+/*
+ * Call fn for each run of a device's mappings that is contiguous in both
+ * device and physical address, in device-address order. Its INVALIDATE
+ * notifications (IOMMU UNMAP events on the dma region) say when to walk again.
+ */
+void t239_smmu_walk(DeviceState *smmu, int device_name,
+                    void (*fn)(void *opaque, uint64_t iova, uint64_t pa, uint64_t size),
+                    void *opaque);
+
 #endif

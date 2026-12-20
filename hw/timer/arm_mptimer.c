@@ -44,9 +44,9 @@
 
 static inline int get_current_cpu(ARMMPTimerState *s)
 {
-    int cpu_id = current_cpu ? current_cpu->cpu_index : 0;
+    int cpu_id = current_cpu ? current_cpu->cpu_index - (int)s->first_cpu_index : 0;
 
-    if (cpu_id >= s->num_cpu) {
+    if (cpu_id < 0 || cpu_id >= s->num_cpu) {
         hw_error("arm_mptimer: num-cpu %d but this cpu is %d!\n",
                  s->num_cpu, cpu_id);
     }
@@ -225,6 +225,9 @@ static void arm_mptimer_state_change_handler(void *opaque, bool running, RunStat
     for (i = 0; i < ARRAY_SIZE(s->timerblock); i++) {
         TimerBlock *tb = &s->timerblock[i];
 
+        if (!tb->timer) {
+            continue;   /* only num-cpu timer blocks exist */
+        }
         ptimer_transaction_begin(tb->timer);
 
         if (!running)
@@ -335,6 +338,7 @@ static const VMStateDescription vmstate_arm_mptimer = {
 
 static Property arm_mptimer_properties[] = {
     DEFINE_PROP_UINT32("num-cpu", ARMMPTimerState, num_cpu, 0),
+    DEFINE_PROP_UINT32("first-cpu-index", ARMMPTimerState, first_cpu_index, 0),
     DEFINE_PROP_END_OF_LIST()
 };
 

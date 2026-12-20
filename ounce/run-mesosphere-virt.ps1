@@ -11,7 +11,9 @@ param(
     # Run the console window hidden (log-only runs). Show it for display tests.
     [switch]$Hidden,
     # Open the SDL display while retaining serial and semihosting logs.
-    [switch]$ShowDisplay
+    [switch]$ShowDisplay,
+    # Extra QEMU arguments, e.g. "-dfilter 0xd06c0000+0x200000".
+    [string]$Extra = ""
 )
 $repo = Split-Path -Parent $PSScriptRoot
 
@@ -38,9 +40,12 @@ if ($ShowDisplay) {
 } else {
     $qemuArgs += "-nographic"
 }
-if ($Debug -match '\bint\b') {
+if ($Debug -match '\b(int|in_asm|exec|cpu)\b') {
     # Exception logs are large: keep them out of the console log.
     $qemuArgs += @("-D", (Join-Path (Split-Path $Log) "qemu-debug.log"))
+}
+if ($Extra) {
+    $qemuArgs += $Extra
 }
 $qemuArgs = $qemuArgs -join ' '
 

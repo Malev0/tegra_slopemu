@@ -131,6 +131,8 @@ struct GICState {
     uint32_t num_cpu;
 
     int32_t cpu_remap[GIC_NCPU];
+    /* GIC CPU interface for a CPU no cpu-remapN names; -1 keeps cpu_index. */
+    int32_t cpu_remap_default;
 
     MemoryRegion iomem; /* Distributor */
     /* This is just so we can have an opaque pointer which identifies

@@ -107,7 +107,11 @@ static int tcg_init_machine(MachineState *ms)
 #ifdef CONFIG_USER_ONLY
     unsigned max_cpus = 1;
 #else
-    unsigned max_cpus = ms->smp.max_cpus;
+    /*
+     * Machines may add CPUs of other clusters beyond -smp (the T239 ADSP's
+     * Cortex-A9 cores); each needs its own TCG context under MTTCG.
+     */
+    unsigned max_cpus = ms->smp.max_cpus + 4;
 #endif
 
     tcg_allowed = true;

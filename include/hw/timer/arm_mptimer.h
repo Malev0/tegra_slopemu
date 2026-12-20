@@ -45,6 +45,8 @@ struct ARMMPTimerState {
     /*< public >*/
 
     uint32_t num_cpu;
+    /* cpu_index of the first CPU this timer serves (CPUs of another cluster). */
+    uint32_t first_cpu_index;
     TimerBlock timerblock[ARM_MPTIMER_MAX_CPUS];
     MemoryRegion iomem;
 };
