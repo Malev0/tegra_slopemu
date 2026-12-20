@@ -13,6 +13,7 @@
 #define TEGRA_GPU_CORE_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -39,6 +40,9 @@ typedef struct TegraGpuHost {
     void (*log)(void *opaque, const char *msg);
 } TegraGpuHost;
 
+#define TEGRA_GPU_ARCH_GM20B 0
+#define TEGRA_GPU_ARCH_GA10B 1
+
 /* What a channel's GPFIFO looks like, from its instance block. */
 typedef struct TegraGpuChannelDesc {
     uint32_t id;
@@ -46,6 +50,7 @@ typedef struct TegraGpuChannelDesc {
     uint32_t gpfifo_entries;
     uint64_t pdb;           /* Page directory base, GPU physical */
     bool big_page_64k;      /* Big page size is 64 KiB instead of 128 KiB */
+    uint32_t arch;          /* TEGRA_GPU_ARCH_*; 0 for existing callers */
 } TegraGpuChannelDesc;
 
 typedef struct TegraGpuCore TegraGpuCore;
@@ -69,6 +74,15 @@ void tegra_gpu_core_set_trace(TegraGpuCore *core, bool enable);
 /* Process GPFIFO entries [get, put) of a channel. */
 void tegra_gpu_core_submit(TegraGpuCore *core, const TegraGpuChannelDesc *desc,
                            uint32_t get, uint32_t put);
+
+/*
+ * Serialize the channels and engine state (not caches or renderer objects).
+ * Allocates *out with g_malloc; the caller frees it. Call while no
+ * submission is running.
+ */
+size_t tegra_gpu_core_save(TegraGpuCore *core, uint8_t **out);
+/* Replace the state with a saved one; false (state unchanged) if @buf is bad. */
+bool tegra_gpu_core_load(TegraGpuCore *core, const uint8_t *buf, size_t len);
 
 #ifdef __cplusplus
 }

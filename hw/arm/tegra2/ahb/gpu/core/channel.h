@@ -16,6 +16,8 @@
 #include "engine.h"
 #include "memory.h"
 #include "mme.h"
+#include "mme_tu104.h"
+#include "snapshot.h"
 
 namespace tegra_gpu {
 
@@ -23,7 +25,8 @@ class Core;
 
 class Channel {
 public:
-    Channel(Core &core, uint32_t id, uint64_t pdb, bool big_page_64k);
+    Channel(Core &core, uint32_t id, uint64_t pdb, bool big_page_64k,
+            uint32_t arch = TEGRA_GPU_ARCH_GM20B);
 
     uint32_t id() const { return id_; }
     Core &core() { return core_; }
@@ -31,6 +34,10 @@ public:
 
     /* Process GPFIFO entries [get, put). */
     void submit(uint64_t gpfifo_base, uint32_t entries, uint32_t get, uint32_t put);
+
+    /* Host and engine state; load() is for a freshly constructed channel. */
+    void save(SnapWriter &w) const;
+    bool load(SnapReader &r);
 
     /* Services for engines. */
     void syncpt_incr(uint32_t id);
@@ -62,6 +69,7 @@ private:
     void macro_send(Engine &engine, uint32_t method, uint32_t value);
     uint32_t macro_read(Engine &engine, uint32_t method);
     void semaphore(uint32_t control);
+    void semaphore_ampere(uint32_t control);
 
     Core &core_;
     uint32_t id_;
@@ -72,6 +80,10 @@ private:
     std::unordered_map<uint32_t, std::unique_ptr<Engine>> engines_;
 
     Mme mme_;
+    MmeTu104 mme_tu104_; /* Turing-and-later MME (GA10B channels) */
+    bool ampere() const { return memory_.arch() == TEGRA_GPU_ARCH_GA10B; }
+    MmeTu104::MemReadFn mme_mem_read();
+    MmeTu104::MemWriteFn mme_mem_write();
     uint32_t macro_method_ = 0; /* Macro being collected, 0 if none. */
     std::vector<uint32_t> macro_params_;
 };

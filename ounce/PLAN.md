@@ -425,17 +425,78 @@ Use only trusted inputs because the emulator enables native semihosting.
   `-Extra '-s'`) opens the gdbstub at boot; detach from process 2, then
   `attach 3`.
 
+### GPU channel execution (2026-12-20, evening)
+
+- Runlists: nvgpu hands runlists to the GSP scheduler, not to the runlist
+  submit registers. GSP command unit 0x11 (size 72) is a runlist update:
+  +0x08 domain id, +0x0c runlist id, +0x10 entry count, +0x18/+0x1c base
+  (guest physical; the GPU has no SMMU stream here). Units 0x05/0x07 are
+  domain add/update (nvgpu gsp_cmd.h numbering differs past 0x0f).
+- Runlist entries are 16 bytes: TSG header (word0 bit 0 = 1), then channel
+  entries: USERD = word0 & ~0xff | word1 << 32, chid = word2 & 0xfff,
+  instance block = word2 & ~0xfff | word3 << 32. RAMFC word 18/19 hold the
+  GPFIFO base and log2 entries; word 128/129 the PDB (bit 10 = ver2 page
+  tables). USERD word 34/35 are GP_GET/GP_PUT.
+- The usermode doorbell (BAR0 0xbb0090) carries the chid. t239-gpu now finds
+  the channel in the recorded runlists, runs [GP_GET, GP_PUT) through the
+  Switch 1 GPU core on a worker thread and writes GP_GET back to USERD.
+  The core gained the GA10B ver2 5-level GMMU walk, the C76F host methods
+  (SEM_ADDR/PAYLOAD/EXECUTE, WFI, MEM_OP no-ops), Ampere class ids
+  (C797 3D, C7C0 compute, C7B5 copy) and a Turing+ (TU104, 96-bit) MME
+  interpreter with MME DMA (mme_tu104.cc, ported from Seriyounce/Mesa).
+  GR channels without a SET_OBJECT on subchannel 4 get the copy class there.
+- GPU semaphore releases to guest physical 0x60000000 + n * 0x10000 are the
+  host1x syncpoint shim (syncpoint n): t239-host1x maps that window; a write
+  increments the syncpoint, a read returns it. HOME's queue fences use
+  syncpoints 165-168.
+- Env switches: T239_GPU_TRACE=1 (method trace), T239_TRACE_GSP=1 (GSP
+  command payloads), T239_GPU_GL=1 (initialise the GL renderer),
+  T239_GPU_SHADER_DUMP=<dir>.
+- Thread dumps: `-Boot dump150` (stratosphere/boot_ounce built with
+  -DAMS_OUNCE_BOOT_FATAL_LOG -DAMS_OUNCE_BOOT_THREAD_DUMP_ONLY
+  -DAMS_OUNCE_BOOT_THREAD_DUMP_DELAY=150, ATMOSPHERE_BUILD_DIR=build/dump150,
+  ATMOSPHERE_OUT_DIR=out/dump150, APP_JSON=build/fatal_log_desc/boot_ounce.json)
+  dumps every thread, call stack and handle 150 s after boot. Calling the
+  kernel's dump functions from GDB hangs; use this instead.
+- chat:sa: chat (040000000000004a) dispatches CUDA kernels on compute
+  channels 144-147 as inline QMD v3 launches (C7C0 0x318-0x41c). compute.cc
+  now handles the QMD v3 schedule/dependence/release protocol and report
+  semaphores (ported from Seriyounce); kernels are logged and their code is
+  dumped with T239_GPU_SHADER_DUMP but not executed. chat then registers
+  chat:sa/chat:a and HOME continues.
+- Kernel KEvent slab: 900 (a Switch 1 value) ran out once chat started; chat
+  and Bus aborted with 0x1a03 (svcCreateEvent LimitReached) and audio, pcv,
+  ptm and vi2 followed. SlabCountKEvent is now 2700.
+- Display: head RG release semaphores (C67D 0x21ac/0x21cc/0x21ec, eight per
+  head) are released every vblank; vi2's (ctxdma 0x34, continuous) targets
+  the syncpoint shim and is the vblank syncpoint (4). vi2 also drives
+  mipi-cal (0x03990000) open-loop, polls DP AUX (no sink) and an SPI device
+  at 0x03210000 CS0 ("Not supported." in its log), and resets 0x40000448.
+- Current blocker: HOME's main thread waits for a frame job on its job
+  system (event array at obj+776, dispatch 0x67a400, consumer thread at
+  0x66cf80) whose worker waits for syncpoint 197 (threshold armed by gsv3);
+  ch150 also acquires syncpoints 197 and 198 (GPU VA 0xc000c50000/c60000 =
+  shim). vi2 sets 198 itself; 197 is never released. vi2 never flips a
+  window: it composes with the VIC (it registers vic:u and syncpt:s; the
+  VIC at 0x15340000 is only a Falcon stub) and arms syncpoint 176 >= 19
+  right after setting 193 = 19 (vi2+0xc1400 sets a syncpoint through a
+  descriptor table; the threshold call chain is vi2+0xde4c8 -> 0x48754 ->
+  0x1789e0 -> 0x16a94c -> 0x16b5f8 -> 0xb7ae4 -> 0x1c430). Next: find what
+  increments 176 (likely the VIC or another host1x engine) and model the
+  VIC composition path.
+- Host1x trace: T239_TRACE_HOST1X=1 logs threshold, enable, CPU increment
+  and syncpoint writes with the caller's LR.
+
 ## Next steps, in order
 
-1. HOME and Overlay now pass NVN device and queue initialization and keep
-   running; the usermode doorbell (0xbb0090) is rung. The GPU model does
-   not execute GPFIFO/pushbuffer work yet, so HOME presumably waits on
-   its first submissions. Next: capture the runlist/GPFIFO entries the
-   doorbell announces, decode the pushbuffer methods HOME sends
-   (SeriyOunce as reference), complete semaphores/syncpoint increments
-   so waits finish, then capture the first stock display submission.
-   Check vblank and completion handling on IRQ 226 and keep nvdrv:s,
-   vi2:v and audctl registration in the normal boot check.
+1. GPU work from HOME, Overlay and chat now executes (see "GPU channel
+   execution"). Next: finish compute QMD v3 dispatch so chat registers
+   chat:sa/chat:a and HOME continues; then an SM 8.x shader path (port
+   Seriyounce's Sm80 decoder/emitters to a yuzu-IR frontend, or interpret
+   compute kernels) so HOME's 3D work and chat's kernels produce results;
+   then capture the first stock display submission. Check vblank and
+   completion handling on IRQ 226 and keep nvdrv:s, vi2:v and audctl
+   registration in the normal boot check.
 2. Historical audio diagnostics for panic 0xc9c99. The current board
    runs audio successfully with the split AGIC and private GIC. `t239-ape` runs the ADSP
    firmware that audio carries in its rodata (ARMv7 "AudioAdsp.nss"; a

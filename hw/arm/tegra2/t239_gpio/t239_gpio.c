@@ -284,11 +284,19 @@ static Property t239_gpio_properties[] = {
     DEFINE_PROP_END_OF_LIST(),
 };
 
+static int t239_gpio_post_load(void *opaque, int version_id)
+{
+    t239_gpio_update_irq(opaque);
+    return 0;
+}
+
 static const VMStateDescription vmstate_t239_gpio = {
     .name = TYPE_T239_GPIO,
     .version_id = 1,
     .minimum_version_id = 1,
+    .post_load = t239_gpio_post_load,
     .fields = (const VMStateField[]) {
+        VMSTATE_VBUFFER_UINT32(scr, T239GpioState, 1, NULL, scr_size),
         VMSTATE_UINT32_ARRAY(config, T239GpioState, T239_GPIO_MAX_PINS),
         VMSTATE_UINT32_ARRAY(debounce, T239GpioState, T239_GPIO_MAX_PINS),
         VMSTATE_UINT32_ARRAY(output_control, T239GpioState, T239_GPIO_MAX_PINS),

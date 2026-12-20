@@ -18,6 +18,7 @@
 #include "gpu_core.h"
 #include "renderer.h"
 #include "shader.h"
+#include "snapshot.h"
 #include "targets.h"
 
 #ifdef TEGRA_GPU_HAVE_GL
@@ -62,6 +63,10 @@ public:
     void set_trace(bool enable) { trace_ = enable; }
 
     void submit(const TegraGpuChannelDesc &desc, uint32_t get, uint32_t put);
+
+    /* Channels and their engines; caches and renderer objects are not saved. */
+    void save(SnapWriter &w) const;
+    bool load(SnapReader &r);
 
     void syncpt_incr(uint32_t id)
     {

@@ -351,6 +351,12 @@ static const uint8_t featurefile_data[] = {
     SH_EXT_EXIT_EXTENDED | SH_EXT_STDOUT_STDERR, /* Feature byte 0 */
 };
 
+/* Lets a restored snapshot re-point its static feature file handle. */
+static void __attribute__((constructor)) register_featurefile_source(void)
+{
+    guestfd_set_static_source(featurefile_data, sizeof(featurefile_data));
+}
+
 /*
  * Do a semihosting call.
  *

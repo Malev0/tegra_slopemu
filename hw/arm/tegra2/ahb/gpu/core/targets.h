@@ -39,6 +39,8 @@ public:
 
     /* Write every changed target to memory. */
     void flush();
+    /* Drop every target without writing it back (memory was replaced). */
+    void reset();
     /* Forget the targets in @memory, whose channel goes away. */
     void forget(GpuMemory &memory);
 

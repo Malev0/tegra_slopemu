@@ -20,6 +20,7 @@
 #include "qemu/module.h"
 #include "hw/ssi/ssi.h"
 #include "hw/qdev-properties.h"
+#include "migration/vmstate.h"
 
 #define TYPE_ICM426XX "icm426xx"
 OBJECT_DECLARE_SIMPLE_TYPE(Icm426xxState, ICM426XX)
@@ -147,6 +148,21 @@ static void icm426xx_realize(SSIPeripheral *dev, Error **errp)
     icm426xx_defaults(s);
 }
 
+static const VMStateDescription vmstate_icm426xx = {
+    .name = "t239-icm426xx",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_SSI_PERIPHERAL(parent_obj, Icm426xxState),
+        VMSTATE_UINT8_2DARRAY(regs, Icm426xxState, NUM_BANKS, BANK_SIZE),
+        VMSTATE_UINT8(bank, Icm426xxState),
+        VMSTATE_BOOL(have_cmd, Icm426xxState),
+        VMSTATE_BOOL(reading, Icm426xxState),
+        VMSTATE_UINT8(addr, Icm426xxState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static Property icm426xx_props[] = {
     DEFINE_PROP_UINT8("who-am-i", Icm426xxState, who_am_i, 0x47),
     DEFINE_PROP_END_OF_LIST(),
@@ -162,6 +178,7 @@ static void icm426xx_class_init(ObjectClass *klass, void *data)
     k->set_cs = icm426xx_set_cs;
     k->cs_polarity = SSI_CS_LOW;
     device_class_set_props(dc, icm426xx_props);
+    dc->vmsd = &vmstate_icm426xx;
     dc->desc = "InvenSense ICM-426xx IMU (SPI)";
 }
 

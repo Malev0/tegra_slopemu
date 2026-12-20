@@ -68,7 +68,7 @@ enum RemapSource : uint32_t {
 
 class DmaEngine : public Engine {
 public:
-    explicit DmaEngine(Channel &channel) : Engine(channel, kClassDma) {}
+    DmaEngine(Channel &channel, uint32_t class_id) : Engine(channel, class_id) {}
 
 protected:
     void on_write(uint32_t method, uint32_t value) override
@@ -259,9 +259,9 @@ private:
 
 } // namespace
 
-std::unique_ptr<Engine> make_dma_engine(Channel &channel)
+std::unique_ptr<Engine> make_dma_engine(Channel &channel, uint32_t class_id)
 {
-    return std::make_unique<DmaEngine>(channel);
+    return std::make_unique<DmaEngine>(channel, class_id);
 }
 
 } // namespace tegra_gpu

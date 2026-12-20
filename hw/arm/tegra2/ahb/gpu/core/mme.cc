@@ -10,6 +10,7 @@
 
 #include "mme.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdarg>
 #include <cstdio>
@@ -300,6 +301,48 @@ private:
 };
 
 } // namespace
+
+namespace {
+
+/* The instruction RAM without its zero tail. */
+void save_code(SnapWriter &w, const std::vector<uint32_t> &code)
+{
+    size_t n = code.size();
+    while (n > 0 && code[n - 1] == 0) {
+        n--;
+    }
+    w.u64(n);
+    w.u32s(code.data(), n);
+}
+
+bool load_code_ram(SnapReader &r, std::vector<uint32_t> &code)
+{
+    const size_t n = r.count(code.size(), 4);
+    std::fill(code.begin(), code.end(), 0);
+    r.u32s(code.data(), n);
+    return r.ok();
+}
+
+} // namespace
+
+void Mme::save(SnapWriter &w) const
+{
+    save_code(w, code_);
+    w.u32(code_ptr_);
+    w.u32(start_ptr_);
+    w.u32s(starts_, kMacroCount);
+}
+
+bool Mme::load(SnapReader &r)
+{
+    if (!load_code_ram(r, code_)) {
+        return false;
+    }
+    code_ptr_ = r.u32();
+    start_ptr_ = r.u32();
+    r.u32s(starts_, kMacroCount);
+    return r.ok();
+}
 
 bool Mme::execute(uint32_t index, const std::vector<uint32_t> &params, const SendFn &send,
                   const ReadFn &read, const LogFn &log)

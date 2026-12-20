@@ -291,6 +291,7 @@ static void host_open(CPUState *cs, gdb_syscall_complete_cb complete,
     } else {
         int guestfd = alloc_guestfd();
         associate_guestfd(guestfd, ret);
+        guestfd_set_host_path(guestfd, p, host_flags);
         complete(cs, guestfd, 0);
     }
     unlock_user(p, fname, 0);

@@ -56,6 +56,41 @@ bool InlineToMemory::write(const Engine &engine, uint32_t method, uint32_t value
     }
 }
 
+void InlineToMemory::save(SnapWriter &w) const
+{
+    w.boolean(active_);
+    w.boolean(linear_);
+    w.u64(address_);
+    w.u32(line_length_);
+    w.u32(line_count_);
+    w.u32(pitch_);
+    w.u32(width_);
+    w.u32(height_);
+    w.u32(block_height_log2_);
+    w.u32(x_);
+    w.u32(y_);
+    w.u64(expected_words_);
+    w.vec32(data_);
+}
+
+bool InlineToMemory::load(SnapReader &r)
+{
+    active_ = r.boolean();
+    linear_ = r.boolean();
+    address_ = r.u64();
+    line_length_ = r.u32();
+    line_count_ = r.u32();
+    pitch_ = r.u32();
+    width_ = r.u32();
+    height_ = r.u32();
+    block_height_log2_ = r.u32();
+    x_ = r.u32();
+    y_ = r.u32();
+    expected_words_ = r.u64();
+    r.vec32(data_, size_t(1) << 28);
+    return r.ok();
+}
+
 void InlineToMemory::launch(const Engine &engine, uint32_t value)
 {
     linear_ = value & 1;

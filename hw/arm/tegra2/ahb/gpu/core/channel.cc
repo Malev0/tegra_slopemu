@@ -37,6 +37,19 @@ enum HostMethod : uint32_t {
     kSemaphoreC = 0x06,
     kSemaphoreD = 0x07,
     kNonStallInterrupt = 0x08,
+    kNop = 0x02,
+    kFbFlush = 0x09,
+    kMemOpA = 0x0a,
+    kMemOpB = 0x0b,
+    kMemOpC = 0x0c,
+    kMemOpD = 0x0d,
+    kSetReference = 0x10,
+    kSemAddrLo = 0x17,
+    kSemAddrHi = 0x18,
+    kSemPayloadLo = 0x19,
+    kSemPayloadHi = 0x1a,
+    kSemExecute = 0x1b,
+    kWfi = 0x1e,
     kSyncpointA = 0x1c,
     kSyncpointB = 0x1d,
     kLoadMmeInstructionRamPointer = 0x45,
@@ -59,9 +72,74 @@ constexpr uint32_t kMaxSegmentWords = 0x200000;
 
 } // namespace
 
-Channel::Channel(Core &core, uint32_t id, uint64_t pdb, bool big_page_64k)
-    : core_(core), id_(id), memory_(core.host(), pdb, big_page_64k)
+Channel::Channel(Core &core, uint32_t id, uint64_t pdb, bool big_page_64k, uint32_t arch)
+    : core_(core), id_(id), memory_(core.host(), pdb, big_page_64k, arch)
 {
+}
+
+void Channel::save(SnapWriter &w) const
+{
+    w.u32(dma_.method);
+    w.u32(dma_.subchannel);
+    w.u32(dma_.count);
+    w.boolean(dma_.non_incrementing);
+    w.boolean(dma_.increment_once);
+    w.u32s(host_regs_);
+    for (const Engine *engine : subchannels_) {
+        w.u32(engine ? engine->class_id() : 0);
+    }
+    w.u32(macro_method_);
+    w.vec32(macro_params_);
+    if (ampere()) {
+        mme_tu104_.save(w);
+    } else {
+        mme_.save(w);
+    }
+    w.u64(engines_.size());
+    for (const auto &[class_id, engine] : engines_) {
+        w.u32(class_id);
+        engine->save_state(w);
+    }
+}
+
+bool Channel::load(SnapReader &r)
+{
+    dma_.method = r.u32();
+    dma_.subchannel = r.u32() & 7;
+    dma_.count = r.u32();
+    dma_.non_incrementing = r.boolean();
+    dma_.increment_once = r.boolean();
+    r.u32s(host_regs_);
+    uint32_t bound[8];
+    for (uint32_t &class_id : bound) {
+        class_id = r.u32();
+    }
+    macro_method_ = r.u32();
+    r.vec32(macro_params_, size_t(1) << 24);
+    if (!(ampere() ? mme_tu104_.load(r) : mme_.load(r))) {
+        return false;
+    }
+    engines_.clear();
+    subchannels_ = {};
+    const size_t n = r.count(64, 4);
+    for (size_t i = 0; i < n; i++) {
+        const uint32_t class_id = r.u32();
+        auto engine = make_engine(*this, class_id);
+        if (!r.ok() || !engine->load_state(r)) {
+            return false;
+        }
+        engines_[class_id] = std::move(engine);
+    }
+    for (size_t sc = 0; sc < subchannels_.size(); sc++) {
+        if (bound[sc] != 0) {
+            auto it = engines_.find(bound[sc]);
+            if (it == engines_.end()) {
+                return false;
+            }
+            subchannels_[sc] = it->second.get();
+        }
+    }
+    return r.ok();
 }
 
 void Channel::submit(uint64_t gpfifo_base, uint32_t entries, uint32_t get, uint32_t put)
@@ -84,6 +162,9 @@ void Channel::submit(uint64_t gpfifo_base, uint32_t entries, uint32_t get, uint3
             continue;
         }
         process_segment(va, words);
+        for (auto &[id, engine] : engines_) {
+            engine->on_segment_end();
+        }
     }
     flush_pending();
 }
@@ -169,9 +250,21 @@ void Channel::call_method(uint32_t subchannel, uint32_t method, uint32_t value, 
             subchannels_[subchannel] = slot.get();
         }
         host_method(method, value);
+    } else if (!engine && ampere() && subchannel == 4) {
+        /* Turing and later GR channels have the GR copy engine on subchannel 4. */
+        auto &slot = engines_[kClassDmaAmpere];
+        if (!slot) {
+            slot = make_engine(*this, kClassDmaAmpere);
+        }
+        subchannels_[subchannel] = slot.get();
+        call_method(subchannel, method, value, last_call);
     } else if (!engine) {
         log_unimp("method 0x%03x on unbound subchannel %u", method, subchannel);
     } else if (method < kFirstMacroMethod) {
+        if (ampere() && MmeTu104::is_dma_method(method)) {
+            mme_tu104_.dma_method(method, value, mme_mem_read(), mme_mem_write(),
+                                  [&](const char *msg) { log_unimp("mme: %s", msg); });
+        }
         engine->write(method, value, host_regs_[kSetMmeShadowRamControl]);
     } else {
         macro_call(*engine, method, value, last_call);
@@ -199,11 +292,22 @@ void Channel::macro_call(Engine &engine, uint32_t method, uint32_t value, bool l
 
     const uint32_t index = (macro_method_ - kFirstMacroMethod) >> 1;
     macro_method_ = 0;
-    mme_.execute(
-        index, macro_params_,
-        [&](uint32_t m, uint32_t v) { macro_send(engine, m, v); },
-        [&](uint32_t m) { return macro_read(engine, m); },
-        [&](const char *msg) { log_unimp("mme: %s", msg); });
+    if (ampere()) {
+        if (!mme_tu104_.execute(
+                index, macro_params_,
+                [&](uint32_t m, uint32_t v) { macro_send(engine, m, v); },
+                [&](uint32_t m) { return macro_read(engine, m); },
+                mme_mem_read(), mme_mem_write(),
+                [&](const char *msg) { log_unimp("mme: %s", msg); })) {
+            log_once("mme: macro %u failed", index);
+        }
+    } else {
+        mme_.execute(
+            index, macro_params_,
+            [&](uint32_t m, uint32_t v) { macro_send(engine, m, v); },
+            [&](uint32_t m) { return macro_read(engine, m); },
+            [&](const char *msg) { log_unimp("mme: %s", msg); });
+    }
     macro_params_.clear();
     engine.on_macro_done();
 }
@@ -235,6 +339,16 @@ uint32_t Channel::macro_read(Engine &engine, uint32_t method)
     return 0;
 }
 
+MmeTu104::MemReadFn Channel::mme_mem_read()
+{
+    return [this](uint64_t va, uint32_t &value) { return memory_.read(va, &value, sizeof(value)); };
+}
+
+MmeTu104::MemWriteFn Channel::mme_mem_write()
+{
+    return [this](uint64_t va, uint32_t value) { return mem_write(va, &value, sizeof(value)); };
+}
+
 void Channel::host_method(uint32_t method, uint32_t value)
 {
     host_regs_[method] = value;
@@ -242,6 +356,19 @@ void Channel::host_method(uint32_t method, uint32_t value)
     switch (method) {
     case kSemaphoreD:
         semaphore(value);
+        break;
+    case kSemExecute:
+        semaphore_ampere(value);
+        break;
+    case kNop:
+    case kFbFlush:
+    case kMemOpA:
+    case kMemOpB:
+    case kMemOpC:
+    case kMemOpD:
+    case kSetReference:
+    case kWfi:
+        trace("gpu: ch%u: host method 0x%02x = 0x%08x (no-op)", id_, method, value);
         break;
     case kSyncpointB:
         if (value & 1) {
@@ -254,16 +381,32 @@ void Channel::host_method(uint32_t method, uint32_t value)
         log_unimp("host: non-stall interrupt");
         break;
     case kLoadMmeInstructionRamPointer:
-        mme_.set_code_pointer(value);
+        if (ampere()) {
+            mme_tu104_.set_code_pointer(value);
+        } else {
+            mme_.set_code_pointer(value);
+        }
         break;
     case kLoadMmeInstructionRam:
-        mme_.load_code(value);
+        if (ampere()) {
+            mme_tu104_.load_code(value);
+        } else {
+            mme_.load_code(value);
+        }
         break;
     case kLoadMmeStartAddressRamPointer:
-        mme_.set_start_pointer(value);
+        if (ampere()) {
+            mme_tu104_.set_start_pointer(value);
+        } else {
+            mme_.set_start_pointer(value);
+        }
         break;
     case kLoadMmeStartAddressRam:
-        mme_.load_start(value);
+        if (ampere()) {
+            mme_tu104_.load_start(value);
+        } else {
+            mme_.load_start(value);
+        }
         break;
     default:
         break;
@@ -324,6 +467,60 @@ void Channel::semaphore(uint32_t control)
     }
     default:
         log_unimp("host: semaphore operation 0x%x", operation);
+        break;
+    }
+}
+
+/* Ampere SEM_ADDR/SEM_PAYLOAD/SEM_EXECUTE. */
+void Channel::semaphore_ampere(uint32_t control)
+{
+    const uint64_t va = (uint64_t(host_regs_[kSemAddrHi] & 0x1ffffff) << 32) |
+                        (host_regs_[kSemAddrLo] & ~3u);
+    const bool wide = control & (1u << 24);
+    const uint64_t payload = host_regs_[kSemPayloadLo] |
+                             (wide ? uint64_t(host_regs_[kSemPayloadHi]) << 32 : 0);
+    const uint32_t operation = control & 7;
+
+    switch (operation) {
+    case 1: /* RELEASE */
+        if (wide) {
+            release_write(va, &payload, sizeof(payload));
+        } else {
+            const uint32_t p32 = uint32_t(payload);
+            release_write(va, &p32, sizeof(p32));
+        }
+        if (control & (1u << 25)) {
+            const uint64_t ts = timestamp();
+            release_write(va + 8, &ts, sizeof(ts));
+        }
+        break;
+    case 0: /* ACQUIRE (equal) */
+    case 2: /* ACQ_STRICT_GEQ */
+    case 3: /* ACQ_CIRC_GEQ */
+    case 4: /* ACQ_AND */
+    case 5: { /* ACQ_NOR */
+        uint64_t current = 0;
+        memory_.read(va, &current, wide ? 8 : 4);
+        const uint64_t mask = wide ? ~0ULL : 0xffffffffULL;
+        bool ok;
+        switch (operation) {
+        case 0: ok = current == payload; break;
+        case 2: ok = wide ? int64_t(current - payload) >= 0
+                          : int32_t(uint32_t(current) - uint32_t(payload)) >= 0; break;
+        case 3: ok = ((current - payload) & mask) < ((mask >> 1) + 1); break;
+        case 4: ok = (current & payload) != 0; break;
+        default: ok = ((current | payload) & mask) == 0; break;
+        }
+        if (!ok) {
+            /* TODO: stall the channel until the semaphore is released. */
+            log_once("host: semaphore acquire op %u at 0x%llx not satisfied (0x%llx vs 0x%llx)",
+                     operation, (unsigned long long)va, (unsigned long long)current,
+                     (unsigned long long)payload);
+        }
+        break;
+    }
+    default:
+        log_unimp("host: sem_execute operation %u", operation);
         break;
     }
 }

@@ -613,12 +613,25 @@ static void tegra_i2c_reset(DeviceState *dev)
     s->header_specific = 0;
 }
 
+static int tegra_i2c_post_load(void *opaque, int version_id)
+{
+    TegraI2CState *s = opaque;
+
+    if (s->state > I2C_PAYLOAD) {
+        return -EINVAL;
+    }
+    tegra_i2c_update(s, 0, 0);
+    return 0;
+}
+
 static const VMStateDescription tegra_i2c_vmstate = {
     .name = "tegra_i2c",
     .version_id = 1,
     .minimum_version_id = 1,
+    .post_load = tegra_i2c_post_load,
     .fields = (VMStateField[]) {
         VMSTATE_BOOL(is_dvc, TegraI2CState),
+        VMSTATE_UINT32(mst_fifo_control, TegraI2CState),
         VMSTATE_UINT32_ARRAY(dvc_ctrl, TegraI2CState, 3),
         VMSTATE_UINT32(dvc_status, TegraI2CState),
         VMSTATE_UINT32(config, TegraI2CState),
@@ -648,7 +661,7 @@ static const VMStateDescription tegra_i2c_vmstate = {
         VMSTATE_UINT32(payload_transfered, TegraI2CState),
         VMSTATE_UINT32(header, TegraI2CState),
         VMSTATE_UINT32(header_specific, TegraI2CState),
-        /* TODO  VMSTATE_INT32(state, TegraI2CState), */
+        VMSTATE_UINT32(state, TegraI2CState),
         VMSTATE_END_OF_LIST()
     }
 };

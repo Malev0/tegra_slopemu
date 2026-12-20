@@ -20,6 +20,7 @@
 #include "qemu/module.h"
 #include "qapi/error.h"
 #include "hw/sysbus.h"
+#include "migration/vmstate.h"
 #include "hw/qdev-properties.h"
 #include "exec/address-spaces.h"
 #include "sysemu/dma.h"
@@ -201,6 +202,7 @@ typedef struct NvDisplayWindow {
     uint16_t presentations;
     uint32_t width;
     uint32_t height;
+    uint32_t pixels_bytes;    /* migration: size of pixels in use */
 } NvDisplayWindow;
 
 struct T239NvDisplayState {
@@ -235,6 +237,9 @@ struct T239NvDisplayState {
     size_t scanout_buffer_size;
     bool scanout_visible;
     unsigned update_logs;
+    unsigned rg_sem_logs;
+    AddressSpace *core_as;    /* address space of the last core pushbuffer */
+    uint8_t rg_sem_fired[T239_NUM_HEADS]; /* one-time RG semaphores done */
     bool pb_device_logged;
     uint32_t pb_device;       /* index of the candidate that reads the pushbuffer */
 
@@ -249,6 +254,11 @@ struct T239NvDisplayState {
     uint32_t supervisor_notifier_handle;
     uint32_t supervisor_notifier_ctl;
     unsigned supervisor_logs;
+
+    /* Migration: dma_as indexes (-1: none) standing in for AddressSpace pointers. */
+    int32_t interlocked_as_idx[T239_NUM_WINDOWS];
+    int32_t core_as_idx;
+    int32_t supervisor_as_idx;
 };
 
 /*
@@ -400,6 +410,59 @@ static void update_irq(T239NvDisplayState *s)
     qemu_set_irq(s->irq, pending != 0);
 }
 
+/* NVC67D_HEAD_SET_*_RG_REL_SEMAPHORE*(a, b): eight slots per head. */
+#define NVC67D_HEAD_RG_REL_SEM_CTXDMA(b)  (0x21ac + (b) * 4)
+#define NVC67D_HEAD_RG_REL_SEM_CONTROL(b) (0x21cc + (b) * 4)
+#define NVC67D_HEAD_RG_REL_SEM_VALUE(b)   (0x21ec + (b) * 4)
+#define RG_REL_SEM_SLOTS                  8
+#define RG_REL_SEM_RUN_CONTINUOUS         (1u << 10)
+#define RG_REL_SEM_PAYLOAD_64BIT          (1u << 15)
+
+/*
+ * Raster-generator release semaphores of the armed head state, released
+ * once per frame. On Tegra the context DMA may point at the host1x
+ * syncpoint shim, where the write increments the syncpoint.
+ */
+static void release_rg_semaphores(T239NvDisplayState *s, unsigned head)
+{
+    const uint32_t *armed = &s->regs[CORE_STATE_ARMED / 4];
+    unsigned hb = head * CORE_HEAD_STRIDE;
+
+    if (!s->core_as) {
+        return;
+    }
+    for (unsigned b = 0; b < RG_REL_SEM_SLOTS; b++) {
+        uint32_t handle = armed[(NVC67D_HEAD_RG_REL_SEM_CTXDMA(b) + hb) / 4];
+        uint32_t ctl = armed[(NVC67D_HEAD_RG_REL_SEM_CONTROL(b) + hb) / 4];
+        uint32_t value = cpu_to_le32(armed[(NVC67D_HEAD_RG_REL_SEM_VALUE(b) + hb) / 4]);
+        uint64_t base, limit, addr;
+
+        if (!handle) {
+            s->rg_sem_fired[head] &= ~(1u << b);
+            continue;
+        }
+        if (!(ctl & RG_REL_SEM_RUN_CONTINUOUS) && (s->rg_sem_fired[head] & (1u << b))) {
+            continue;
+        }
+        if (!resolve_ctxdma(s, s->core_as, handle, 0, &base, &limit, NULL)) {
+            continue;
+        }
+        addr = base + (ctl & 0xff) * 16;
+        if (addr + 4 > limit + 1 ||
+            dma_memory_write(s->core_as, addr, &value, 4, MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
+            qemu_log_mask(LOG_GUEST_ERROR, "t239-nvdisplay: RG semaphore 0x%" PRIx64
+                          " unwritable\n", addr);
+            continue;
+        }
+        s->rg_sem_fired[head] |= 1u << b;
+        if (s->rg_sem_logs < 8) {
+            s->rg_sem_logs++;
+            qemu_log_mask(LOG_UNIMP, "t239-nvdisplay: head %u RG semaphore %u -> 0x%" PRIx64
+                          " (ctl 0x%x)\n", head, b, addr, ctl);
+        }
+    }
+}
+
 static void vblank_tick(void *opaque)
 {
     T239NvDisplayState *s = opaque;
@@ -411,6 +474,7 @@ static void vblank_tick(void *opaque)
     frames = (s->regs[RG_DPCA(0) / 4] >> 16) + 1;
     s->regs[RG_DPCA(0) / 4] = (frames & 0xffff) << 16;
     s->regs[FE_EVT_HEAD0 / 4] |= HEAD_VBLANK;
+    release_rg_semaphores(s, 0);
     update_irq(s);
     timer_mod(s->vblank_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
               s->frame_period_ns);
@@ -561,6 +625,7 @@ static void core_update_finish(T239NvDisplayState *s, AddressSpace *as,
     bool changed = s->viewport != s->pending_viewport;
 
     memcpy(&s->regs[CORE_STATE_ARMED / 4], &s->regs[CORE_STATE_ASSY / 4], CORE_STATE_SIZE);
+    memset(s->rg_sem_fired, 0, sizeof(s->rg_sem_fired));
     s->viewport = s->pending_viewport;
     update_frame_period(s);
     for (unsigned i = 0; i < T239_NUM_WINDOWS; i++) {
@@ -592,6 +657,7 @@ static void core_update_finish(T239NvDisplayState *s, AddressSpace *as,
 
 static void core_method(T239NvDisplayState *s, AddressSpace *as, uint32_t method, uint32_t data)
 {
+    s->core_as = as;
     /* The assembly copy; PUT/GET share its first words. */
     if (method >= 0x10 && method < CORE_STATE_SIZE && method != NVC67D_UPDATE) {
         s->regs[(CORE_STATE_ASSY + method) / 4] = data;
@@ -1432,6 +1498,159 @@ static Property t239_nvdisplay_props[] = {
     DEFINE_PROP_END_OF_LIST(),
 };
 
+static int32_t as_to_index(T239NvDisplayState *s, AddressSpace *as)
+{
+    for (uint32_t d = 0; as && s->dma_as && d < s->num_dma_devices; d++) {
+        if (as == &s->dma_as[d]) {
+            return d;
+        }
+    }
+    return -1;
+}
+
+static AddressSpace *index_to_as(T239NvDisplayState *s, int32_t idx)
+{
+    if (idx < 0 || !s->dma_as || (uint32_t)idx >= s->num_dma_devices) {
+        return NULL;
+    }
+    return &s->dma_as[idx];
+}
+
+static int t239_nvdisplay_pre_save(void *opaque)
+{
+    T239NvDisplayState *s = opaque;
+
+    for (unsigned i = 0; i < T239_NUM_WINDOWS; i++) {
+        s->interlocked_as_idx[i] = as_to_index(s, s->windows[i].interlocked_as);
+    }
+    s->core_as_idx = as_to_index(s, s->core_as);
+    s->supervisor_as_idx = as_to_index(s, s->supervisor_as);
+    return 0;
+}
+
+static int t239_nvdisplay_post_load(void *opaque, int version_id)
+{
+    T239NvDisplayState *s = opaque;
+
+    for (unsigned i = 0; i < T239_NUM_WINDOWS; i++) {
+        s->windows[i].interlocked_as = index_to_as(s, s->interlocked_as_idx[i]);
+    }
+    s->core_as = index_to_as(s, s->core_as_idx);
+    s->supervisor_as = index_to_as(s, s->supervisor_as_idx);
+    /* The console surface is not migrated: rebuild it from the windows. */
+    s->scanout_visible = false;
+    compose_scanout(s);
+    update_irq(s);
+    return 0;
+}
+
+static int t239_nvdisplay_window_pre_save(void *opaque)
+{
+    NvDisplayWindow *w = opaque;
+
+    w->pixels_bytes = w->pixels ? w->width * w->height * sizeof(uint32_t) : 0;
+    return 0;
+}
+
+static int t239_nvdisplay_window_post_load(void *opaque, int version_id)
+{
+    NvDisplayWindow *w = opaque;
+
+    w->pixel_capacity = w->pixels_bytes / sizeof(uint32_t);
+    return 0;
+}
+
+static const VMStateDescription vmstate_t239_nvdisplay_blend = {
+    .name = "t239-nvdisplay-blend",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(control, NvDisplayBlend),
+        VMSTATE_UINT32(alpha, NvDisplayBlend),
+        VMSTATE_UINT32(factors, NvDisplayBlend),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static const VMStateDescription vmstate_t239_nvdisplay_image = {
+    .name = "t239-nvdisplay-image",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(handle, NvDisplayImage),
+        VMSTATE_UINT32(offset, NvDisplayImage),
+        VMSTATE_UINT32(size, NvDisplayImage),
+        VMSTATE_UINT32(pitch, NvDisplayImage),
+        VMSTATE_UINT32(block_height, NvDisplayImage),
+        VMSTATE_UINT32(format, NvDisplayImage),
+        VMSTATE_UINT32(input_point, NvDisplayImage),
+        VMSTATE_UINT32(input_size, NvDisplayImage),
+        VMSTATE_UINT32(output_size, NvDisplayImage),
+        VMSTATE_UINT32(notifier_handle, NvDisplayImage),
+        VMSTATE_UINT32(notifier_ctl, NvDisplayImage),
+        VMSTATE_STRUCT(blend, NvDisplayImage, 1, vmstate_t239_nvdisplay_blend, NvDisplayBlend),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static const VMStateDescription vmstate_t239_nvdisplay_window = {
+    .name = "t239-nvdisplay-window",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .pre_save = t239_nvdisplay_window_pre_save,
+    .post_load = t239_nvdisplay_window_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_STRUCT(pending, NvDisplayWindow, 1, vmstate_t239_nvdisplay_image, NvDisplayImage),
+        VMSTATE_STRUCT(interlocked, NvDisplayWindow, 1, vmstate_t239_nvdisplay_image,
+                       NvDisplayImage),
+        VMSTATE_UINT32(pending_position, NvDisplayWindow),
+        VMSTATE_UINT32(position, NvDisplayWindow),
+        VMSTATE_UINT32(interlocked_position, NvDisplayWindow),
+        VMSTATE_BOOL(position_interlocked, NvDisplayWindow),
+        VMSTATE_UINT8(pending_owner, NvDisplayWindow),
+        VMSTATE_UINT8(owner, NvDisplayWindow),
+        VMSTATE_STRUCT(blend, NvDisplayWindow, 1, vmstate_t239_nvdisplay_blend, NvDisplayBlend),
+        VMSTATE_UINT16(presentations, NvDisplayWindow),
+        VMSTATE_UINT32(width, NvDisplayWindow),
+        VMSTATE_UINT32(height, NvDisplayWindow),
+        VMSTATE_UINT32(pixels_bytes, NvDisplayWindow),
+        VMSTATE_VBUFFER_ALLOC_UINT32(pixels, NvDisplayWindow, 1, NULL, pixels_bytes),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static const VMStateDescription vmstate_t239_nvdisplay = {
+    .name = "t239-nvdisplay",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .pre_save = t239_nvdisplay_pre_save,
+    .post_load = t239_nvdisplay_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BUFFER_POINTER_UNSAFE(regs, T239NvDisplayState, 0, NVDISP_SIZE),
+        VMSTATE_STRUCT_ARRAY(windows, T239NvDisplayState, T239_NUM_WINDOWS, 1,
+                             vmstate_t239_nvdisplay_window, NvDisplayWindow),
+        VMSTATE_UINT32(pending_viewport, T239NvDisplayState),
+        VMSTATE_UINT32(viewport, T239NvDisplayState),
+        VMSTATE_UINT32(pending_pixel_clock, T239NvDisplayState),
+        VMSTATE_UINT32(pending_raster_size, T239NvDisplayState),
+        VMSTATE_UINT64(frame_period_ns, T239NvDisplayState),
+        VMSTATE_TIMER_PTR(vblank_timer, T239NvDisplayState),
+        VMSTATE_UINT8_ARRAY(rg_sem_fired, T239NvDisplayState, T239_NUM_HEADS),
+        VMSTATE_UINT32(pb_device, T239NvDisplayState),
+        VMSTATE_UINT32(core_notifier_handle, T239NvDisplayState),
+        VMSTATE_UINT32(core_notifier_ctl, T239NvDisplayState),
+        VMSTATE_UINT32(supervisor_stage, T239NvDisplayState),
+        VMSTATE_UINT32_ARRAY(supervisor_heads, T239NvDisplayState, T239_NUM_HEADS),
+        VMSTATE_UINT32(supervisor_update, T239NvDisplayState),
+        VMSTATE_UINT32(supervisor_notifier_handle, T239NvDisplayState),
+        VMSTATE_UINT32(supervisor_notifier_ctl, T239NvDisplayState),
+        VMSTATE_INT32_ARRAY(interlocked_as_idx, T239NvDisplayState, T239_NUM_WINDOWS),
+        VMSTATE_INT32(core_as_idx, T239NvDisplayState),
+        VMSTATE_INT32(supervisor_as_idx, T239NvDisplayState),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static void t239_nvdisplay_class_init(ObjectClass *klass, void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
@@ -1440,6 +1659,7 @@ static void t239_nvdisplay_class_init(ObjectClass *klass, void *data)
     dc->reset = t239_nvdisplay_reset;
     device_class_set_props(dc, t239_nvdisplay_props);
     dc->desc = "T239 NVDisplay front end";
+    dc->vmsd = &vmstate_t239_nvdisplay;
 }
 
 static const TypeInfo t239_nvdisplay_info = {

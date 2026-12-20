@@ -14,6 +14,8 @@
 #include <functional>
 #include <vector>
 
+#include "snapshot.h"
+
 namespace tegra_gpu {
 
 class Mme {
@@ -34,6 +36,9 @@ public:
     void load_code(uint32_t word) { code_[code_ptr_++ % kCodeSize] = word; }
     void set_start_pointer(uint32_t ptr) { start_ptr_ = ptr; }
     void load_start(uint32_t addr) { starts_[start_ptr_++ % kMacroCount] = addr; }
+
+    void save(SnapWriter &w) const;
+    bool load(SnapReader &r);
 
     /* Run macro @index with @params. Returns false on a malformed macro. */
     bool execute(uint32_t index, const std::vector<uint32_t> &params, const SendFn &send,

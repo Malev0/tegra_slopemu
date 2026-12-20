@@ -18,23 +18,33 @@ const char *class_name(uint32_t class_id)
     case kClassTwod: return "2d";
     case kClassInlineToMemory: return "i2m";
     case kClassGpfifo: return "fifo";
+    case kClassGpfifoAmpere: return "fifo-a";
     case kClassDma: return "dma";
+    case kClassDmaAmpere: return "dma-a";
     case kClassThreed: return "3d";
+    case kClassThreedAmpere: return "3d-a";
     case kClassCompute: return "compute";
+    case kClassComputeAmpere: return "compute-a";
     default: return "?";
     }
 }
 
 namespace {
 
-/* Classes of which only the inline to memory methods are implemented. */
+/* The class of which only the inline to memory methods are implemented. */
 class InlineToMemoryEngine : public Engine {
 public:
     InlineToMemoryEngine(Channel &channel, uint32_t class_id)
         : Engine(channel, class_id), i2m_(channel) {}
 
 protected:
-    void on_write(uint32_t method, uint32_t value) override { i2m_.write(*this, method, value); }
+    void on_write(uint32_t method, uint32_t value) override
+    {
+        i2m_.write(*this, method, value);
+    }
+
+    void save_private(SnapWriter &w) const override { i2m_.save(w); }
+    bool load_private(SnapReader &r) override { return i2m_.load(r); }
 
 private:
     InlineToMemory i2m_;
@@ -46,11 +56,15 @@ std::unique_ptr<Engine> make_engine(Channel &channel, uint32_t class_id)
 {
     switch (class_id) {
     case kClassThreed:
-        return make_threed_engine(channel);
+    case kClassThreedAmpere:
+        return make_threed_engine(channel, class_id);
     case kClassDma:
-        return make_dma_engine(channel);
-    case kClassInlineToMemory:
+    case kClassDmaAmpere:
+        return make_dma_engine(channel, class_id);
     case kClassCompute:
+    case kClassComputeAmpere:
+        return make_compute_engine(channel, class_id);
+    case kClassInlineToMemory:
         return std::make_unique<InlineToMemoryEngine>(channel, class_id);
     default:
         return std::make_unique<Engine>(channel, class_id);

@@ -158,6 +158,15 @@ See "Building" in PLAN.md for the full commands. In short:
 - Boot: `$img = & ounce\pack-image.ps1; & ounce\run-mesosphere-virt.ps1 -Image $img -Hidden`,
   then poll the log every few seconds. Use a visible window
   (no `-Hidden`) only for display tests.
+- Snapshots: with the VM running, `& ounce\snapshot-save.ps1 -Path ounce\logs\boot.snap`
+  (QMP `migrate file:`; the VM is resumed afterwards). Restore with
+  `& ounce\run-mesosphere-virt.ps1 -Image $img -Incoming ounce\logs\boot.snap`
+  (`-incoming defer` + QMP `migrate-incoming`); the VM continues where it
+  was saved. A snapshot is only valid for the same QEMU binary, image and
+  command line; `T239_*` trace env vars may differ between save and load.
+  Semihosting file handles are saved as path + flags + offset and reopened on
+  restore (same working directory and files must exist). Snapshots may hold
+  guest memory (firmware-derived): never commit them.
 
 Builds and boots take seconds to a few minutes: poll for completion in short
 intervals rather than waiting on long timeouts.

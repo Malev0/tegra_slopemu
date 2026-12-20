@@ -20,6 +20,7 @@
 #include "qemu/module.h"
 #include "hw/sysbus.h"
 #include "hw/irq.h"
+#include "migration/vmstate.h"
 #include "qom/object.h"
 
 #define TYPE_T239_HDA "t239-hda"
@@ -132,6 +133,16 @@ static void t239_hda_reset(DeviceState *dev)
     t239_hda_reset_ctrl(s);
 }
 
+static const VMStateDescription vmstate_t239_hda = {
+    .name = "t239-hda",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8_ARRAY(regs, T239HdaState, HDA_SIZE),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static void t239_hda_init(Object *obj)
 {
     T239HdaState *s = T239_HDA(obj);
@@ -147,6 +158,7 @@ static void t239_hda_class_init(ObjectClass *klass, void *data)
     DeviceClass *dc = DEVICE_CLASS(klass);
 
     dc->reset = t239_hda_reset;
+    dc->vmsd = &vmstate_t239_hda;
 }
 
 static const TypeInfo t239_hda_info = {

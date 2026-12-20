@@ -16,7 +16,11 @@ param(
     # Open the SDL display while retaining serial and semihosting logs.
     [switch]$ShowDisplay,
     # Extra QEMU arguments, e.g. "-dfilter 0xd06c0000+0x200000".
-    [string]$Extra = ""
+    [string]$Extra = "",
+    # Restore a snapshot made by snapshot-save.ps1 instead of cold booting.
+    # Only valid for the same QEMU binary, image and command line; T239_* trace
+    # env vars may differ between save and load.
+    [string]$Incoming = ""
 )
 $repo = Split-Path -Parent $PSScriptRoot
 
@@ -50,6 +54,10 @@ if ($Debug -match '\b(int|in_asm|exec|cpu)\b') {
 if ($Extra) {
     $qemuArgs += $Extra
 }
+if ($Incoming) {
+    $incomingPath = (Resolve-Path -LiteralPath $Incoming).Path
+    $qemuArgs += @("-incoming", "defer")
+}
 $qemuArgs = $qemuArgs -join ' '
 
 $inner = "`$env:PATH='$Msys;' + `$env:PATH; " +
@@ -75,3 +83,39 @@ if (Test-Path $pidFile) {
 $p = Start-Process powershell -ArgumentList @("-NoExit", "-NoProfile", "-Command", $inner) -PassThru -WindowStyle $(if ($Hidden) { "Hidden" } else { "Normal" }) -WorkingDirectory $PSScriptRoot
 Set-Content -Path $pidFile -Value $p.Id
 Write-Output "Started window PID $($p.Id); log: $Log"
+
+if ($Incoming) {
+    # Connect to QMP (retry until QEMU listens), then start the deferred incoming migration.
+    $client = $null
+    for ($i = 0; $i -lt 100 -and -not $client; $i++) {
+        try {
+            $client = New-Object System.Net.Sockets.TcpClient
+            $client.Connect("127.0.0.1", 4444)
+        } catch {
+            $client.Close()
+            $client = $null
+            Start-Sleep -Milliseconds 200
+        }
+    }
+    if (-not $client) { throw "Could not connect to QMP on 127.0.0.1:4444" }
+    $stream = $client.GetStream()
+    $stream.ReadTimeout = 30000
+    $reader = New-Object System.IO.StreamReader($stream)
+    $writer = New-Object System.IO.StreamWriter($stream)
+    $writer.AutoFlush = $true
+    $null = $reader.ReadLine()   # greeting
+    function Invoke-Qmp($cmd) {
+        $writer.WriteLine($cmd)
+        while ($true) {
+            $line = $reader.ReadLine()
+            if ($null -eq $line) { throw "QMP connection closed" }
+            if ($line -match '"(return|error)"') { return $line }
+        }
+    }
+    $null = Invoke-Qmp '{"execute":"qmp_capabilities"}'
+    $uri = "file:" + ($incomingPath -replace '\\', '/')
+    $reply = Invoke-Qmp ('{"execute":"migrate-incoming","arguments":{"uri":"' + $uri + '"}}')
+    $client.Close()
+    Write-Output "migrate-incoming $uri -> $reply"
+    if ($reply -match '"error"') { exit 1 }
+}

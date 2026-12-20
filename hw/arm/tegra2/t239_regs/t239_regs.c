@@ -14,6 +14,7 @@
 #include "qapi/error.h"
 #include "hw/sysbus.h"
 #include "hw/qdev-properties.h"
+#include "migration/vmstate.h"
 #include "t239_regs.h"
 
 OBJECT_DECLARE_SIMPLE_TYPE(T239RegsState, T239_REGS)
@@ -110,6 +111,16 @@ static void t239_regs_realize(DeviceState *dev, Error **errp)
     sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem);
 }
 
+static const VMStateDescription vmstate_t239_regs = {
+    .name = "t239-regs",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_VBUFFER_UINT32(regs, T239RegsState, 1, NULL, size),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static Property t239_regs_props[] = {
     DEFINE_PROP_STRING("name", T239RegsState, name),
     DEFINE_PROP_UINT32("size", T239RegsState, size, 0x10000),
@@ -124,6 +135,7 @@ static void t239_regs_class_init(ObjectClass *klass, void *data)
 
     dc->realize = t239_regs_realize;
     dc->reset = t239_regs_reset;
+    dc->vmsd = &vmstate_t239_regs;
     device_class_set_props(dc, t239_regs_props);
     dc->desc = "T239 register file";
 }

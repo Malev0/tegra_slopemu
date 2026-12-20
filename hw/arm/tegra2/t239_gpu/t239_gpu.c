@@ -76,11 +76,21 @@
 #include "qemu/osdep.h"
 #include "qemu/bswap.h"
 #include "qemu/log.h"
+#include "qemu/error-report.h"
 #include "qemu/module.h"
 #include "qapi/error.h"
 #include "hw/sysbus.h"
 #include "hw/irq.h"
+#include "migration/vmstate.h"
+#include "exec/address-spaces.h"
+#include "qemu/main-loop.h"
+#include "qemu/rcu.h"
+#include "qemu/thread.h"
+#include "qemu/queue.h"
+#include "write_tracker.h"
+#include "../ahb/gpu/core/gpu_core.h"
 #include "t239_gpu.h"
+#include "../t239_host1x/t239_host1x.h"
 
 OBJECT_DECLARE_SIMPLE_TYPE(T239GpuState, T239_GPU)
 
@@ -294,8 +304,49 @@ static const struct {
 #define POLL_REPORT           50
 #define MAX_POLL_LOGS         64
 
+/* Doorbell: func usermode NOTIFY_CHANNEL_PENDING. */
+#define USERMODE_DOORBELL     0xbb0090
+
+#define GSP_UNIT_RUNLIST_UPDATE 0x11
+#define GSP_RL_DOMAINS        8
+#define GSP_RL_IDS            4
+#define MAX_RUNLIST_ENTRIES   4096
+#define MAX_SUBMIT_LOGS       64
+#define MAX_MISS_LOGS         32
+#define NUM_CHIDS             4096
+
+/* A GPFIFO range to run on the worker thread. */
+typedef struct T239GpuSubmit {
+    TegraGpuChannelDesc desc;
+    uint32_t get, put;
+    uint64_t userd;
+    QSIMPLEQ_ENTRY(T239GpuSubmit) next;
+} T239GpuSubmit;
+
+typedef struct T239Runlist {
+    bool valid;
+    uint64_t base;
+    uint32_t entries;
+    uint64_t seq;               /* update order, higher is newer */
+} T239Runlist;
+
 struct T239GpuState {
     SysBusDevice parent_obj;
+
+    TegraGpuCore *core;
+    QemuThread worker;
+    QemuMutex queue_lock;
+    QemuCond queue_cond;
+    QemuCond idle_cond;         /* the queue is empty and the worker idle */
+    bool worker_busy;           /* a submission is running, under queue_lock */
+    QSIMPLEQ_HEAD(, T239GpuSubmit) queue;
+    T239Runlist runlists[GSP_RL_DOMAINS][GSP_RL_IDS];
+    uint64_t runlist_seq;
+    /* Per channel: GPFIFOs queued but not yet run, and the GP_PUT queued. */
+    uint32_t ch_pending[NUM_CHIDS];
+    uint32_t ch_put[NUM_CHIDS];
+    unsigned submit_logs;
+    unsigned miss_logs;
 
     MemoryRegion iomem;
     uint32_t *regs;
@@ -310,6 +361,14 @@ struct T239GpuState {
     uint32_t intr_leaf_en[FUNC_INTR_LEAVES];
     uint32_t intr_top_en;
     qemu_irq irq[FUNC_INTR_SUBTREES];
+
+    /* Migration buffers, only allocated between pre_save and post_save/load. */
+    uint32_t regs_blob_len;
+    uint8_t *regs_blob;
+    uint32_t aux_blob_len;
+    uint8_t *aux_blob;
+    uint32_t core_blob_len;
+    uint8_t *core_blob;
 };
 
 /*
@@ -571,6 +630,8 @@ static void gsp_sched_start(T239GpuState *s)
     qemu_log_mask(LOG_UNIMP, "t239-gpu: GSP scheduler init message posted\n");
 }
 
+static void gsp_record_runlist(T239GpuState *s, const uint8_t *cmd);
+
 /* Commands written up to the new head of command queue 0 are acknowledged. */
 static void gsp_sched_doorbell(T239GpuState *s)
 {
@@ -593,6 +654,22 @@ static void gsp_sched_doorbell(T239GpuState *s)
         }
         qemu_log_mask(LOG_UNIMP, "t239-gpu: GSP command unit 0x%02x size %u seq %u\n",
                       hdr[0], hdr[1], hdr[3]);
+        if (getenv("T239_TRACE_GSP")) {
+            for (uint32_t i = 4; i < hdr[1] && tail + i + 4 <= GSP_EMEM_SIZE; i += 16) {
+                char line[80];
+                int n = 0;
+
+                for (uint32_t j = i; j < i + 16 && j < hdr[1]; j += 4) {
+                    n += snprintf(line + n, sizeof(line) - n, " %08x",
+                                  ldl_le_p(s->gsp_emem + tail + j));
+                }
+                qemu_log_mask(LOG_UNIMP, "t239-gpu:   +%03x%s\n", i, line);
+            }
+        }
+        if (hdr[0] == GSP_UNIT_RUNLIST_UPDATE && hdr[1] >= 0x20 &&
+            tail + hdr[1] <= GSP_EMEM_SIZE) {
+            gsp_record_runlist(s, s->gsp_emem + tail);
+        }
         reply[0] = hdr[0];
         reply[2] = GSP_FLAGS_STATUS;
         reply[3] = hdr[3];
@@ -608,6 +685,287 @@ static void gsp_sched_doorbell(T239GpuState *s)
         tail += ROUND_UP(MAX(hdr[1], 4), 4);
     }
     s->regs[GSP_QUEUE_TAIL0 / 4] = GSP_EMEM_START + tail;
+}
+
+/* GPU memory access: no SMMU, every address is a guest physical address. */
+static bool t239_host_is_ram(uint64_t addr, uint64_t len, bool is_write)
+{
+    RCU_READ_LOCK_GUARD();
+    while (len) {
+        hwaddr xlat, plen = len;
+        MemoryRegion *mr = address_space_translate(&address_space_memory, addr, &xlat,
+                                                   &plen, is_write, MEMTXATTRS_UNSPECIFIED);
+
+        if (!memory_region_is_ram(mr) || plen == 0) {
+            return false;
+        }
+        addr += plen;
+        len -= plen;
+    }
+    return true;
+}
+
+/* GPU access to the host1x syncpoint shim (MMIO): semaphore releases and acquires. */
+static bool t239_host_is_shim(uint64_t addr, uint64_t len)
+{
+    return addr >= T239_HOST1X_SHIM_BASE &&
+           addr + len <= T239_HOST1X_SHIM_BASE + T239_HOST1X_SHIM_SIZE;
+}
+
+static bool t239_host_mmio_access(uint64_t addr, void *buf, uint64_t len, bool is_write)
+{
+    bool locked = bql_locked();
+    MemTxResult r;
+
+    if (!locked) {
+        bql_lock();
+    }
+    r = address_space_rw(&address_space_memory, addr, MEMTXATTRS_UNSPECIFIED, buf, len, is_write);
+    if (!locked) {
+        bql_unlock();
+    }
+    return r == MEMTX_OK;
+}
+
+static bool t239_host_phys_read(void *opaque, uint64_t addr, void *buf, uint64_t len)
+{
+    uint8_t *out = buf;
+
+    if (t239_host_is_shim(addr, len)) {
+        return t239_host_mmio_access(addr, buf, len, false);
+    }
+
+    RCU_READ_LOCK_GUARD();
+    while (len) {
+        hwaddr xlat, plen = len;
+        MemoryRegion *mr = address_space_translate(&address_space_memory, addr, &xlat,
+                                                   &plen, false, MEMTXATTRS_UNSPECIFIED);
+
+        if (!memory_region_is_ram(mr) || plen == 0) {
+            return false;
+        }
+        memcpy(out, (uint8_t *)memory_region_get_ram_ptr(mr) + xlat, plen);
+        addr += plen;
+        out += plen;
+        len -= plen;
+    }
+    return true;
+}
+
+static bool t239_host_phys_write(void *opaque, uint64_t addr, const void *buf, uint64_t len)
+{
+    if (t239_host_is_shim(addr, len)) {
+        return t239_host_mmio_access(addr, (void *)buf, len, true);
+    }
+    /* Through the memory API, which marks the pages dirty and drops stale TBs. */
+    return t239_host_is_ram(addr, len, true) &&
+           address_space_write(&address_space_memory, addr, MEMTXATTRS_UNSPECIFIED,
+                               buf, len) == MEMTX_OK;
+}
+
+static void *t239_host_phys_ram_ptr(void *opaque, uint64_t addr, uint64_t len, bool is_write)
+{
+    hwaddr xlat, plen = len;
+
+    RCU_READ_LOCK_GUARD();
+    MemoryRegion *mr = address_space_translate(&address_space_memory, addr, &xlat, &plen,
+                                               is_write, MEMTXATTRS_UNSPECIFIED);
+    if (!memory_region_is_ram(mr) || plen < len) {
+        return NULL;
+    }
+    if (is_write) {
+        memory_region_set_dirty(mr, xlat, len);
+    }
+    return (uint8_t *)memory_region_get_ram_ptr(mr) + xlat;
+}
+
+static uint64_t t239_host_write_seq(void *opaque, uint64_t addr, uint64_t len)
+{
+    return tegra_write_seq(&address_space_memory, addr, len);
+}
+
+static void t239_host_syncpt_incr(void *opaque, uint32_t id)
+{
+    qemu_log_mask(LOG_UNIMP, "t239-gpu: syncpoint %u increment (not modelled)\n", id);
+}
+
+static void t239_host_log(void *opaque, const char *msg)
+{
+    qemu_log("%s\n", msg);
+}
+
+static uint32_t t239_rd32(uint64_t addr)
+{
+    uint32_t v = 0;
+
+    t239_host_phys_read(NULL, addr, &v, sizeof(v));
+    return le32_to_cpu(v);
+}
+
+static void *t239_gpu_worker(void *opaque)
+{
+    T239GpuState *s = opaque;
+
+    rcu_register_thread();
+    qemu_mutex_lock(&s->queue_lock);
+    for (;;) {
+        T239GpuSubmit *submit;
+        uint32_t chid;
+        uint32_t put_le;
+
+        while (QSIMPLEQ_EMPTY(&s->queue)) {
+            qemu_cond_wait(&s->queue_cond, &s->queue_lock);
+        }
+        submit = QSIMPLEQ_FIRST(&s->queue);
+        QSIMPLEQ_REMOVE_HEAD(&s->queue, next);
+        s->worker_busy = true;
+        qemu_mutex_unlock(&s->queue_lock);
+
+        chid = submit->desc.id;
+        tegra_gpu_core_submit(s->core, &submit->desc, submit->get, submit->put);
+        /* USERD GP_GET is what nvgpu and NVN read back. */
+        put_le = cpu_to_le32(submit->put);
+        t239_host_phys_write(NULL, submit->userd + 0x88, &put_le, sizeof(put_le));
+        qatomic_dec(&s->ch_pending[chid]);
+        g_free(submit);
+
+        qemu_mutex_lock(&s->queue_lock);
+        s->worker_busy = false;
+        if (QSIMPLEQ_EMPTY(&s->queue)) {
+            qemu_cond_broadcast(&s->idle_cond);
+        }
+    }
+    return NULL;
+}
+
+/* Runlist update (GSP unit 0x11): remember the latest runlist per domain. */
+static void gsp_record_runlist(T239GpuState *s, const uint8_t *cmd)
+{
+    uint32_t domain = ldl_le_p(cmd + 0x08);
+    uint32_t rl_id = ldl_le_p(cmd + 0x0c);
+    uint32_t num = ldl_le_p(cmd + 0x10);
+    uint64_t base = (uint32_t)ldl_le_p(cmd + 0x18) | ((uint64_t)ldl_le_p(cmd + 0x1c) << 32);
+    T239Runlist *rl;
+
+    if (domain >= GSP_RL_DOMAINS || rl_id >= GSP_RL_IDS) {
+        qemu_log_mask(LOG_UNIMP, "t239-gpu: runlist update domain %u id %u out of range\n",
+                      domain, rl_id);
+        return;
+    }
+    rl = &s->runlists[domain][rl_id];
+    rl->valid = true;
+    rl->base = base;
+    rl->entries = num;
+    rl->seq = ++s->runlist_seq;
+    qemu_log_mask(LOG_UNIMP, "t239-gpu: runlist domain %u id %u: %u entries at 0x%" PRIx64 "\n",
+                  domain, rl_id, num, base);
+}
+
+/*
+ * Find channel @chid in the recorded runlists, newest update first. Returns
+ * its USERD and instance block addresses.
+ */
+static bool t239_find_channel(T239GpuState *s, uint32_t chid, uint64_t *userd, uint64_t *inst)
+{
+    T239Runlist *order[GSP_RL_DOMAINS * GSP_RL_IDS];
+    unsigned n = 0;
+
+    for (unsigned d = 0; d < GSP_RL_DOMAINS; d++) {
+        for (unsigned r = 0; r < GSP_RL_IDS; r++) {
+            if (s->runlists[d][r].valid) {
+                unsigned i = n++;
+
+                while (i > 0 && order[i - 1]->seq < s->runlists[d][r].seq) {
+                    order[i] = order[i - 1];
+                    i--;
+                }
+                order[i] = &s->runlists[d][r];
+            }
+        }
+    }
+    for (unsigned k = 0; k < n; k++) {
+        uint32_t entries = MIN(order[k]->entries, MAX_RUNLIST_ENTRIES);
+
+        for (uint32_t e = 0; e < entries; e++) {
+            uint64_t a = order[k]->base + (uint64_t)e * 16;
+            uint32_t w[4];
+
+            for (unsigned i = 0; i < 4; i++) {
+                w[i] = t239_rd32(a + i * 4);
+            }
+            if ((w[0] & 1) || (w[2] & 0xfff) != chid) {
+                continue;
+            }
+            *userd = (w[0] & ~0xffu) | ((uint64_t)w[1] << 32);
+            *inst = (w[2] & 0xfffff000u) | ((uint64_t)w[3] << 32);
+            return true;
+        }
+    }
+    return false;
+}
+
+/* NOTIFY_CHANNEL_PENDING: run the GPFIFO entries the channel has queued. */
+static void t239_channel_doorbell(T239GpuState *s, uint32_t value)
+{
+    uint32_t chid = value & 0xfff;
+    uint64_t userd, inst;
+    TegraGpuChannelDesc desc = { 0 };
+    uint32_t get, put, entries_log2, w18, w19, pdb_lo, pdb_hi;
+    T239GpuSubmit *submit;
+
+    if (!s->core) {
+        return;
+    }
+    if (!t239_find_channel(s, chid, &userd, &inst)) {
+        if (s->miss_logs < MAX_MISS_LOGS) {
+            s->miss_logs++;
+            qemu_log_mask(LOG_UNIMP, "t239-gpu: doorbell 0x%08x: channel %u not in any runlist\n",
+                          value, chid);
+        }
+        return;
+    }
+    w18 = t239_rd32(inst + 0x48);
+    w19 = t239_rd32(inst + 0x4c);
+    pdb_lo = t239_rd32(inst + 0x200);
+    pdb_hi = t239_rd32(inst + 0x204);
+    entries_log2 = (w19 >> 16) & 0x1f;
+
+    desc.id = chid;
+    desc.gpfifo_base = (w18 & ~7u) | ((uint64_t)(w19 & 0xff) << 32);
+    desc.gpfifo_entries = 1u << entries_log2;
+    desc.pdb = (pdb_lo & 0xfffff000u) | ((uint64_t)pdb_hi << 32);
+    desc.big_page_64k = true;
+    desc.arch = TEGRA_GPU_ARCH_GA10B;
+    if (!(pdb_lo & (1u << 10))) {
+        qemu_log_mask(LOG_UNIMP, "t239-gpu: ch%u PDB 0x%08x is not ver2 format\n", chid, pdb_lo);
+    }
+
+    put = t239_rd32(userd + 0x8c);
+    if (qatomic_read(&s->ch_pending[chid])) {
+        get = s->ch_put[chid];
+    } else {
+        get = t239_rd32(userd + 0x88);
+    }
+    if (get == put) {
+        return;
+    }
+    if (s->submit_logs < MAX_SUBMIT_LOGS) {
+        s->submit_logs++;
+        qemu_log_mask(LOG_UNIMP,
+                      "t239-gpu: submit ch%u gpfifo 0x%" PRIx64 " x%u get %u put %u pdb 0x%" PRIx64 "\n",
+                      chid, desc.gpfifo_base, desc.gpfifo_entries, get, put, desc.pdb);
+    }
+    submit = g_new0(T239GpuSubmit, 1);
+    submit->desc = desc;
+    submit->get = get;
+    submit->put = put;
+    submit->userd = userd;
+    s->ch_put[chid] = put;
+    qatomic_inc(&s->ch_pending[chid]);
+    qemu_mutex_lock(&s->queue_lock);
+    QSIMPLEQ_INSERT_TAIL(&s->queue, submit, next);
+    qemu_cond_signal(&s->queue_cond);
+    qemu_mutex_unlock(&s->queue_lock);
 }
 
 static uint64_t t239_gpu_read(void *opaque, hwaddr off, unsigned size)
@@ -742,6 +1100,10 @@ static void t239_gpu_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
         s->regs[GSP_RISCV_IRQMASK / 4] &= ~v;
         intr_update(s);
         return;
+    case USERMODE_DOORBELL:
+        s->regs[off / 4] = v;
+        t239_channel_doorbell(s, v);
+        return;
     case GSP_QUEUE_HEAD0:
         s->regs[off / 4] = v;
         gsp_sched_doorbell(s);
@@ -809,6 +1171,8 @@ static void t239_gpu_reset(DeviceState *dev)
             s->regs[(b + RL_ENGINE_DEBUG(e)) / 4] = t239_gpu_runlists[i].engine_id[e] << 24;
         }
     }
+    memset(s->runlists, 0, sizeof(s->runlists));
+    s->runlist_seq = 0;
     s->poll_off = (hwaddr)-1;
     s->poll_count = 0;
 }
@@ -823,6 +1187,33 @@ static void t239_gpu_realize(DeviceState *dev, Error **errp)
     }
     s->gsp_emem = g_malloc0(GSP_EMEM_SIZE);
     s->read_seen = bitmap_new(GPU_SIZE / 4);
+
+    {
+        TegraGpuHost host = {
+            .opaque = s,
+            .phys_read = t239_host_phys_read,
+            .phys_write = t239_host_phys_write,
+            .phys_ram_ptr = t239_host_phys_ram_ptr,
+            .write_seq = t239_host_write_seq,
+            .syncpt_incr = t239_host_syncpt_incr,
+            .log = t239_host_log,
+        };
+        const char *dump = getenv("T239_GPU_SHADER_DUMP");
+
+        s->core = tegra_gpu_core_new(&host);
+        if (getenv("T239_GPU_GL")) {
+            tegra_gpu_core_init_gl(s->core, NULL);
+        }
+        if (dump && *dump) {
+            tegra_gpu_core_set_shader_dump_dir(s->core, dump);
+        }
+        tegra_gpu_core_set_trace(s->core, getenv("T239_GPU_TRACE") != NULL);
+        qemu_mutex_init(&s->queue_lock);
+        qemu_cond_init(&s->queue_cond);
+        qemu_cond_init(&s->idle_cond);
+        QSIMPLEQ_INIT(&s->queue);
+        qemu_thread_create(&s->worker, "t239-gpu", t239_gpu_worker, s, QEMU_THREAD_DETACHED);
+    }
     memory_region_init_io(&s->iomem, OBJECT(dev), &t239_gpu_ops, s, "t239-gpu", GPU_SIZE);
     sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem);
     /* nonstall, stall0, stall1, stall2: subtrees 0-3 */
@@ -831,10 +1222,175 @@ static void t239_gpu_realize(DeviceState *dev, Error **errp)
     }
 }
 
+/*
+ * Migration. The register file is saved sparsely as (word index, value)
+ * pairs after a count; the falcon DMEMs and the GSP EMEM as one buffer. The
+ * core's channel and engine state is an opaque blob. Caches, log counters
+ * and the host-side threads are not saved.
+ */
+#define AUX_BLOB_SIZE (NUM_FALCONS * FALCON_DMEM_SIZE + GSP_EMEM_SIZE)
+
+static int t239_gpu_pre_save(void *opaque)
+{
+    T239GpuState *s = opaque;
+    uint32_t n = 0;
+    uint8_t *p;
+    uint8_t *core_buf = NULL;
+
+    /* The VM is stopped, so no doorbell adds work: let the worker finish. */
+    qemu_mutex_lock(&s->queue_lock);
+    if (!QSIMPLEQ_EMPTY(&s->queue) || s->worker_busy) {
+        /* The worker may need the BQL (MMIO accesses). */
+        bool had_bql = bql_locked();
+
+        if (had_bql) {
+            bql_unlock();
+        }
+        while (!QSIMPLEQ_EMPTY(&s->queue) || s->worker_busy) {
+            qemu_cond_wait(&s->idle_cond, &s->queue_lock);
+        }
+        qemu_mutex_unlock(&s->queue_lock);
+        if (had_bql) {
+            bql_lock();
+        }
+    } else {
+        qemu_mutex_unlock(&s->queue_lock);
+    }
+
+    for (size_t i = 0; i < GPU_SIZE / 4; i++) {
+        if (s->regs[i]) {
+            n++;
+        }
+    }
+    s->regs_blob_len = 4 + n * 8;
+    s->regs_blob = g_malloc(s->regs_blob_len);
+    stl_le_p(s->regs_blob, n);
+    p = s->regs_blob + 4;
+    for (size_t i = 0; i < GPU_SIZE / 4; i++) {
+        if (s->regs[i]) {
+            stl_le_p(p, i);
+            stl_le_p(p + 4, s->regs[i]);
+            p += 8;
+        }
+    }
+
+    s->aux_blob_len = AUX_BLOB_SIZE;
+    s->aux_blob = g_malloc(AUX_BLOB_SIZE);
+    for (unsigned f = 0; f < NUM_FALCONS; f++) {
+        memcpy(s->aux_blob + f * FALCON_DMEM_SIZE, s->falcon_dmem[f], FALCON_DMEM_SIZE);
+    }
+    memcpy(s->aux_blob + NUM_FALCONS * FALCON_DMEM_SIZE, s->gsp_emem, GSP_EMEM_SIZE);
+
+    s->core_blob_len = tegra_gpu_core_save(s->core, &core_buf);
+    s->core_blob = core_buf;
+    return 0;
+}
+
+static int t239_gpu_post_save(void *opaque)
+{
+    T239GpuState *s = opaque;
+
+    g_free(s->regs_blob);
+    g_free(s->aux_blob);
+    g_free(s->core_blob);
+    s->regs_blob = s->aux_blob = s->core_blob = NULL;
+    s->regs_blob_len = s->aux_blob_len = s->core_blob_len = 0;
+    return 0;
+}
+
+static int t239_gpu_pre_load(void *opaque)
+{
+    return t239_gpu_post_save(opaque);
+}
+
+static int t239_gpu_post_load(void *opaque, int version_id)
+{
+    T239GpuState *s = opaque;
+    uint32_t n;
+    int ret = 0;
+
+    if (s->regs_blob_len < 4 || s->aux_blob_len != AUX_BLOB_SIZE) {
+        ret = -EINVAL;
+        goto out;
+    }
+    n = ldl_le_p(s->regs_blob);
+    if ((uint64_t)n * 8 + 4 != s->regs_blob_len) {
+        ret = -EINVAL;
+        goto out;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t idx = ldl_le_p(s->regs_blob + 4 + i * 8);
+
+        if (idx >= GPU_SIZE / 4) {
+            ret = -EINVAL;
+            goto out;
+        }
+    }
+    memset(s->regs, 0, GPU_SIZE);
+    for (uint32_t i = 0; i < n; i++) {
+        s->regs[ldl_le_p(s->regs_blob + 4 + i * 8)] = ldl_le_p(s->regs_blob + 8 + i * 8);
+    }
+    for (unsigned f = 0; f < NUM_FALCONS; f++) {
+        memcpy(s->falcon_dmem[f], s->aux_blob + f * FALCON_DMEM_SIZE, FALCON_DMEM_SIZE);
+    }
+    memcpy(s->gsp_emem, s->aux_blob + NUM_FALCONS * FALCON_DMEM_SIZE, GSP_EMEM_SIZE);
+
+    if (!s->core || !tegra_gpu_core_load(s->core, s->core_blob, s->core_blob_len)) {
+        error_report("t239-gpu: cannot load the GPU core state");
+        ret = -EINVAL;
+        goto out;
+    }
+    s->poll_off = (hwaddr)-1;
+    s->poll_count = 0;
+    /* Re-drive the interrupt lines from the restored tree. */
+    intr_update(s);
+out:
+    t239_gpu_post_save(s);
+    return ret;
+}
+
+static const VMStateDescription vmstate_t239_runlist = {
+    .name = "t239-gpu/runlist",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(valid, T239Runlist),
+        VMSTATE_UINT64(base, T239Runlist),
+        VMSTATE_UINT32(entries, T239Runlist),
+        VMSTATE_UINT64(seq, T239Runlist),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static const VMStateDescription vmstate_t239_gpu = {
+    .name = "t239-gpu",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .pre_save = t239_gpu_pre_save,
+    .post_save = t239_gpu_post_save,
+    .pre_load = t239_gpu_pre_load,
+    .post_load = t239_gpu_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_STRUCT_2DARRAY(runlists, T239GpuState, GSP_RL_DOMAINS, GSP_RL_IDS, 1,
+                               vmstate_t239_runlist, T239Runlist),
+        VMSTATE_UINT64(runlist_seq, T239GpuState),
+        VMSTATE_UINT32_ARRAY(ch_pending, T239GpuState, NUM_CHIDS),
+        VMSTATE_UINT32_ARRAY(ch_put, T239GpuState, NUM_CHIDS),
+        VMSTATE_UINT32_ARRAY(intr_leaf, T239GpuState, FUNC_INTR_LEAVES),
+        VMSTATE_UINT32_ARRAY(intr_leaf_en, T239GpuState, FUNC_INTR_LEAVES),
+        VMSTATE_UINT32(intr_top_en, T239GpuState),
+        VMSTATE_VBUFFER_ALLOC_UINT32(regs_blob, T239GpuState, 1, NULL, regs_blob_len),
+        VMSTATE_VBUFFER_ALLOC_UINT32(aux_blob, T239GpuState, 1, NULL, aux_blob_len),
+        VMSTATE_VBUFFER_ALLOC_UINT32(core_blob, T239GpuState, 1, NULL, core_blob_len),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static void t239_gpu_class_init(ObjectClass *klass, void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
+    dc->vmsd = &vmstate_t239_gpu;
     dc->realize = t239_gpu_realize;
     dc->reset = t239_gpu_reset;
     dc->desc = "T239 GPU (ga10f) registers";

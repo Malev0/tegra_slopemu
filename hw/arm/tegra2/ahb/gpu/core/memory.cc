@@ -19,7 +19,7 @@ constexpr unsigned kVaBits = 38;
 
 std::optional<uint64_t> GpuMemory::translate(uint64_t va, bool is_write, uint64_t &page_left)
 {
-    const unsigned big_shift = big_page_64k_ ? 16 : 17;
+    const unsigned big_shift = arch_ == TEGRA_GPU_ARCH_GA10B ? 16 : big_page_64k_ ? 16 : 17;
     const TlbEntry *found = nullptr;
 
     /* The page may be small or big; a TLB entry knows which. */
@@ -51,6 +51,9 @@ std::optional<uint64_t> GpuMemory::translate(uint64_t va, bool is_write, uint64_
  */
 bool GpuMemory::walk(uint64_t va, TlbEntry &entry)
 {
+    if (arch_ == TEGRA_GPU_ARCH_GA10B) {
+        return walk_ga10b(va, entry);
+    }
     const unsigned pde_shift = big_page_64k_ ? 26 : 27;
     const unsigned big_shift = big_page_64k_ ? 16 : 17;
     const uint64_t pde_index = (va & ((1ULL << kVaBits) - 1)) >> pde_shift;
@@ -84,6 +87,68 @@ bool GpuMemory::walk(uint64_t va, TlbEntry &entry)
         entry.writable = !(pte[0] & 0x4);
         entry.readable = !(pte[1] & 0x40000000);
         entry.pa = uint64_t(pte[0] >> 4) << 12;
+        return true;
+    }
+    return false;
+}
+
+/*
+ * GMMU "ver2" (Pascal and later) format, 49-bit VA: PD3 (2 bits), PD2 (9),
+ * PD1 (9), then a 16-byte dual PDE (8 bits) for the big and small page
+ * tables. All addresses are guest physical.
+ */
+bool GpuMemory::walk_ga10b(uint64_t va, TlbEntry &entry)
+{
+    constexpr uint64_t kMask46 = (1ULL << 46) - 1;
+    constexpr uint64_t kMask48 = (1ULL << 48) - 1;
+    const unsigned shifts[3] = { 47, 38, 29 };
+    const uint64_t widths[3] = { 3, 0x1ff, 0x1ff };
+    uint64_t table = pdb_;
+
+    if (va >> 49) {
+        return false;
+    }
+    for (int level = 0; level < 3; level++) {
+        uint64_t pde;
+        const uint64_t index = (va >> shifts[level]) & widths[level];
+        if (!host_.phys_read(host_.opaque, table + index * 8, &pde, sizeof(pde))) {
+            return false;
+        }
+        if (((pde >> 1) & 3) == 0) {
+            return false;
+        }
+        table = ((pde >> 8) & kMask46) << 12;
+    }
+
+    uint64_t dual[2];
+    const uint64_t pd0_index = (va >> 21) & 0xff;
+    if (!host_.phys_read(host_.opaque, table + pd0_index * 16, dual, sizeof(dual))) {
+        return false;
+    }
+
+    struct {
+        bool present;
+        uint64_t base;
+        unsigned shift;
+    } tables[2] = {
+        /* Small page table (high half), 4 KiB pages. */
+        { ((dual[1] >> 1) & 3) != 0, ((dual[1] >> 8) & kMask46) << 12, kSmallPageShift },
+        /* Big page table (low half), 64 KiB pages. */
+        { ((dual[0] >> 1) & 3) != 0, ((dual[0] >> 4) & kMask48) << 8, 16 },
+    };
+    for (const auto &t : tables) {
+        uint64_t pte;
+        if (!t.present ||
+            !host_.phys_read(host_.opaque, t.base + ((va >> t.shift) & ((1ULL << (21 - t.shift)) - 1)) * 8,
+                             &pte, sizeof(pte)) ||
+            !(pte & 1)) {
+            continue;
+        }
+        entry.tag = va >> t.shift;
+        entry.shift = t.shift;
+        entry.writable = !(pte & (1ULL << 6));
+        entry.readable = true;
+        entry.pa = ((pte >> 8) & kMask46) << 12;
         return true;
     }
     return false;

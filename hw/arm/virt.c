@@ -2397,6 +2397,7 @@ static void create_t239_misc(VirtMachineState *vms, DeviceState *smmu)
             sysbus_connect_irq(SYS_BUS_DEVICE(sync), i,
                                qdev_get_gpio_in(vms->gic, T239_HOST1X_SYNC_SPI(i)));
         }
+        sysbus_mmio_map(SYS_BUS_DEVICE(sync), T239_HOST1X_NUM_VMS, T239_HOST1X_SHIM_BASE);
     }
     for (i = 0; i < 8; i++) {
         char name[16];

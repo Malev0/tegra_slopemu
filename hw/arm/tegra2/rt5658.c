@@ -15,6 +15,7 @@
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "hw/i2c/i2c.h"
+#include "migration/vmstate.h"
 #include "qom/object.h"
 
 #define TYPE_RT5658 "rt5658"
@@ -115,12 +116,28 @@ static void rt5658_realize(DeviceState *dev, Error **errp)
     rt5658_reset_regs(s);
 }
 
+static const VMStateDescription vmstate_rt5658 = {
+    .name = "t239-rt5658",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_I2C_SLAVE(parent_obj, RT5658State),
+        VMSTATE_UINT16_ARRAY(regs, RT5658State, RT5658_NUM_REGS),
+        VMSTATE_UINT16(reg, RT5658State),
+        VMSTATE_UINT8(phase, RT5658State),
+        VMSTATE_UINT8(rd_byte, RT5658State),
+        VMSTATE_UINT16(wval, RT5658State),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static void rt5658_class_init(ObjectClass *klass, void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
     I2CSlaveClass *sc = I2C_SLAVE_CLASS(klass);
 
     dc->realize = rt5658_realize;
+    dc->vmsd = &vmstate_rt5658;
     sc->send = rt5658_send;
     sc->recv = rt5658_recv;
     sc->event = rt5658_event;

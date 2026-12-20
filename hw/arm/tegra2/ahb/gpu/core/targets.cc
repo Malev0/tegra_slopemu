@@ -149,6 +149,14 @@ void RenderTargetCache::flush()
     }
 }
 
+void RenderTargetCache::reset()
+{
+    for (Entry &e : entries_) {
+        core_.drop_target(e.id);
+    }
+    entries_.clear();
+}
+
 void RenderTargetCache::forget(GpuMemory &memory)
 {
     for (size_t i = entries_.size(); i-- > 0;) {

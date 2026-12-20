@@ -14,9 +14,14 @@
 #include "semihosting/guestfd.h"
 #ifndef CONFIG_USER_ONLY
 #include CONFIG_DEVICES
+#include "migration/vmstate.h"
+#include "qemu/error-report.h"
 #endif
 
 static GArray *guestfd_array;
+#ifndef CONFIG_USER_ONLY
+static void guestfd_register_vmstate(void);
+#endif
 
 #ifdef CONFIG_ARM_COMPATIBLE_SEMIHOSTING
 GuestFD console_in_gf;
@@ -27,6 +32,9 @@ void qemu_semihosting_guestfd_init(void)
 {
     /* New entries zero-initialized, i.e. type GuestFDUnused */
     guestfd_array = g_array_new(FALSE, TRUE, sizeof(GuestFD));
+#ifndef CONFIG_USER_ONLY
+    guestfd_register_vmstate();
+#endif
 
 #ifdef CONFIG_ARM_COMPATIBLE_SEMIHOSTING
     /* For ARM-compat, the console is in a separate namespace. */
@@ -85,6 +93,9 @@ int alloc_guestfd(void)
 static void do_dealloc_guestfd(GuestFD *gf)
 {
     gf->type = GuestFDUnused;
+    g_free(gf->path);
+    gf->path = NULL;
+    gf->open_flags = 0;
 }
 
 /*
@@ -129,8 +140,30 @@ void associate_guestfd(int guestfd, int hostfd)
     GuestFD *gf = do_get_guestfd(guestfd);
 
     assert(gf);
+    g_free(gf->path);
+    gf->path = NULL;
+    gf->open_flags = 0;
     gf->type = use_gdb_syscalls() ? GuestFDGDB : GuestFDHost;
     gf->hostfd = hostfd;
+}
+
+void guestfd_set_host_path(int guestfd, const char *path, int flags)
+{
+    GuestFD *gf = do_get_guestfd(guestfd);
+
+    assert(gf);
+    g_free(gf->path);
+    gf->path = g_strdup(path);
+    gf->open_flags = flags;
+}
+
+static const uint8_t *static_source_data;
+static size_t static_source_len;
+
+void guestfd_set_static_source(const uint8_t *data, size_t len)
+{
+    static_source_data = data;
+    static_source_len = len;
 }
 
 void staticfile_guestfd(int guestfd, const uint8_t *data, size_t len)
@@ -138,6 +171,8 @@ void staticfile_guestfd(int guestfd, const uint8_t *data, size_t len)
     GuestFD *gf = do_get_guestfd(guestfd);
 
     assert(gf);
+    g_free(gf->path);
+    gf->path = NULL;
     gf->type = GuestFDStatic;
     gf->staticfile.data = data;
     gf->staticfile.len = len;
@@ -155,3 +190,192 @@ void dealloc_guestfd(int guestfd)
     assert(gf);
     do_dealloc_guestfd(gf);
 }
+
+#ifndef CONFIG_USER_ONLY
+/*
+ * Snapshot support: the table lives in the host process, so a restored
+ * process rebuilds it by reopening each file by path at its saved offset.
+ * GDB-backed entries cannot be restored and are not saved.
+ */
+typedef struct GuestFDSnapEntry {
+    uint32_t index;
+    uint32_t type;
+    int32_t hostfd;     /* only meaningful when path_len == 0 (stdio) */
+    int32_t flags;
+    uint64_t offset;    /* host file offset, or static file offset */
+    uint32_t path_len;
+    uint8_t *path;
+} GuestFDSnapEntry;
+
+typedef struct GuestFDSnap {
+    int32_t count;
+    GuestFDSnapEntry *entries;
+} GuestFDSnap;
+
+static GuestFDSnap guestfd_snap;
+
+static void guestfd_snap_free(void)
+{
+    for (int i = 0; i < guestfd_snap.count; i++) {
+        g_free(guestfd_snap.entries[i].path);
+    }
+    g_free(guestfd_snap.entries);
+    guestfd_snap.entries = NULL;
+    guestfd_snap.count = 0;
+}
+
+static int guestfd_pre_save(void *opaque)
+{
+    guint i;
+    int n = 0;
+
+    guestfd_snap_free();
+    guestfd_snap.entries = g_new0(GuestFDSnapEntry, guestfd_array->len);
+
+    for (i = 0; i < guestfd_array->len; i++) {
+        GuestFD *gf = &g_array_index(guestfd_array, GuestFD, i);
+        GuestFDSnapEntry *e = &guestfd_snap.entries[n];
+
+        switch (gf->type) {
+        case GuestFDHost:
+            e->hostfd = gf->hostfd;
+            e->flags = gf->open_flags;
+            if (gf->path) {
+                off_t pos = lseek(gf->hostfd, 0, SEEK_CUR);
+                e->offset = pos < 0 ? 0 : pos;
+                e->path_len = strlen(gf->path);
+                e->path = (uint8_t *)g_strdup(gf->path);
+            } else if (gf->hostfd > STDERR_FILENO) {
+                error_report("semihosting: guestfd %u has no recorded path, "
+                             "it will not survive restore", (unsigned)i);
+                continue;
+            }
+            break;
+        case GuestFDStatic:
+            e->offset = gf->staticfile.off;
+            break;
+        case GuestFDConsole:
+            break;
+        default:
+            continue;
+        }
+        e->index = i;
+        e->type = gf->type;
+        n++;
+    }
+    guestfd_snap.count = n;
+    return 0;
+}
+
+static int guestfd_post_load(void *opaque, int version_id)
+{
+    guint i;
+    int ret = 0;
+
+    /* Drop whatever the fresh process had open. */
+    for (i = 0; i < guestfd_array->len; i++) {
+        GuestFD *gf = &g_array_index(guestfd_array, GuestFD, i);
+
+        if (gf->type == GuestFDHost && gf->path && gf->hostfd > STDERR_FILENO) {
+            close(gf->hostfd);
+        }
+        do_dealloc_guestfd(gf);
+    }
+
+    for (int k = 0; k < guestfd_snap.count; k++) {
+        GuestFDSnapEntry *e = &guestfd_snap.entries[k];
+        GuestFD *gf;
+
+        if (e->index >= guestfd_array->len) {
+            g_array_set_size(guestfd_array, e->index + 1);
+        }
+        gf = &g_array_index(guestfd_array, GuestFD, e->index);
+
+        switch (e->type) {
+        case GuestFDHost:
+            if (e->path_len) {
+                char *path = g_strndup((char *)e->path, e->path_len);
+                int fd = open(path, e->flags & ~(O_CREAT | O_TRUNC | O_EXCL),
+                              0);
+
+                if (fd < 0) {
+                    error_report("semihosting: cannot reopen '%s' for "
+                                 "guestfd %u: %s", path,
+                                 (unsigned)e->index, strerror(errno));
+                    g_free(path);
+                    ret = -EINVAL;
+                    break;
+                }
+                if (lseek(fd, e->offset, SEEK_SET) < 0) {
+                    error_report("semihosting: cannot seek '%s' to %" PRIu64,
+                                 path, e->offset);
+                }
+                gf->type = GuestFDHost;
+                gf->hostfd = fd;
+                gf->path = path;
+                gf->open_flags = e->flags;
+            } else {
+                gf->type = GuestFDHost;
+                gf->hostfd = e->hostfd;
+            }
+            break;
+        case GuestFDStatic:
+            if (!static_source_data) {
+                error_report("semihosting: no static file source for "
+                             "guestfd %u", (unsigned)e->index);
+                ret = -EINVAL;
+                break;
+            }
+            gf->type = GuestFDStatic;
+            gf->staticfile.data = static_source_data;
+            gf->staticfile.len = static_source_len;
+            gf->staticfile.off = e->offset;
+            break;
+        case GuestFDConsole:
+            gf->type = GuestFDConsole;
+            break;
+        default:
+            ret = -EINVAL;
+            break;
+        }
+    }
+
+    guestfd_snap_free();
+    return ret;
+}
+
+static const VMStateDescription vmstate_guestfd_entry = {
+    .name = "t239-semihost-guestfd-entry",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(index, GuestFDSnapEntry),
+        VMSTATE_UINT32(type, GuestFDSnapEntry),
+        VMSTATE_INT32(hostfd, GuestFDSnapEntry),
+        VMSTATE_INT32(flags, GuestFDSnapEntry),
+        VMSTATE_UINT64(offset, GuestFDSnapEntry),
+        VMSTATE_UINT32(path_len, GuestFDSnapEntry),
+        VMSTATE_VBUFFER_ALLOC_UINT32(path, GuestFDSnapEntry, 0, NULL,
+                                     path_len),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static const VMStateDescription vmstate_guestfd = {
+    .name = "t239-semihost-guestfd",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .pre_save = guestfd_pre_save,
+    .post_load = guestfd_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_STRUCT_VARRAY_ALLOC(entries, GuestFDSnap, count, 1,
+                                    vmstate_guestfd_entry, GuestFDSnapEntry),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static void guestfd_register_vmstate(void)
+{
+    vmstate_register(NULL, 0, &vmstate_guestfd, &guestfd_snap);
+}
+#endif

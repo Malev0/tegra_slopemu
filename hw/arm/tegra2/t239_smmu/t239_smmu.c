@@ -31,6 +31,7 @@
 #include "qemu/module.h"
 #include "qapi/error.h"
 #include "hw/sysbus.h"
+#include "migration/vmstate.h"
 #include "exec/address-spaces.h"
 #include "exec/memory.h"
 #include "sysemu/dma.h"
@@ -276,6 +277,28 @@ static void t239_smmu_reset(DeviceState *dev)
     memset(s->stream, 0, sizeof(s->stream));
 }
 
+static int t239_smmu_post_load(void *opaque, int version_id)
+{
+    T239SmmuState *s = opaque;
+
+    /* Tell mirrors of the stream mappings (the ADSP's bus) to rebuild. */
+    for (int i = 0; i < T239_SMMU_STREAMS; i++) {
+        t239_smmu_invalidate(&s->streams[i]);
+    }
+    return 0;
+}
+
+static const VMStateDescription vmstate_t239_smmu = {
+    .name = "t239-smmu",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .post_load = t239_smmu_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT64_ARRAY(stream, T239SmmuState, T239_SMMU_STREAMS),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static void t239_smmu_realize(DeviceState *dev, Error **errp)
 {
     T239SmmuState *s = T239_SMMU(dev);
@@ -301,6 +324,7 @@ static void t239_smmu_class_init(ObjectClass *klass, void *data)
     dc->realize = t239_smmu_realize;
     dc->reset = t239_smmu_reset;
     dc->desc = "T239 research emulator DMA translation unit";
+    dc->vmsd = &vmstate_t239_smmu;
 }
 
 static int t239_smmu_attrs_to_index(IOMMUMemoryRegion *iommu, MemTxAttrs attrs)

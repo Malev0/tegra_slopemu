@@ -47,6 +47,7 @@
 #include "qapi/error.h"
 #include "hw/qdev-properties.h"
 #include "hw/irq.h"
+#include "migration/vmstate.h"
 #include "exec/address-spaces.h"
 #include "target/arm/arm-powerctl.h"
 #include "target/arm/cpu.h"
@@ -825,6 +826,37 @@ static void t239_ape_reset(DeviceState *dev)
     }
 }
 
+static int t239_ape_post_load(void *opaque, int version_id)
+{
+    T239ApeState *s = opaque;
+
+    /*
+     * The CPUs (power state, halted) and the GICs, timers, SCU and L2 are
+     * restored by their own vmstate. Rebuild the DRAM aliases from the
+     * ADSP stream's tables, which the SMMU and RAM have loaded by now.
+     */
+    t239_ape_rebuild_dram(s);
+    return 0;
+}
+
+static const VMStateDescription vmstate_t239_ape = {
+    .name = "t239-ape",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .post_load = t239_ape_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(hsp_sm, T239ApeState, T239_APE_HSP_NUM_SM),
+        VMSTATE_UINT32_ARRAY(hsp_full_ie, T239ApeState, T239_APE_HSP_NUM_SM),
+        VMSTATE_UINT32_ARRAY(hsp_empty_ie, T239ApeState, T239_APE_HSP_NUM_SM),
+        VMSTATE_UINT32_ARRAY(hsp_common, T239ApeState, 0x400 / 4),
+        VMSTATE_INT32(agic_host_out, T239ApeState),
+        VMSTATE_INT32(host_level, T239ApeState),
+        VMSTATE_UINT32(reset_device, T239ApeState),
+        VMSTATE_BOOL(running, T239ApeState),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static Property t239_ape_properties[] = {
     DEFINE_PROP_LINK("smmu", T239ApeState, smmu, TYPE_DEVICE, DeviceState *),
     DEFINE_PROP_UINT32("device-name", T239ApeState, device_name, 1),
@@ -841,6 +873,7 @@ static void t239_ape_class_init(ObjectClass *klass, void *data)
 
     dc->realize = t239_ape_realize;
     dc->reset = t239_ape_reset;
+    dc->vmsd = &vmstate_t239_ape;
     device_class_set_props(dc, t239_ape_properties);
 }
 

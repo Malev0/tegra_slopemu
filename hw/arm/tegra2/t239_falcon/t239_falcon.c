@@ -24,6 +24,7 @@
 #include "qapi/error.h"
 #include "hw/sysbus.h"
 #include "hw/qdev-properties.h"
+#include "migration/vmstate.h"
 #include "t239_falcon.h"
 
 OBJECT_DECLARE_SIMPLE_TYPE(T239FalconState, T239_FALCON)
@@ -139,6 +140,16 @@ static void t239_falcon_realize(DeviceState *dev, Error **errp)
     sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem);
 }
 
+static const VMStateDescription vmstate_t239_falcon = {
+    .name = "t239-falcon",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_VBUFFER_UINT32(regs, T239FalconState, 1, NULL, size),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static Property t239_falcon_props[] = {
     DEFINE_PROP_STRING("name", T239FalconState, name),
     DEFINE_PROP_UINT32("size", T239FalconState, size, 0x40000),
@@ -152,6 +163,7 @@ static void t239_falcon_class_init(ObjectClass *klass, void *data)
 
     dc->realize = t239_falcon_realize;
     dc->reset = t239_falcon_reset;
+    dc->vmsd = &vmstate_t239_falcon;
     device_class_set_props(dc, t239_falcon_props);
     dc->desc = "T239 Falcon engine (firmware not run)";
 }

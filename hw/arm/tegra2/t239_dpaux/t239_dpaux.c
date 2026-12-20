@@ -25,6 +25,7 @@
 #include "qemu/module.h"
 #include "qapi/error.h"
 #include "hw/sysbus.h"
+#include "migration/vmstate.h"
 #include "t239_dpaux.h"
 
 OBJECT_DECLARE_SIMPLE_TYPE(T239DpauxState, T239_DPAUX)
@@ -133,6 +134,16 @@ static void t239_dpaux_reset(DeviceState *dev)
     memset(s->regs, 0, sizeof(s->regs)); /* AUXSTAT HPD_STATUS 0: unplugged */
 }
 
+static const VMStateDescription vmstate_t239_dpaux = {
+    .name = "t239-dpaux",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(regs, T239DpauxState, DPAUX_SIZE / 4),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static void t239_dpaux_realize(DeviceState *dev, Error **errp)
 {
     T239DpauxState *s = T239_DPAUX(dev);
@@ -147,6 +158,7 @@ static void t239_dpaux_class_init(ObjectClass *klass, void *data)
 
     dc->realize = t239_dpaux_realize;
     dc->reset = t239_dpaux_reset;
+    dc->vmsd = &vmstate_t239_dpaux;
     dc->desc = "T239 DisplayPort AUX controller";
 }
 

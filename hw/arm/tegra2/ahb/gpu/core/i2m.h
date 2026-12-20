@@ -10,6 +10,8 @@
 #include <cstdint>
 #include <vector>
 
+#include "snapshot.h"
+
 namespace tegra_gpu {
 
 class Channel;
@@ -31,6 +33,9 @@ public:
 
     /* Handles @method of @engine, returns false if it is not an I2M method. */
     bool write(const Engine &engine, uint32_t method, uint32_t value);
+
+    void save(SnapWriter &w) const;
+    bool load(SnapReader &r);
 
 private:
     void launch(const Engine &engine, uint32_t value);

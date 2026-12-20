@@ -40,6 +40,9 @@
 #include "qapi/error.h"
 #include "hw/sysbus.h"
 #include "hw/irq.h"
+#include "migration/vmstate.h"
+#include "hw/core/cpu.h"
+#include "target/arm/cpu.h"
 #include "t239_host1x.h"
 
 #define NUM_SYNCPTS           512
@@ -71,6 +74,9 @@ typedef struct T239Host1xSyncVm {
 struct T239Host1xSyncState {
     SysBusDevice parent_obj;
 
+    MemoryRegion shim;        /* syncpoint shim: T239_HOST1X_SHIM_STRIDE per syncpoint */
+    unsigned shim_logs;
+
     uint32_t syncpt[NUM_SYNCPTS];
     uint32_t thresh[NUM_SYNCPTS];
     T239Host1xSyncVm vm[T239_HOST1X_NUM_VMS];
@@ -79,6 +85,25 @@ struct T239Host1xSyncState {
 static bool syncpt_reached(T239Host1xSyncState *s, unsigned id)
 {
     return (int32_t)(s->syncpt[id] - s->thresh[id]) >= 0;
+}
+
+/* The accessing CPU's link register, to place a guest access in its code. */
+static uint64_t host1x_caller_lr(void)
+{
+    if (!current_cpu) {
+        return 0;
+    }
+    return ARM_CPU(current_cpu)->env.xregs[30];
+}
+
+static bool host1x_trace(void)
+{
+    static int on = -1;
+
+    if (on < 0) {
+        on = getenv("T239_TRACE_HOST1X") != NULL;
+    }
+    return on;
 }
 
 /* Latches pending syncpoints into each VM's status and updates the lines. */
@@ -138,18 +163,35 @@ static void host1x_vm_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
 
     if (off >= SYNC_SYNCPT && off < SYNC_SYNCPT + 4 * NUM_SYNCPTS) {
         s->syncpt[(off - SYNC_SYNCPT) / 4] = v;
+        if (host1x_trace()) {
+            qemu_log("t239-host1x-vm%u: set syncpt %u = %u lr 0x%" PRIx64 "\n", vm->index,
+                     (unsigned)((off - SYNC_SYNCPT) / 4), (uint32_t)v, host1x_caller_lr());
+        }
     } else if (off >= SYNC_INT_THRESH && off < SYNC_INT_THRESH + 4 * NUM_SYNCPTS) {
         s->thresh[(off - SYNC_INT_THRESH) / 4] = v;
+        if (host1x_trace()) {
+            unsigned id = (off - SYNC_INT_THRESH) / 4;
+            qemu_log("t239-host1x-vm%u: thresh syncpt %u = %u (value %u) lr 0x%" PRIx64 "\n",
+                     vm->index, id, (uint32_t)v, s->syncpt[id], host1x_caller_lr());
+        }
     } else if (off >= SYNC_INT_STATUS && off < SYNC_INT_STATUS + 4 * NUM_WORDS) {
         vm->int_status[(off - SYNC_INT_STATUS) / 4] &= ~(uint32_t)v;
     } else if (off >= SYNC_INT_ENABLE && off < SYNC_INT_ENABLE + 4 * NUM_WORDS) {
         vm->int_enable[(off - SYNC_INT_ENABLE) / 4] |= v;
+        if (host1x_trace()) {
+            qemu_log("t239-host1x-vm%u: int enable word %u |= 0x%08x\n",
+                     vm->index, (unsigned)((off - SYNC_INT_ENABLE) / 4), (uint32_t)v);
+        }
     } else if (off >= SYNC_INT_DISABLE && off < SYNC_INT_DISABLE + 4 * NUM_WORDS) {
         vm->int_enable[(off - SYNC_INT_DISABLE) / 4] &= ~(uint32_t)v;
     } else if (off >= SYNC_CPU_INCR && off < SYNC_CPU_INCR + 4 * NUM_WORDS) {
         i = (off - SYNC_CPU_INCR) / 4;
         for (uint32_t m = v; m; m &= m - 1) {
             s->syncpt[i * 32 + ctz32(m)]++;
+            if (host1x_trace()) {
+                qemu_log("t239-host1x-vm%u: cpu incr syncpt %u -> %u\n", vm->index,
+                         i * 32 + ctz32(m), s->syncpt[i * 32 + ctz32(m)]);
+            }
         }
     } else {
         vm->regs[off / 4] = v;
@@ -171,6 +213,56 @@ static const MemoryRegionOps host1x_vm_ops = {
     .valid.max_access_size = 4,
 };
 
+/*
+ * Syncpoint shim: the GPU (and CPU mappings) see syncpoint n at
+ * T239_HOST1X_SHIM_BASE + n * T239_HOST1X_SHIM_STRIDE. A read returns the
+ * value; a write (a GPU semaphore release) increments it by one.
+ */
+static uint64_t host1x_shim_read(void *opaque, hwaddr off, unsigned size)
+{
+    T239Host1xSyncState *s = opaque;
+    unsigned id = off / T239_HOST1X_SHIM_STRIDE;
+
+    if ((off % T239_HOST1X_SHIM_STRIDE) != 0 || id >= NUM_SYNCPTS) {
+        return 0;
+    }
+    return s->syncpt[id];
+}
+
+static void host1x_shim_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
+{
+    T239Host1xSyncState *s = opaque;
+    unsigned id = off / T239_HOST1X_SHIM_STRIDE;
+
+    if (id >= NUM_SYNCPTS) {
+        return;
+    }
+    if ((off % T239_HOST1X_SHIM_STRIDE) != 0) {
+        if (s->shim_logs < 32) {
+            s->shim_logs++;
+            qemu_log_mask(LOG_UNIMP, "t239-host1x: shim write 0x%" HWADDR_PRIx " = 0x%" PRIx64
+                          " ignored\n", off, v);
+        }
+        return;
+    }
+    s->syncpt[id]++;
+    if (s->shim_logs < 32) {
+        s->shim_logs++;
+        qemu_log_mask(LOG_UNIMP, "t239-host1x: shim incr syncpt %u -> %u\n", id, s->syncpt[id]);
+    }
+    host1x_update(s);
+}
+
+static const MemoryRegionOps host1x_shim_ops = {
+    .read = host1x_shim_read,
+    .write = host1x_shim_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 4,
+    .valid.max_access_size = 8,
+    .impl.min_access_size = 4,
+    .impl.max_access_size = 4,
+};
+
 static void t239_host1x_sync_reset(DeviceState *dev)
 {
     T239Host1xSyncState *s = T239_HOST1X_SYNC(dev);
@@ -183,6 +275,38 @@ static void t239_host1x_sync_reset(DeviceState *dev)
         memset(s->vm[n].int_status, 0, sizeof(s->vm[n].int_status));
     }
 }
+
+static int t239_host1x_sync_post_load(void *opaque, int version_id)
+{
+    host1x_update(opaque);
+    return 0;
+}
+
+static const VMStateDescription vmstate_t239_host1x_vm = {
+    .name = "t239-host1x-vm",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BUFFER_POINTER_UNSAFE(regs, T239Host1xSyncVm, 0, APERTURE_SIZE),
+        VMSTATE_UINT32_ARRAY(int_enable, T239Host1xSyncVm, NUM_WORDS),
+        VMSTATE_UINT32_ARRAY(int_status, T239Host1xSyncVm, NUM_WORDS),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static const VMStateDescription vmstate_t239_host1x_sync = {
+    .name = "t239-host1x-sync",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .post_load = t239_host1x_sync_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(syncpt, T239Host1xSyncState, NUM_SYNCPTS),
+        VMSTATE_UINT32_ARRAY(thresh, T239Host1xSyncState, NUM_SYNCPTS),
+        VMSTATE_STRUCT_ARRAY(vm, T239Host1xSyncState, T239_HOST1X_NUM_VMS, 1,
+                             vmstate_t239_host1x_vm, T239Host1xSyncVm),
+        VMSTATE_END_OF_LIST()
+    },
+};
 
 static void t239_host1x_sync_realize(DeviceState *dev, Error **errp)
 {
@@ -200,6 +324,9 @@ static void t239_host1x_sync_realize(DeviceState *dev, Error **errp)
         sysbus_init_mmio(SYS_BUS_DEVICE(dev), &vm->iomem);
         sysbus_init_irq(SYS_BUS_DEVICE(dev), &vm->irq);
     }
+    memory_region_init_io(&s->shim, OBJECT(dev), &host1x_shim_ops, s, "t239-syncpt-shim",
+                          T239_HOST1X_SHIM_SIZE);
+    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->shim);
 }
 
 static void t239_host1x_sync_class_init(ObjectClass *klass, void *data)
@@ -209,6 +336,7 @@ static void t239_host1x_sync_class_init(ObjectClass *klass, void *data)
     dc->realize = t239_host1x_sync_realize;
     dc->reset = t239_host1x_sync_reset;
     dc->desc = "T239 host1x syncpoints (per-VM apertures)";
+    dc->vmsd = &vmstate_t239_host1x_sync;
 }
 
 static const TypeInfo t239_host1x_sync_info = {

@@ -16,6 +16,10 @@
 
 #include <chrono>
 #include <cstdio>
+#include <cstring>
+
+/* From glib, which the QEMU binary links; the core includes no QEMU headers. */
+extern "C" void *g_malloc(size_t n_bytes);
 
 namespace tegra_gpu {
 
@@ -23,12 +27,14 @@ void Core::submit(const TegraGpuChannelDesc &desc, uint32_t get, uint32_t put)
 {
     auto &channel = channels_[desc.id];
     if (!channel || channel->memory().pdb() != desc.pdb ||
-        channel->memory().big_page_64k() != desc.big_page_64k) {
+        channel->memory().big_page_64k() != desc.big_page_64k ||
+        channel->memory().arch() != desc.arch) {
         /* New channel, or the channel was bound to another address space. */
         if (channel) {
             targets_.forget(channel->memory());
         }
-        channel = std::make_unique<Channel>(*this, desc.id, desc.pdb, desc.big_page_64k);
+        channel = std::make_unique<Channel>(*this, desc.id, desc.pdb, desc.big_page_64k,
+                                           desc.arch);
         channel->memory().set_observer(&targets_);
     }
     channel->submit(desc.gpfifo_base, desc.gpfifo_entries, get, put);
@@ -47,6 +53,58 @@ void Core::submit(const TegraGpuChannelDesc &desc, uint32_t get, uint32_t put)
 #endif
         renderer_->flush();
     }
+}
+
+namespace {
+constexpr uint32_t kSnapshotVersion = 1;
+}
+
+void Core::save(SnapWriter &w) const
+{
+    /* Draws and render targets are written to memory at the end of a submission. */
+    w.u32(kSnapshotVersion);
+    w.u64(channels_.size());
+    for (const auto &[id, channel] : channels_) {
+        w.u32(id);
+        w.u64(channel->memory().pdb());
+        w.boolean(channel->memory().big_page_64k());
+        w.u32(channel->memory().arch());
+        channel->save(w);
+    }
+}
+
+bool Core::load(SnapReader &r)
+{
+    if (r.u32() != kSnapshotVersion) {
+        return false;
+    }
+    std::unordered_map<uint32_t, std::unique_ptr<Channel>> loaded;
+    const size_t n = r.count(1024, 17);
+    for (size_t i = 0; i < n; i++) {
+        const uint32_t id = r.u32();
+        const uint64_t pdb = r.u64();
+        const bool big_page_64k = r.boolean();
+        const uint32_t arch = r.u32();
+        if (!r.ok()) {
+            return false;
+        }
+        auto channel = std::make_unique<Channel>(*this, id, pdb, big_page_64k, arch);
+        if (!channel->load(r)) {
+            return false;
+        }
+        loaded[id] = std::move(channel);
+    }
+    if (!r.ok()) {
+        return false;
+    }
+    /* Memory was replaced: whatever the renderer holds is stale. */
+    targets_.reset();
+    channels_ = std::move(loaded);
+    for (auto &[id, channel] : channels_) {
+        channel->memory().set_observer(&targets_);
+    }
+    shaders_.clear();
+    return true;
 }
 
 bool Core::init_gl(const std::string &drm_device)
@@ -252,6 +310,23 @@ void tegra_gpu_core_submit(TegraGpuCore *core, const TegraGpuChannelDesc *desc,
                            uint32_t get, uint32_t put)
 {
     core->core.submit(*desc, get, put);
+}
+
+size_t tegra_gpu_core_save(TegraGpuCore *core, uint8_t **out)
+{
+    tegra_gpu::SnapWriter w;
+    core->core.save(w);
+    const size_t len = w.data().size();
+    uint8_t *buf = static_cast<uint8_t *>(g_malloc(len));
+    memcpy(buf, w.data().data(), len);
+    *out = buf;
+    return len;
+}
+
+bool tegra_gpu_core_load(TegraGpuCore *core, const uint8_t *buf, size_t len)
+{
+    tegra_gpu::SnapReader r(buf, len);
+    return core->core.load(r) && r.ok();
 }
 
 } // extern "C"

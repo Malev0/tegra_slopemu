@@ -17,6 +17,7 @@
 #include "hw/sysbus.h"
 #include "hw/irq.h"
 #include "hw/ssi/ssi.h"
+#include "migration/vmstate.h"
 #include "t239_spi.h"
 
 OBJECT_DECLARE_SIMPLE_TYPE(T239SpiState, T239_SPI)
@@ -369,6 +370,49 @@ static void t239_spi_reset(DeviceState *dev)
     t239_spi_update_irq(s);
 }
 
+static int t239_spi_post_load(void *opaque, int version_id)
+{
+    T239SpiState *s = opaque;
+    unsigned i;
+
+    if (s->tx_head >= FIFO_DEPTH || s->tx_count > FIFO_DEPTH ||
+        s->rx_head >= FIFO_DEPTH || s->rx_count > FIFO_DEPTH) {
+        return -EINVAL;
+    }
+    for (i = 0; i < NUM_CS; i++) {
+        qemu_set_irq(s->cs[i], !s->cs_active[i]);
+    }
+    t239_spi_update_irq(s);
+    return 0;
+}
+
+static const VMStateDescription vmstate_t239_spi = {
+    .name = "t239-spi",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .post_load = t239_spi_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(command1, T239SpiState),
+        VMSTATE_UINT32(command2, T239SpiState),
+        VMSTATE_UINT32(timing1, T239SpiState),
+        VMSTATE_UINT32(timing2, T239SpiState),
+        VMSTATE_UINT32(trans_status, T239SpiState),
+        VMSTATE_UINT32(fifo_errors, T239SpiState),
+        VMSTATE_UINT32(dma_ctl, T239SpiState),
+        VMSTATE_UINT32(dma_blk, T239SpiState),
+        VMSTATE_UINT32(intr_mask, T239SpiState),
+        VMSTATE_UINT32_ARRAY(misc, T239SpiState, 0x100),
+        VMSTATE_UINT32_ARRAY(tx_fifo, T239SpiState, FIFO_DEPTH),
+        VMSTATE_UINT32(tx_head, T239SpiState),
+        VMSTATE_UINT32(tx_count, T239SpiState),
+        VMSTATE_UINT32_ARRAY(rx_fifo, T239SpiState, FIFO_DEPTH),
+        VMSTATE_UINT32(rx_head, T239SpiState),
+        VMSTATE_UINT32(rx_count, T239SpiState),
+        VMSTATE_BOOL_ARRAY(cs_active, T239SpiState, NUM_CS),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static void t239_spi_init(Object *obj)
 {
     T239SpiState *s = T239_SPI(obj);
@@ -386,6 +430,7 @@ static void t239_spi_class_init(ObjectClass *klass, void *data)
     DeviceClass *dc = DEVICE_CLASS(klass);
 
     dc->reset = t239_spi_reset;
+    dc->vmsd = &vmstate_t239_spi;
     dc->desc = "NVIDIA T239 SPI controller";
 }
 

@@ -25,6 +25,7 @@
 #include "hw/sysbus.h"
 #include "hw/irq.h"
 #include "hw/qdev-properties.h"
+#include "migration/vmstate.h"
 #include "hw/pci/pci_regs.h"
 #include "hw/pci/pci_ids.h"
 #include "t239_pcie.h"
@@ -277,6 +278,18 @@ static void t239_pcie_init(Object *obj)
     sysbus_init_irq(sbd, &s->irq);
 }
 
+static const VMStateDescription vmstate_t239_pcie = {
+    .name = "t239-pcie",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(appl, T239PcieState, APPL_SIZE / 4),
+        VMSTATE_UINT32_ARRAY(dbi, T239PcieState, DBI_SIZE / 4),
+        VMSTATE_UINT32_ARRAY(atu, T239PcieState, ATU_SIZE / 4),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static Property t239_pcie_props[] = {
     DEFINE_PROP_UINT32("controller", T239PcieState, controller, 1),
     DEFINE_PROP_UINT32("lanes", T239PcieState, lanes, 1),
@@ -288,6 +301,7 @@ static void t239_pcie_class_init(ObjectClass *klass, void *data)
     DeviceClass *dc = DEVICE_CLASS(klass);
 
     dc->reset = t239_pcie_reset;
+    dc->vmsd = &vmstate_t239_pcie;
     device_class_set_props(dc, t239_pcie_props);
     dc->desc = "NVIDIA T239 PCIe root complex (DesignWare)";
 }

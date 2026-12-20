@@ -11,6 +11,8 @@
 #include <cstdint>
 #include <memory>
 
+#include "snapshot.h"
+
 namespace tegra_gpu {
 
 class Channel;
@@ -23,6 +25,10 @@ enum ClassId : uint32_t {
     kClassDma = 0xB0B5,           /* MAXWELL_DMA_COPY_A */
     kClassThreed = 0xB197,        /* MAXWELL_B */
     kClassCompute = 0xB1C0,       /* MAXWELL_COMPUTE_B */
+    kClassGpfifoAmpere = 0xC76F,  /* AMPERE_CHANNEL_GPFIFO_A */
+    kClassDmaAmpere = 0xC7B5,     /* AMPERE_DMA_COPY_B */
+    kClassThreedAmpere = 0xC797,  /* AMPERE_B */
+    kClassComputeAmpere = 0xC7C0, /* AMPERE_COMPUTE_B */
 };
 
 const char *class_name(uint32_t class_id);
@@ -67,11 +73,31 @@ public:
     virtual void on_macro_done() {}
     /* Execute work held back for batching, before others look at memory. */
     virtual void flush_pending() {}
+    /* A pushbuffer segment has been processed. */
+    virtual void on_segment_end() {}
+
+    /* Registers, shadow registers and the engine's private state. */
+    void save_state(SnapWriter &w) const
+    {
+        w.u32s(regs_);
+        w.u32s(shadow_);
+        save_private(w);
+    }
+    bool load_state(SnapReader &r)
+    {
+        r.u32s(regs_);
+        r.u32s(shadow_);
+        return load_private(r) && r.ok();
+    }
 
 protected:
     /* Before @value is stored in the registers. */
     virtual void before_write(uint32_t method, uint32_t value) { (void)method; (void)value; }
     virtual void on_write(uint32_t method, uint32_t value) { (void)method; (void)value; }
+
+    /* Private state beyond the registers. */
+    virtual void save_private(SnapWriter &w) const { (void)w; }
+    virtual bool load_private(SnapReader &r) { (void)r; return true; }
 
     void set_reg(uint32_t method, uint32_t value) { regs_[method] = value; }
     /* A reset value, in the registers and their shadow copy. */
@@ -91,7 +117,8 @@ private:
 };
 
 std::unique_ptr<Engine> make_engine(Channel &channel, uint32_t class_id);
-std::unique_ptr<Engine> make_threed_engine(Channel &channel);
-std::unique_ptr<Engine> make_dma_engine(Channel &channel);
+std::unique_ptr<Engine> make_threed_engine(Channel &channel, uint32_t class_id);
+std::unique_ptr<Engine> make_compute_engine(Channel &channel, uint32_t class_id);
+std::unique_ptr<Engine> make_dma_engine(Channel &channel, uint32_t class_id);
 
 } // namespace tegra_gpu

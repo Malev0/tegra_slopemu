@@ -88,7 +88,7 @@ enum : uint32_t {
 
 class ThreedEngine : public Engine {
 public:
-    explicit ThreedEngine(Channel &channel) : Engine(channel, kClassThreed), i2m_(channel)
+    ThreedEngine(Channel &channel, uint32_t class_id) : Engine(channel, class_id), i2m_(channel)
     {
         set_defaults();
     }
@@ -174,6 +174,66 @@ protected:
     }
 
     void flush_pending() override { draw_deferred(); }
+
+    void save_private(SnapWriter &w) const override
+    {
+        i2m_.save(w);
+        w.u32(uint32_t(draw_mode_));
+        w.u32(uint32_t(topology_));
+        w.boolean(draw_indexed_);
+        w.u32(instance_count_);
+        w.u32(array_instance_);
+        w.boolean(draw_pending_);
+        w.u32(uint32_t(pending_.topology));
+        w.boolean(pending_.indexed);
+        w.u32(pending_.first);
+        w.u32(pending_.count);
+        w.u32(pending_.instance_count);
+        w.u32(pending_.base_vertex);
+        w.u32(pending_.base_instance);
+        w.u64(pending_.index_address);
+        w.u32(pending_.index_format);
+        w.vec32(pending_.inline_indices);
+        w.vec32(inline_indices_);
+        for (uint32_t st = 0; st < kNumStages; st++) {
+            for (uint32_t i = 0; i < kNumConstBuffers; i++) {
+                w.u64(const_buffers_[st][i].address);
+                w.u32(const_buffers_[st][i].size);
+            }
+        }
+    }
+
+    bool load_private(SnapReader &r) override
+    {
+        if (!i2m_.load(r)) {
+            return false;
+        }
+        draw_mode_ = r.u32() == uint32_t(DrawMode::InlineIndex) ? DrawMode::InlineIndex
+                                                                 : DrawMode::General;
+        topology_ = Topology(r.u32());
+        draw_indexed_ = r.boolean();
+        instance_count_ = r.u32();
+        array_instance_ = r.u32();
+        draw_pending_ = r.boolean();
+        pending_.topology = Topology(r.u32());
+        pending_.indexed = r.boolean();
+        pending_.first = r.u32();
+        pending_.count = r.u32();
+        pending_.instance_count = r.u32();
+        pending_.base_vertex = r.u32();
+        pending_.base_instance = r.u32();
+        pending_.index_address = r.u64();
+        pending_.index_format = r.u32();
+        r.vec32(pending_.inline_indices, size_t(1) << 28);
+        r.vec32(inline_indices_, size_t(1) << 28);
+        for (uint32_t st = 0; st < kNumStages; st++) {
+            for (uint32_t i = 0; i < kNumConstBuffers; i++) {
+                const_buffers_[st][i].address = r.u64();
+                const_buffers_[st][i].size = r.u32();
+            }
+        }
+        return r.ok();
+    }
 
 private:
     enum class DrawMode { General, InlineIndex };
@@ -954,9 +1014,9 @@ private:
 
 } // namespace
 
-std::unique_ptr<Engine> make_threed_engine(Channel &channel)
+std::unique_ptr<Engine> make_threed_engine(Channel &channel, uint32_t class_id)
 {
-    return std::make_unique<ThreedEngine>(channel);
+    return std::make_unique<ThreedEngine>(channel, class_id);
 }
 
 } // namespace tegra_gpu

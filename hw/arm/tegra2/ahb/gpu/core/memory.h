@@ -27,8 +27,11 @@ public:
 
 class GpuMemory {
 public:
-    GpuMemory(const TegraGpuHost &host, uint64_t pdb, bool big_page_64k)
-        : host_(host), pdb_(pdb), big_page_64k_(big_page_64k) {}
+    GpuMemory(const TegraGpuHost &host, uint64_t pdb, bool big_page_64k,
+              uint32_t arch = TEGRA_GPU_ARCH_GM20B)
+        : host_(host), pdb_(pdb), big_page_64k_(big_page_64k), arch_(arch) {}
+
+    uint32_t arch() const { return arch_; }
 
     uint64_t pdb() const { return pdb_; }
     bool big_page_64k() const { return big_page_64k_; }
@@ -80,11 +83,13 @@ private:
         return ((va >> shift) ^ shift) % tlb_.size();
     }
     bool walk(uint64_t va, TlbEntry &entry);
+    bool walk_ga10b(uint64_t va, TlbEntry &entry);
     template <typename F> bool access(uint64_t va, size_t len, bool is_write, F &&fn);
 
     const TegraGpuHost &host_;
     uint64_t pdb_;
     bool big_page_64k_;
+    uint32_t arch_;
     MemoryObserver *observer_ = nullptr;
     std::array<TlbEntry, 256> tlb_;
 };

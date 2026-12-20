@@ -51,6 +51,7 @@
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "hw/ssi/ssi.h"
+#include "migration/vmstate.h"
 
 #define TYPE_NT36683 "nt36683"
 OBJECT_DECLARE_SIMPLE_TYPE(Nt36683State, NT36683)
@@ -287,6 +288,25 @@ static void nt36683_realize(SSIPeripheral *dev, Error **errp)
     s->phase = PHASE_CMD;
 }
 
+static const VMStateDescription vmstate_nt36683 = {
+    .name = "t239-nt36683",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_SSI_PERIPHERAL(parent_obj, Nt36683State),
+        VMSTATE_UINT8_ARRAY(mem, Nt36683State, MEM_SIZE),
+        VMSTATE_UINT32(page, Nt36683State),
+        VMSTATE_INT32(phase, Nt36683State),
+        VMSTATE_BOOL(reading, Nt36683State),
+        VMSTATE_UINT32(addr, Nt36683State),
+        VMSTATE_UINT32(start, Nt36683State),
+        VMSTATE_UINT32(count, Nt36683State),
+        VMSTATE_UINT8(page_hi, Nt36683State),
+        VMSTATE_BOOL(running, Nt36683State),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static void nt36683_class_init(ObjectClass *klass, void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
@@ -296,6 +316,7 @@ static void nt36683_class_init(ObjectClass *klass, void *data)
     k->transfer = nt36683_transfer;
     k->set_cs = nt36683_set_cs;
     k->cs_polarity = SSI_CS_LOW;
+    dc->vmsd = &vmstate_nt36683;
     dc->desc = "Novatek NT36683 touch controller (SPI)";
 }
 

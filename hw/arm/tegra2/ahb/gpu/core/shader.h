@@ -51,8 +51,12 @@ public:
     const GraphicsPipeline *get(GpuMemory &memory, const EngineRegs &regs,
                                 const ConstBufferBindings &cbufs, Topology topology);
 
+    /* Drop every translation. */
+    void clear() { cache_.clear(); }
+
     /* Write the GLSL of new pipelines to files in @dir; empty disables. */
     void set_dump_dir(const std::string &dir) { dump_dir_ = dir; }
+    const std::string &dump_dir() const { return dump_dir_; }
 
 private:
     /* What a translation read besides the code, to validate cache hits. */

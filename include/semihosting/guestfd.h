@@ -33,6 +33,9 @@ typedef struct GuestFD {
             size_t off;
         } staticfile;
     };
+    /* GuestFDHost opened by path: kept so the table can be saved/restored. */
+    char *path;
+    int open_flags;
 } GuestFD;
 
 /*
@@ -87,5 +90,24 @@ void associate_guestfd(int guestfd, int hostfd);
  * The @len bytes at @data will be returned to the guest on reads.
  */
 void staticfile_guestfd(int guestfd, const uint8_t *data, size_t len);
+
+/**
+ * guestfd_set_host_path:
+ * @guestfd: GuestFD index, already associated with a host fd
+ * @path: host path it was opened with
+ * @flags: host open() flags used
+ *
+ * Record how the host file was opened so a snapshot restore can reopen it.
+ */
+void guestfd_set_host_path(int guestfd, const char *path, int flags);
+
+/**
+ * guestfd_set_static_source:
+ * @data: data of the (single) static file the guest can open
+ * @len: length of @data
+ *
+ * Tells the snapshot restore code what to point restored static files at.
+ */
+void guestfd_set_static_source(const uint8_t *data, size_t len);
 
 #endif /* SEMIHOSTING_GUESTFD_H */
