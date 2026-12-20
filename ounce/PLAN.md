@@ -11,7 +11,8 @@ Bring up the stock HOME menu using CPU rendering. Defer full Ampere GPU
 emulation, game rendering and GPU performance work until the menu is
 interactive and System Settings can be opened and closed reliably.
 Keep the memory mappings, synchronization and graphics commands needed
-by the firmware in scope.
+by the firmware in scope. The latest stock boot registers nvdrv:s and
+vi2:v. The audio process still times out, and AM waits for audctl.
 
 ## Pieces and where they live
 
@@ -176,8 +177,10 @@ normal boot launched stock boot2, PCV, PSC, Bus, Settings, USB and HTC.
     console down, pcv wrote the PMIC and aborted when the machine kept
     running. With empty TMP451 and MAX17050 registers ptm saw an empty
     battery. Both now use the Switch 1 machine's register tables
-    (`hw/arm/tegra2/sensors.c`, shared with tegrax1.c). The MAX77986 charger
-    (0x6b on 0x03190000) is still blank.
+    (`hw/arm/tegra2/sensors.c`, shared with tegrax1.c). T239's MAX77986
+    register bank (0x6b on 0x03190000) reports a healthy battery with no
+    charger attached. Synthetic I2C checks verified its ID, status and
+    writable interrupt mask. Charging and attach transitions are pending.
   - Diagnostics: sm logs each process's first connection to each service;
     the sf server logs the command ID, buffer counts and buffer modes of a
     request it rejects; the kernel logs CreateInterruptEvent calls and caps
@@ -190,18 +193,28 @@ normal boot launched stock boot2, PCV, PSC, Bus, Settings, USB and HTC.
 ### Display scanout and Ampere code reuse
 
 - QEMU ramfb on the T239 board displayed two pixel-checked XRGB8888 frames
-  with a padded stride. The NVDisplay model now also handles guest C67E
-  window 0 DMA commands. On UPDATE it reads the image through the T239
-  SMMU and presents it on a QEMU display console. It accepts 32-bit RGB and
-  BGR pixels in pitch-linear and block-linear layouts, supports cropping
-  and uses nearest-neighbor scaling. The old Tegra display engine and
-  NVDisplay now share the same block-linear address calculation.
-- Synthetic qtest and QMP runs pixel-checked RGB/BGR scanout, padded linear
-  and tiled layouts, crop and scaling, a wrapped pushbuffer, and window
-  disable. An out-of-bounds DMA context and an unmapped page each preserved
-  the last complete frame. This verified single-window scanout without
-  relying on the stock menu booting. Multi-window blending, YUV, window
-  completion and display timing remain open.
+  with a padded stride. NVDisplay reads guest C67E window buffers through
+  the T239 SMMU. It accepts 32-bit RGB and BGR pixels in pitch-linear and
+  block-linear layouts with cropping and nearest-neighbor scaling. The
+  old Tegra display engine shares the block-linear address calculation.
+- The CPU compositor handles up to six windows on the first head. C67D
+  assigns ownership and the viewport, C67B sets window position, and C67E
+  sets content, depth and blend factors. Interlocked position and image
+  submissions latch together in either order. The display looks up each
+  DMA handle on its submitting channel. A pollable notifier records
+  presentation after a successful latch.
+- Synthetic qtest and QMP runs checked RGB/BGR scanout, padded linear and
+  tiled layouts, crop and scaling, pushbuffer wrap, and window disable.
+  The two-window test checks alpha, depth, clipping, interlock, ownership,
+  and notifier bounds on DMA failure. Run it with
+  `python ounce/tools/test_nvdisplay.py`. It needs only the QEMU build.
+- The normal boot still registers nvdrv:s and vi2:v with the compositor
+  enabled. Vi2 opens window and immediate channels without submitting a
+  frame in the observed boot. Head 0 now generates vblank from the
+  committed raster size and pixel clock. Qtest verified the vblank and
+  window awaken events, interrupt masking and acknowledgment on GIC IRQ
+  226. Verify that IRQ during a stock modeset. The stock HOME frame,
+  vblank-aligned presentation, YUV and additional heads remain open.
 - [SeriyOunce](https://github.com/ouncebrew/seriyounce) at `c8db0d47f1c8` is
   an MIT-licensed reference. Its shader translator is the smallest reuse
   boundary. A standalone .NET probe used `IGpuAccessor` to translate a
@@ -265,12 +278,10 @@ Use only trusted inputs because the emulator enables native semihosting.
 
 ## Next steps, in order
 
-1. Extend the synthetic NVDisplay test to two windows. Implement window
-   ownership and position, depth ordering, alpha blending and completion
-   behavior. Exercise frame timing and add pixel formats as the client
-   needs them. Track nvservices at its scheduler initialization failure.
-   Use the normal boot to check for lasting nvdrv:s and vi2:v registration
-   and to capture the first real window submissions.
+1. Capture the first stock display submissions. Verify their vblank
+   and completion interrupt handling on IRQ 226, then implement any
+   required presentation scheduling, semaphore and pixel format behavior.
+   Keep nvdrv:s and vi2:v registration in the normal boot check.
 2. Audio 0xc9c99, ADSP now running (2026-12-19). `t239-ape` runs the ADSP
    firmware that audio carries in its rodata (ARMv7 "AudioAdsp.nss"; a
    ADSP DRAM dump matches its code) on emulated Cortex-A9 cores:
@@ -287,20 +298,59 @@ Use only trusted inputs because the emulator enables native semihosting.
      read zero and are logged.
    - Four cores: core 0 waits for each core's boot flag, and the firmware
      names per-core interrupts for cores 1-3. All four leave reset together.
-   - Local RAM: the firmware's memory table lists 0x70000000 (0x18000 bytes)
-     beside DRAM, and its page tables map into it; with four cores, boot
-     copied its stub there. Added as ADSP-private RAM. Built, not yet booted.
-   - Still to do: boot with the local RAM, then follow the ADSP until it
-     answers audio. Audio's unmodelled accesses are the candidates: 0x0a760000,
+   - Local RAM: the firmware copies its boot stub to 0x70000000
+     (0x18000 bytes of ADSP-private RAM). The supplied DRAM dump matches
+     the boot stub and later L2 initialization code. GDB stopped on the
+     first data abort reading the L2 controller. The live firmware maps
+     private peripherals at 0x2000-0x4fff. CBAR now uses 0x2000 and all
+     four cores get past the abort.
+   - AGIC: with the GICv2 Security Extensions enabled, the ADSP can use
+     the Secure and Non-secure register views. All four cores reach the
+     idle loop. Core 0 enters Non-secure state and the three secondary
+     cores remain Secure in the observed boot.
+     Timer PPIs are wired directly to the AGIC's local banks without
+     applying the MMIO CPU remap again. Run
+     `python ounce/tools/test_adsp_timer.py` for the firmware-free check.
+     All four cores read CBAR and acknowledge private timer PPI 29.
+     The host-facing AGIC control port uses the Secure register layout,
+     matching the driver's writes to IGROUPR and both group-enable bits.
+     The DSP-local registers retain the Cortex-A9 transaction attributes.
+   - Still to do: audio polls two state words per status page (+0x0 and
+     +0x40) and waits for both DSP words to reach 2 and the IRQ-ready
+     flag to be set. GDB found the pages at device addresses 0x80000000
+     (host words 1/0) and 0x80001000 (DSP words 0/1) at timeout. The
+     SMMU maps both pages, but the ADSP kernel's live map still spans
+     them with an unmapped entry. A memory-access probe found no ADSP
+     accesses to the shared pages. Running only the four DSP cores for
+     eight extra seconds in GDB left both status values unchanged.
+   - The dump labels 0xcfff9000-0xcfffefff as mailbox and IPC descriptors
+     and the log page. 0xd00f8000-0xd00fffff is separately named AdspOs0.
+     A trial alias between the two apertures did not affect the timeout.
+   - The host loads a one-process INI1 archive at ADSP address 0xd06fe000.
+     GDB confirms the AudioAdsp KIP is present at reset-to-kernel handoff.
+     The live DSP reads both headers on every retry. The local console
+     dump contains a relocated INI1 header at address 0xd012e3d0, and the
+     original archive address is reused. The emulator trace reaches the
+     archive validator past its size, count and layout checks. All four
+     cores idle without an observed user-mode instruction. AudioAdsp
+     starts on core 3 according to its KIP header. On the AGIC, scheduler
+     SGI 2 is pending on secondary banks in Group 0 while GICD_CTLR enables
+     only Group 1. Trace the secondary cores' reset-to-kernel handoff,
+     SCR.NS and the firmware's group initialization using relocation-
+     independent offsets. Verify the startup IRQ is delivered and the
+     process runs and maps the shared regions before pursuing mailbox MMIO.
+     Remaining unmodelled accesses include: 0x0a760000,
      0x0a770000, 0x0a790000 (+0x20 = 0x201, +0 = 0xc0000000, +0x100..0x1f8
      cleared: probably mailbox or AMC/translation blocks), eight words at
-     0x0a7c0000 + n*0x8000, and A9 SCU offset 0x54 (unmodelled). Audio
-     retries 7 times, then panics 0xc9c99.
+     0x0a7c0000 + n*0x8000, and the A9 SCU Non-secure Access Control register
+     at offset 0x54. Audio retries, then panics with result 0xc9c99.
    - Debug: `-Debug "guest_errors,unimp,in_asm" -Extra "-dfilter
      0x0+0x1000,0xc0000000+0x20000000"` logs ADSP code blocks to
      `logs\qemu-debug.log`.
-   Then model the MAX77986 charger and check what Bus wants from PMIC
-   register 0x1d. am and appletAE do not register yet.
+   Bus polls MAX77851 EN_STAT (0x1d) following the audio panic. The bits
+   describe the PMIC enable pins. A released power button is consistent
+   with the observed zero. Confirm the T239 power-button wiring before
+   attaching input to this register. am and appletAE do not register yet.
    The BH1730FVC model provides fixed lighting in polling mode. Interrupts,
    manual integration and physical calibration remain untested.
    Programs ending d659 and d65f remain absent from the dump.

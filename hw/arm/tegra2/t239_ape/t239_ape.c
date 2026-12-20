@@ -34,7 +34,8 @@
  * for cores 1-3 ("Core3-AdspStandbyWfe") and core 0 waits for each core to
  * report in during boot.
  *
- * Provisional: CBAR (0x00c00000, Switch 1's value) and the reset device code.
+ * The T239 firmware maps the A9 private peripherals at 0x2000-0x4fff.
+ * The reset device code is provisional.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -51,6 +52,7 @@
 #include "../t239_smmu/t239_smmu.h"
 
 #define ADSP_RESET_DEVICE   0x40001402u
+#define ADSP_CLUSTER_ID     1
 #define ADSP_MPIDR_BASE     0xf00u           /* Aff1 0xf: apart from the host cores */
 #define AGIC_NUM_IRQ        256
 
@@ -217,6 +219,42 @@ static const MemoryRegionOps t239_ape_reset_port_ops = {
     .valid = { .min_access_size = 4, .max_access_size = 4 },
 };
 
+/*
+ * The application CPU configures the AGIC through the APE control port:
+ * its accesses use the GIC distributor and CPU interface's Secure layout.
+ * Accesses from the ADSP retain the attributes of its Cortex-A9 bus.
+ */
+static MemTxAttrs agic_control_attrs(MemTxAttrs attrs)
+{
+    if (current_cpu && current_cpu->cluster_index != ADSP_CLUSTER_ID) {
+        attrs.secure = true;
+    }
+    return attrs;
+}
+
+static MemTxResult agic_control_read(void *opaque, hwaddr offset, uint64_t *data,
+                                     unsigned size, MemTxAttrs attrs)
+{
+    return memory_region_dispatch_read(opaque, offset, data,
+                                       size_memop(size) | MO_LE,
+                                       agic_control_attrs(attrs));
+}
+
+static MemTxResult agic_control_write(void *opaque, hwaddr offset, uint64_t data,
+                                      unsigned size, MemTxAttrs attrs)
+{
+    return memory_region_dispatch_write(opaque, offset, data,
+                                        size_memop(size) | MO_LE,
+                                        agic_control_attrs(attrs));
+}
+
+static const MemoryRegionOps agic_control_ops = {
+    .read_with_attrs = agic_control_read,
+    .write_with_attrs = agic_control_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+};
+
 static void t239_ape_realize(DeviceState *dev, Error **errp)
 {
     T239ApeState *s = T239_APE(dev);
@@ -269,7 +307,7 @@ static void t239_ape_realize(DeviceState *dev, Error **errp)
     memory_region_add_subregion_overlap(&s->bus, 0, &s->evp_alias, 2);
 
     /* The ADSP cores, in their own cluster. */
-    qdev_prop_set_uint32(DEVICE(&s->cluster), "cluster-id", 1);
+    qdev_prop_set_uint32(DEVICE(&s->cluster), "cluster-id", ADSP_CLUSTER_ID);
     for (i = 0; i < s->num_cores; i++) {
         Object *cpu = OBJECT(&s->cpu[i]);
 
@@ -291,16 +329,16 @@ static void t239_ape_realize(DeviceState *dev, Error **errp)
     }
     first_cpu_index = CPU(&s->cpu[0])->cpu_index;
 
-    /*
-     * AGIC: CPU interface 0 is the host, 1.. the ADSP cores. No security
-     * extensions: the host configures interrupt groups (IGROUPR), which
-     * non-secure accesses could not do with them.
-     */
+    /* AGIC CPU interface 0 belongs to the host. ADSP software runs
+     * in both Secure and Non-secure states on interfaces 1 through 4. */
     gicdev = DEVICE(&s->agic);
     qdev_prop_set_uint32(gicdev, "num-cpu", 1 + s->num_cores);
     qdev_prop_set_uint32(gicdev, "num-irq", AGIC_NUM_IRQ);
     qdev_prop_set_uint32(gicdev, "revision", 2);
+    qdev_prop_set_bit(gicdev, "has-security-extensions", true);
     qdev_prop_set_int32(gicdev, "cpu-remap-default", 0);
+    /* The A9 timers below are wired to the AGIC's local CPU banks. */
+    qdev_prop_set_bit(gicdev, "remap-ppi-inputs", false);
     for (i = 0; i < s->num_cores; i++) {
         char name[24];
 
@@ -370,12 +408,12 @@ static void t239_ape_realize(DeviceState *dev, Error **errp)
     }
 
     /* The host's view of the AGIC. */
-    memory_region_init_alias(&s->agic_dist_alias, OBJECT(s), "t239-agic-dist",
-                             sysbus_mmio_get_region(gicbus, 0), 0, 0x1000);
-    sysbus_init_mmio(sbd, &s->agic_dist_alias);                       /* 1 */
-    memory_region_init_alias(&s->agic_cpu_alias, OBJECT(s), "t239-agic-cpu",
-                             sysbus_mmio_get_region(gicbus, 1), 0, 0x100);
-    sysbus_init_mmio(sbd, &s->agic_cpu_alias);                        /* 2 */
+    memory_region_init_io(&s->agic_dist_host, OBJECT(s), &agic_control_ops,
+                          sysbus_mmio_get_region(gicbus, 0), "t239-agic-dist", 0x1000);
+    sysbus_init_mmio(sbd, &s->agic_dist_host);                       /* 1 */
+    memory_region_init_io(&s->agic_cpu_host, OBJECT(s), &agic_control_ops,
+                          sysbus_mmio_get_region(gicbus, 1), "t239-agic-cpu", 0x100);
+    sysbus_init_mmio(sbd, &s->agic_cpu_host);                        /* 2 */
 
     memory_region_init_io(&s->reset_port, OBJECT(s), &t239_ape_reset_port_ops, s,
                           "t239-ape-reset", 0x1000);
@@ -416,7 +454,7 @@ static Property t239_ape_properties[] = {
     DEFINE_PROP_LINK("sysmem", T239ApeState, sysmem, TYPE_MEMORY_REGION, MemoryRegion *),
     /* Four: the firmware names per-core interrupts for cores 1-3 and waits for each. */
     DEFINE_PROP_UINT32("num-cores", T239ApeState, num_cores, 4),
-    DEFINE_PROP_UINT64("cbar", T239ApeState, cbar, 0x00c00000),
+    DEFINE_PROP_UINT64("cbar", T239ApeState, cbar, 0x00002000),
     DEFINE_PROP_END_OF_LIST(),
 };
 

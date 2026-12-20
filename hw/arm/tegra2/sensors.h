@@ -16,4 +16,7 @@ void tegra_sensors_init_tmp451(void *dev);
 /* Load a "dummyi2c" device with the register file of a MAX17050 fuel gauge. */
 void tegra_sensors_init_max17050(void *dev);
 
+/* Load the MAX77986 charger registers for an unplugged board. */
+void tegra_sensors_init_max77986(void *dev);
+
 #endif /* TEGRA_SENSORS_H */

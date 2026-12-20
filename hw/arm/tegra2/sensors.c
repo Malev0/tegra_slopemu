@@ -127,3 +127,26 @@ void tegra_sensors_init_max17050(void *dev)
 
     dummyi2c_set_regs(dev, fuel_regs, sizeof(fuel_regs), sizeof(uint16_t), sizeof(fuel_regs)/sizeof(uint16_t));
 }
+
+void tegra_sensors_init_max77986(void *dev)
+{
+    /* Detached input, a healthy battery, and nominal thermistor status.
+     * Register definitions and reset values are from the MAX77985/MAX77986
+     * datasheet, Rev. 3. The board does not model charge dynamics. */
+    uint8_t regs[0x100] = {
+        [0x00] = 0x86, /* CHIP_ID */
+        [0x01] = 0xa2, /* CHIP_REVISION, variant A, pass 2 */
+        [0x02] = 0x01, /* OTP_REVISION */
+        [0x04] = 0xfe, /* TOP_INT_MASK */
+        [0x11] = 0xff, /* CHG_INT_MASK */
+        [0x12] = 0xbb, /* CHG_INT_OK, all normal except CHGIN_OK */
+        [0x14] = 0x78, /* CHG_DETAILS_01, battery only and charger off */
+        [0x15] = 0x20, /* CHG_DETAILS_02, normal temperature */
+        [0x16] = 0x04, /* CHG_CNFG_00 */
+        [0x17] = 0x93, /* CHG_CNFG_01 */
+        [0x18] = 0x09, /* CHG_CNFG_02 */
+    };
+
+    dummyi2c_set_regs(dev, regs, sizeof(regs), sizeof(regs[0]),
+                     ARRAY_SIZE(regs));
+}

@@ -412,7 +412,9 @@ static void gic_set_irq(void *opaque, int irq, int level)
         int cpu;
         irq -= (s->num_irq - GIC_INTERNAL);
         cpu = irq / GIC_INTERNAL;
-        cpu = gic_get_remap_cpu(s, cpu);
+        if (s->remap_ppi_inputs) {
+            cpu = gic_get_remap_cpu(s, cpu);
+        }
         irq %= GIC_INTERNAL;
         cm = 1 << cpu;
         target = cm;

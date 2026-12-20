@@ -1066,6 +1066,8 @@ static void create_t239_i2c(const VirtMachineState *vms)
                 tegra_sensors_init_tmp451(slave);
             } else if (controllers[i].base == 0x0c250000 && controllers[i].devices[j] == 0x36) {
                 tegra_sensors_init_max17050(slave);
+            } else if (controllers[i].base == 0x03190000 && controllers[i].devices[j] == 0x6b) {
+                tegra_sensors_init_max77986(slave);
             }
         }
         if (controllers[i].base == 0x031c0000) {
@@ -2331,6 +2333,8 @@ static void create_t239_misc(VirtMachineState *vms, DeviceState *smmu)
         object_property_set_link(OBJECT(dev), "smmu", OBJECT(smmu), &error_fatal);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, 0x13800000);
+        sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                           qdev_get_gpio_in(vms->gic, T239_NVDISPLAY_SPI));
     }
     /* Host1x syncpoints through the per-VM apertures: see t239_host1x.c. */
     {

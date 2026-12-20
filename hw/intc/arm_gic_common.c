@@ -370,6 +370,7 @@ static Property arm_gic_common_properties[] = {
     DEFINE_PROP_INT32("cpu-remap6", GICState, cpu_remap[6], -1),
     DEFINE_PROP_INT32("cpu-remap7", GICState, cpu_remap[7], -1),
     DEFINE_PROP_INT32("cpu-remap-default", GICState, cpu_remap_default, -1),
+    DEFINE_PROP_BOOL("remap-ppi-inputs", GICState, remap_ppi_inputs, true),
     DEFINE_PROP_END_OF_LIST(),
 };
 

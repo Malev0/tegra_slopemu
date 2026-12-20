@@ -58,8 +58,8 @@ struct T239ApeState {
     MemoryRegion private;       /* A9 private peripherals at cbar */
     MemoryRegion evp;           /* ADSP exception vector page (RAM) */
     MemoryRegion evp_alias;     /* ...seen by the ADSP at address 0 */
-    MemoryRegion agic_dist_alias;
-    MemoryRegion agic_cpu_alias;
+    MemoryRegion agic_dist_host;
+    MemoryRegion agic_cpu_host;
     MemoryRegion reset_port;
 
     qemu_irq host_irq;          /* AGIC CPU interface 0 -> host GIC */
