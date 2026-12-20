@@ -550,6 +550,7 @@ void HELPER(cpsr_write_eret)(CPUARMState *env, uint32_t val)
      */
     env->regs[15] &= (env->thumb ? ~1 : ~3);
     arm_rebuild_hflags(env);
+    arm_trace_cluster_eret(env);
 
     bql_lock();
     arm_call_el_change_hook(env_archcpu(env));

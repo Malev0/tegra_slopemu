@@ -81,10 +81,20 @@ struct T239SpiState {
     bool cs_active[NUM_CS];
 };
 
+/*
+ * The ready interrupt is enabled either the Tegra114 way (DMA_CTL IE_TX/IE_RX)
+ * or through INTR_MASK: Bus's interrupt-driven PIO transfers write DMA_CTL = 0
+ * and INTR_MASK = 0xde000200, leaving only RDY (bit 29) unmasked. INTR_MASK
+ * resets with every source masked.
+ */
+#define INTR_MASK_RDY      (1u << 29)
+#define INTR_MASK_ALL      (0x1fu << 25)
+
 static void t239_spi_update_irq(T239SpiState *s)
 {
     bool level = (s->trans_status & STATUS_RDY) &&
-                 (s->dma_ctl & (DMA_CTL_IE_TX | DMA_CTL_IE_RX));
+                 ((s->dma_ctl & (DMA_CTL_IE_TX | DMA_CTL_IE_RX)) ||
+                  !(s->intr_mask & INTR_MASK_RDY));
     qemu_set_irq(s->irq, level);
 }
 
@@ -295,6 +305,7 @@ static void t239_spi_write(void *opaque, hwaddr offset, uint64_t value, unsigned
         break;
     case REG_INTR_MASK:
         s->intr_mask = value;
+        t239_spi_update_irq(s);
         break;
     case REG_TX_FIFO:
     case REG_TX_DATA:
@@ -328,7 +339,7 @@ static void t239_spi_reset(DeviceState *dev)
     s->command1 = 0x43c01807;   /* Tegra114 reset value: master, 8 bits */
     s->command2 = s->timing1 = s->timing2 = 0;
     s->trans_status = s->fifo_errors = s->dma_ctl = s->dma_blk = 0;
-    s->intr_mask = 0;
+    s->intr_mask = INTR_MASK_ALL;
     memset(s->misc, 0, sizeof(s->misc));
     s->tx_head = s->tx_count = s->rx_head = s->rx_count = 0;
     for (i = 0; i < NUM_CS; i++) {

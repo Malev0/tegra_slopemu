@@ -26,6 +26,7 @@
 #include "qemu/main-loop.h"
 #include "qapi/error.h"
 #include "qemu/fifo8.h"
+#include "sysemu/runstate.h"
 
 /* Access to this structure is protected by the BQL */
 typedef struct SemihostingConsole {
@@ -106,8 +107,56 @@ int qemu_semihosting_console_read(CPUState *cs, void *buf, int len)
     return ret;
 }
 
+/*
+ * Research aid: QEMU_SEMIHOST_PAUSE_ON=<text> pauses the VM the first time the
+ * guest's semihosting output contains <text>, so an attached debugger can act
+ * on what was just logged (for example a process's randomized load address).
+ * QEMU_SEMIHOST_PAUSE_DUMP=<file> also writes the last 8 KiB of output there.
+ */
+static void semihost_pause_check(const char *buf, int len)
+{
+    static const char *needle;
+    static bool checked, fired;
+    static char tail[8192];
+    static size_t tail_len;
+    size_t nlen;
+
+    if (!checked) {
+        checked = true;
+        needle = getenv("QEMU_SEMIHOST_PAUSE_ON");
+    }
+    if (!needle || !*needle || fired) {
+        return;
+    }
+    nlen = strlen(needle);
+    for (int i = 0; i < len; i++) {
+        if (tail_len == sizeof(tail) - 1) {
+            memmove(tail, tail + sizeof(tail) / 2, sizeof(tail) / 2 - 1);
+            tail_len = sizeof(tail) / 2 - 1;
+        }
+        tail[tail_len++] = buf[i];
+        tail[tail_len] = 0;
+        if (tail_len >= nlen && memcmp(tail + tail_len - nlen, needle, nlen) == 0) {
+            const char *dump = getenv("QEMU_SEMIHOST_PAUSE_DUMP");
+
+            fired = true;
+            if (dump) {
+                FILE *f = fopen(dump, "wb");
+                if (f) {
+                    fwrite(tail, 1, tail_len, f);
+                    fclose(f);
+                }
+            }
+            qemu_system_vmstop_request_prepare();
+            qemu_system_vmstop_request(RUN_STATE_PAUSED);
+            return;
+        }
+    }
+}
+
 int qemu_semihosting_console_write(void *buf, int len)
 {
+    semihost_pause_check(buf, len);
     if (console.chr) {
         int r = qemu_chr_write_all(console.chr, (uint8_t *)buf, len);
         return r < 0 ? 0 : r;

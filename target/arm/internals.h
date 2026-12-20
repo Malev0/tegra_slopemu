@@ -1402,6 +1402,8 @@ typedef struct ARMCacheAttrs {
     bool is_s2_format:1;
 } ARMCacheAttrs;
 
+uint32_t arm_short_par_attrs(ARMCacheAttrs ca);
+
 /* Fields that are valid upon success. */
 typedef struct GetPhysAddrResult {
     CPUTLBEntryFull f;

@@ -765,6 +765,11 @@ struct MemoryRegion {
     bool nonvolatile;
     bool rom_device;
     bool flush_coalesced_mmio;
+    /*
+     * TCG guest accesses to this MMIO region skip the BQL. Only for regions
+     * whose callbacks touch nothing but the device's own plain state.
+     */
+    bool lockless_mmio;
     bool unmergeable;
     uint8_t dirty_log_mask;
     bool is_iommu;

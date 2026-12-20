@@ -3740,12 +3740,15 @@ static uint64_t do_ats_write(CPUARMState *env, uint64_t value,
          * Convert it to a 32-bit PAR.
          */
         if (!ret) {
-            /* We do not set any attribute bits in the PAR */
             if (res.f.lg_page_size == 24
                 && arm_feature(env, ARM_FEATURE_V7)) {
                 par64 = (res.f.phys_addr & 0xff000000) | (1 << 1);
             } else {
                 par64 = res.f.phys_addr & 0xfffff000;
+            }
+            /* SH, Inner and Outer memory attributes. */
+            if (arm_feature(env, ARM_FEATURE_V7)) {
+                par64 |= arm_short_par_attrs(res.cacheattrs);
             }
             if (!res.f.attrs.secure) {
                 par64 |= (1 << 9); /* NS */
@@ -9797,6 +9800,15 @@ void register_cp_regs_for_features(ARMCPU *cpu)
               .access = PL3_RW, .type = ARM_CP_CONST,
               .resetvalue = 0 },
         };
+        if (!arm_feature(env, ARM_FEATURE_AARCH64)) {
+            /*
+             * On AArch32-only cores (Cortex-A9, A15) ACTLR holds the SMP and
+             * cache maintenance broadcast bits that firmware sets and reads
+             * back. Keep what is written.
+             */
+            auxcr_reginfo[0].type = 0;
+            auxcr_reginfo[0].fieldoffset = offsetof(CPUARMState, cp15.actlr_el1);
+        }
         define_arm_cp_regs(cpu, auxcr_reginfo);
         if (cpu_isar_feature(aa32_ac2, cpu)) {
             define_arm_cp_regs(cpu, actlr2_hactlr2_reginfo);
@@ -11845,6 +11857,92 @@ static void tcg_handle_semihosting(CPUState *cs)
  *       and KVM to re-inject guest debug exceptions, and to
  *       inject a Synchronous-External-Abort.
  */
+/*
+ * Research aid: QEMU_ARM_TRACE_SVC_CLUSTER=<n> logs the AArch32 system calls
+ * and aborts taken by CPUs of cluster n from user mode (the T239 ADSP is
+ * cluster 1). Break (SVC 0x26) also logs the word its second argument points to.
+ */
+static int arm_trace_cluster = -2;
+static uint16_t arm_trace_pending_svc[256];
+
+static bool arm_trace_cluster_match(CPUState *cs, CPUARMState *env)
+{
+    if (arm_trace_cluster == -2) {
+        const char *e = getenv("QEMU_ARM_TRACE_SVC_CLUSTER");
+        arm_trace_cluster = e ? atoi(e) : -1;
+    }
+    return arm_trace_cluster >= 0 && cs->cluster_index == arm_trace_cluster &&
+           !env->aarch64 && cs->cpu_index < ARRAY_SIZE(arm_trace_pending_svc);
+}
+
+/* Called after an AArch32 exception return: log the result of a traced SVC. */
+void arm_trace_cluster_eret(CPUARMState *env)
+{
+    CPUState *cs = env_cpu(env);
+
+    if (!arm_trace_cluster_match(cs, env) ||
+        (env->uncached_cpsr & CPSR_M) != ARM_CPU_MODE_USR ||
+        !arm_trace_pending_svc[cs->cpu_index]) {
+        return;
+    }
+    fprintf(stderr, "[adsp-svc] cpu%d   -> svc 0x%02x returns r0=%08x r1=%08x r2=%08x\n",
+            cs->cpu_index, arm_trace_pending_svc[cs->cpu_index] - 1,
+            env->regs[0], env->regs[1], env->regs[2]);
+    arm_trace_pending_svc[cs->cpu_index] = 0;
+}
+
+static void arm_trace_cluster_exception(CPUState *cs, CPUARMState *env)
+{
+    bool user;
+
+    if (!arm_trace_cluster_match(cs, env)) {
+        return;
+    }
+    if (cs->exception_index == EXCP_IRQ || cs->exception_index == EXCP_FIQ) {
+        static unsigned irqs[ARRAY_SIZE(arm_trace_pending_svc)];
+
+        if ((++irqs[cs->cpu_index] % 2000) == 0) {
+            fprintf(stderr, "[adsp-svc] cpu%d %u interrupts at %" PRId64 " ms\n",
+                    cs->cpu_index, irqs[cs->cpu_index], g_get_monotonic_time() / 1000);
+        }
+        return;
+    }
+    user = (env->uncached_cpsr & CPSR_M) == ARM_CPU_MODE_USR;
+    if (!user && (cs->exception_index == EXCP_PREFETCH_ABORT ||
+                  cs->exception_index == EXCP_DATA_ABORT)) {
+        fprintf(stderr, "[adsp-svc] cpu%d kernel abort %d pc=%08x far=%08" PRIx64
+                " fsr=%08x syn=%08x\n", cs->cpu_index, cs->exception_index,
+                env->regs[15], env->exception.vaddress, env->exception.fsr,
+                env->exception.syndrome);
+        return;
+    }
+    if (!user) {
+        return;
+    }
+    if (cs->exception_index == EXCP_SWI) {
+        unsigned imm = env->exception.syndrome & 0xffff;
+        uint32_t word = 0;
+
+        arm_trace_pending_svc[cs->cpu_index] = imm + 1;
+
+        if (imm == 0x26) {
+            cpu_memory_rw_debug(cs, env->regs[1], &word, 4, false);
+        }
+        fprintf(stderr, "[adsp-svc] %" PRId64 " cpu%d pc=%08x svc 0x%02x r0=%08x r1=%08x r2=%08x r3=%08x lr=%08x%s",
+                g_get_monotonic_time() / 1000, cs->cpu_index, env->regs[15], imm, env->regs[0], env->regs[1],
+                env->regs[2], env->regs[3], env->regs[14], imm == 0x26 ? "" : "\n");
+        if (imm == 0x26) {
+            fprintf(stderr, " *r1=%08x\n", word);
+        }
+    } else if (cs->exception_index == EXCP_PREFETCH_ABORT ||
+               cs->exception_index == EXCP_DATA_ABORT ||
+               cs->exception_index == EXCP_UDEF) {
+        fprintf(stderr, "[adsp-svc] cpu%d pc=%08x exception %d far=%08" PRIx64 " lr=%08x\n",
+                cs->cpu_index, env->regs[15], cs->exception_index,
+                env->exception.vaddress, env->regs[14]);
+    }
+}
+
 void arm_cpu_do_interrupt(CPUState *cs)
 {
     ARMCPU *cpu = ARM_CPU(cs);
@@ -11852,6 +11950,7 @@ void arm_cpu_do_interrupt(CPUState *cs)
     unsigned int new_el = env->exception.target_el;
 
     assert(!arm_feature(env, ARM_FEATURE_M));
+    arm_trace_cluster_exception(cs, env);
 
     arm_log_exception(cs);
     qemu_log_mask(CPU_LOG_INT, "...from EL%d to EL%d\n", arm_current_el(env),

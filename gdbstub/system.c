@@ -579,7 +579,16 @@ int gdb_continue_partial(char *newstates)
             switch (newstates[cpu->cpu_index]) {
             case 0:
             case 1:
-                break; /* nothing to do here */
+                /*
+                 * CPUs of a process (cluster) the debugger has not attached
+                 * keep running, so a second cluster such as the T239 ADSP
+                 * does not stall the machine.
+                 */
+                if (!gdb_get_cpu_process(cpu)->attached) {
+                    cpu_resume(cpu);
+                    flag = 1;
+                }
+                break;
             case 's':
                 trace_gdbstub_op_stepping(cpu->cpu_index);
                 cpu_single_step(cpu, gdbserver_state.sstep_flags);

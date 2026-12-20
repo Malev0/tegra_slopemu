@@ -185,6 +185,14 @@ static void a9_gtimer_write(void *opaque, hwaddr addr, uint64_t value,
     A9GTimerPerCPU *gtb = (A9GTimerPerCPU *)opaque;
     A9GTimerState *s = gtb->parent;
     int shift = 0;
+    {
+        static unsigned logs;
+        if (getenv("T239_TRACE_A9TIMER") && logs < 300) {
+            logs++;
+            qemu_log("%s: write 0x%02x = 0x%08" PRIx64 " at %" PRId64 " ms\n", "a9gtimer",
+                     (unsigned)addr, value, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL));
+        }
+    }
 
     DB_PRINT("addr:%#x data:%#08" PRIx64 "\n", (unsigned)addr, value);
 

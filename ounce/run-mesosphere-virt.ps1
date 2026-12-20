@@ -6,6 +6,9 @@ param(
     [string]$Msys = "C:\msys64\ucrt64\bin",
     [int]$Cpus = 4,
     [string]$Cpu = "max",
+    # Generic timer frequency. The Switch 2 counter runs at 31.25 MHz and the
+    # firmware converts time with that rate.
+    [long]$CntFrq = 31250000,
     # QEMU -d log items. "int" adds every exception; its output goes to logs\qemu-debug.log.
     [string]$Debug = "guest_errors,unimp",
     # Run the console window hidden (log-only runs). Show it for display tests.
@@ -25,7 +28,7 @@ $env:PATH = "$Msys;$env:PATH"
 
 $qemuArgs = @(
     "-machine", "virt,virtualization=on,gic-version=2,num-spis=672,t239-memmap=on",
-    "-cpu", $Cpu,
+    "-cpu", "$Cpu,cntfrq=$CntFrq",
     "-smp", "$Cpus",
     "-m", "4G",
     "-kernel", $Image,

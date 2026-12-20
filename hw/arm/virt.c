@@ -1042,7 +1042,7 @@ static void create_t239_i2c(const VirtMachineState *vms)
         { 0x03180000, 0x1b, { 0 } },                /* USB-C controller (ucsi_ccg), below */
         { 0x03190000, 0x1c, { 0x6b } },             /* MAX77986 charger */
         { 0x031b0000, 0x1e, { 0 } },
-        { 0x031c0000, 0x1f, { 0x4c, 0x1a } }, /* TMP451, ALC5658 */
+        { 0x031c0000, 0x1f, { 0x4c } },             /* TMP451; the ALC5658 codec is added below */
         { 0x0c250000, 0x20, { 0x36 } },             /* MAX17050 fuel gauge */
         { 0x031e0000, 0x21, { 0 } },                /* disabled */
         /* BPMP-owned bus (nintendo,driver = "bpmpmrq"): the CPU reaches it only */
@@ -1072,6 +1072,7 @@ static void create_t239_i2c(const VirtMachineState *vms)
         }
         if (controllers[i].base == 0x031c0000) {
             i2c_slave_create_simple(tegra_i2c_get_bus(dev), "bh1730fvc", 0x29);
+            i2c_slave_create_simple(tegra_i2c_get_bus(dev), "rt5658", 0x1a);
         }
         if (controllers[i].base == 0x03180000) {
             /* Cypress CCG6; its interrupt is AON pad 0x28 (device code 0x40000cb). */
@@ -2281,6 +2282,7 @@ static void create_t239_misc(VirtMachineState *vms, DeviceState *smmu)
         sysbus_mmio_map(sbd, 1, T239_APE_AGIC_BASE + 0x1000);
         sysbus_mmio_map(sbd, 2, T239_APE_AGIC_BASE + 0x2000);
         sysbus_mmio_map(sbd, 3, T239_APE_RESET_PORT);
+        sysbus_mmio_map(sbd, 4, T239_APE_HSP_BASE);
         sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(vms->gic, 145));
     }
     /* Tachometer: TACH0 period field (bits 19:0) of a fan spinning at a steady rate. */
@@ -2784,6 +2786,8 @@ static void machvirt_init(MachineState *machine)
 
         create_t239_usb(vms, t239_smmu);
         create_t239_spi(vms);
+        /* HDA (HDMI/DP audio), brought up by the ADSP firmware. */
+        sysbus_create_simple("t239-hda", 0x03510000, NULL);
         create_t239_pcie(vms);
         create_t239_misc(vms, t239_smmu);
     }
@@ -3132,7 +3136,10 @@ virt_cpu_index_to_props(MachineState *ms, unsigned cpu_index)
     MachineClass *mc = MACHINE_GET_CLASS(ms);
     const CPUArchIdList *possible_cpus = mc->possible_cpu_arch_ids(ms);
 
-    assert(cpu_index < possible_cpus->len);
+    /* CPUs of other clusters (the T239 ADSP) are not machine CPUs. */
+    if (cpu_index >= possible_cpus->len) {
+        return (CpuInstanceProperties){ 0 };
+    }
     return possible_cpus->cpus[cpu_index].props;
 }
 

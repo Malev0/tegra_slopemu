@@ -1123,6 +1123,90 @@ do_fault:
     return true;
 }
 
+/*
+ * VMSAv7 short-descriptor memory attributes, as MAIR-format cache attributes:
+ * from TEX[2:0], C and B, or through PRRR and NMRR when SCTLR.TRE is set.
+ * ATS reports them in the PAR, and firmware checks them (the T239 ADSP
+ * kernel requires Normal Write-Back memory before it touches a user word).
+ */
+static ARMCacheAttrs v7_short_cacheattrs(CPUARMState *env, S1Translate *ptw,
+                                         int tex, int c, int b, int s)
+{
+    /* Cache policy (as in NMRR and TEX[1:0]) to a MAIR nibble. */
+    static const uint8_t policy[4] = { 0x4, 0xf, 0xa, 0xe };
+    ARMCacheAttrs ca = { 0 };
+    bool sec = ptw->in_space == ARMSS_Secure;
+    int inner, outer, type;     /* type: 0 strongly-ordered, 1 device, 2 normal */
+
+    if (regime_sctlr(env, ptw->in_mmu_idx) & SCTLR_TRE) {
+        int n = ((tex & 1) << 2) | (c << 1) | b;
+        uint32_t prrr = sec ? env->cp15.mair0_s : env->cp15.mair0_ns;
+        uint32_t nmrr = sec ? env->cp15.mair1_s : env->cp15.mair1_ns;
+
+        type = extract32(prrr, 2 * n, 2);
+        inner = extract32(nmrr, 2 * n, 2);
+        outer = extract32(nmrr, 16 + 2 * n, 2);
+        if (type == 2) {
+            ca.shareability = extract32(prrr, 18 + s, 1) ? 2 : 0;
+        }
+    } else if (tex & 4) {
+        type = 2;
+        inner = (c << 1) | b;
+        outer = tex & 3;
+        ca.shareability = s ? 2 : 0;
+    } else {
+        int idx = ((tex & 3) << 2) | (c << 1) | b;
+
+        type = 2;
+        ca.shareability = s ? 2 : 0;
+        switch (idx) {
+        case 0x0: type = 0; break;                  /* strongly-ordered */
+        case 0x1: case 0x8: type = 1; break;        /* device */
+        case 0x2: inner = outer = 2; break;         /* write-through */
+        case 0x3: inner = outer = 3; break;         /* write-back, no write-allocate */
+        case 0x4: inner = outer = 0; break;         /* non-cacheable */
+        case 0x7: inner = outer = 1; break;         /* write-back, write-allocate */
+        default:  inner = outer = 0; break;         /* reserved */
+        }
+    }
+    if (type == 3) {
+        type = 2;                                   /* reserved: treat as normal */
+    }
+    if (type == 0) {
+        ca.attrs = 0x00;
+        ca.shareability = 2;
+    } else if (type == 1) {
+        ca.attrs = 0x04;
+        ca.shareability = 2;
+    } else {
+        ca.attrs = (policy[outer] << 4) | policy[inner];
+    }
+    return ca;
+}
+
+/* MAIR-format cache attributes to the short-descriptor PAR's SH and Outer/Inner fields. */
+uint32_t arm_short_par_attrs(ARMCacheAttrs ca)
+{
+    uint32_t par = 0;
+    int in = ca.attrs & 0xf, out = ca.attrs >> 4;
+
+    if (out == 0) {                                 /* device memory */
+        par |= (in == 0 ? 1 : 3) << 4;              /* strongly-ordered / device */
+    } else {
+        static const uint8_t ipar[16] = {
+            [0x4] = 0, [0xa] = 6, [0xb] = 6, [0xe] = 7, [0xf] = 5, [0x6] = 6, [0x7] = 5,
+        };
+        static const uint8_t opar[16] = {
+            [0x4] = 0, [0xa] = 2, [0xb] = 2, [0xe] = 3, [0xf] = 1, [0x6] = 2, [0x7] = 1,
+        };
+        par |= ipar[in] << 4 | opar[out] << 2;
+    }
+    if (ca.shareability) {
+        par |= 1 << 7;                              /* SH */
+    }
+    return par;
+}
+
 static bool get_phys_addr_v6(CPUARMState *env, S1Translate *ptw,
                              uint32_t address, MMUAccessType access_type,
                              GetPhysAddrResult *result, ARMMMUFaultInfo *fi)
@@ -1199,6 +1283,10 @@ static bool get_phys_addr_v6(CPUARMState *env, S1Translate *ptw,
         xn = desc & (1 << 4);
         pxn = desc & 1;
         ns = extract32(desc, 19, 1);
+        result->cacheattrs = v7_short_cacheattrs(env, ptw, extract32(desc, 12, 3),
+                                                 extract32(desc, 3, 1),
+                                                 extract32(desc, 2, 1),
+                                                 extract32(desc, 16, 1));
     } else {
         if (cpu_isar_feature(aa32_pxn, cpu)) {
             pxn = (desc >> 2) & 1;
@@ -1222,11 +1310,19 @@ static bool get_phys_addr_v6(CPUARMState *env, S1Translate *ptw,
             phys_addr = (desc & 0xffff0000) | (address & 0xffff);
             xn = desc & (1 << 15);
             result->f.lg_page_size = 16;
+            result->cacheattrs = v7_short_cacheattrs(env, ptw, extract32(desc, 12, 3),
+                                                     extract32(desc, 3, 1),
+                                                     extract32(desc, 2, 1),
+                                                     extract32(desc, 10, 1));
             break;
         case 2: case 3: /* 4k page.  */
             phys_addr = (desc & 0xfffff000) | (address & 0xfff);
             xn = desc & 1;
             result->f.lg_page_size = 12;
+            result->cacheattrs = v7_short_cacheattrs(env, ptw, extract32(desc, 6, 3),
+                                                     extract32(desc, 3, 1),
+                                                     extract32(desc, 2, 1),
+                                                     extract32(desc, 10, 1));
             break;
         default:
             /* Never happens, but compiler isn't smart enough to tell.  */

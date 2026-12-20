@@ -11,8 +11,8 @@ Bring up the stock HOME menu using CPU rendering. Defer full Ampere GPU
 emulation, game rendering and GPU performance work until the menu is
 interactive and System Settings can be opened and closed reliably.
 Keep the memory mappings, synchronization and graphics commands needed
-by the firmware in scope. The latest stock boot registers nvdrv:s and
-vi2:v. The audio process still times out, and AM waits for audctl.
+by the firmware in scope. Audio now registers audctl. vi2's NVKMS
+modeset fails; see "Session 2026-12-19" below.
 
 ## Pieces and where they live
 
@@ -275,6 +275,52 @@ Use only trusted inputs because the emulator enables native semihosting.
 - [Switch 2 SVC table](https://switchbrew.org/wiki/SVC) lists GPU attributes
   (0x80), GPU lock/unlock (0x81/0x82) and remote mapping (0x84/0x85).
   Remote memory and 0x87/0x88 still need investigation.
+
+## Session 2026-12-19 (audio up, vi2 modeset blocked)
+
+- Audio now finishes start-up and registers audctl. What it took:
+  - System counter: Switch 2 runs CNTFRQ at 31.25 MHz (audio's code divides
+    by 0x01dcd650). QEMU now runs `-cpu max,cntfrq=31250000` and the virt
+    board's TicksPerSecond is 31'250'000; before this, audio's 5 s ADSP
+    handshake timeout lasted about 150 ms.
+  - ADSP interrupt controllers split in two: the AGIC (GIC-400, 5 CPU
+    interfaces; interface 0 is the host, SPI 145) and the Cortex-A9 MPCore's
+    own GIC (cbar+0x1000/+0x100), fed by AGIC interfaces 1-4 on PPI 31/28.
+    The DSP's SGIR target lists use A9 numbering, which confirms the split.
+  - APE HSP shared mailboxes (0x0a7b0000; SM n at +0x10000 + n*0x8000, full
+    IRQ AGIC 64+n, empty 72+n). The host/DSP exchange runs on all pairs.
+  - PL310 MMIO is lockless (`MemoryRegion.lockless_mmio`, honoured in
+    cputlb) to speed the DSP's line-by-line L2 clean.
+  - Tegra SPI: INTR_MASK (0x18c) bit 29 clear enables the RDY interrupt.
+    Bus uses interrupt-driven PIO; audio's SPI requests no longer hang.
+  - Realtek ALC5658 codec model (`hw/arm/tegra2/rt5658.c`, I2C 0x031c0000
+    address 0x1a, 16-bit big-endian registers, VENDOR_ID 0x10ec,
+    DEVICE_ID 0x6311). Audio panicked with 0x40099 without it.
+  - HDA controller (`hw/arm/tegra2/t239_hda.c`, 0x03510000: IPFS, PCI config
+    with a 16 KiB BAR0, HD Audio controller at +0x8000). The ADSP firmware
+    brings it up and polls GCTL.CRST; the ADSP bus aliases it. No codecs
+    are reported. Without it audio stopped with 0xc0e99.
+- New blocker: vi2.autogen panics with 0x272 (vi, OperationFailed) when omm
+  turns the backlight on. Root cause found with GDB: NVKMS SET_MODE (command 9)
+  fails first. vi2's log during the modeset:
+  "SetMode for dsi", "nvConstructHwModeTimingsEvo ... ModeName[1080x1920_120_Dsc]
+  ... SIGNAL_DSI", then "nvDsiSetRasterSizeY:749 Fail to set entended VFP".
+  The VFP control (RM ctrl 0x7302a8, Nintendo-specific) returns
+  NV_ERR_INVALID_ARGUMENT because the RM's per-head OR mask (object +0x1a9c,
+  head 0) is zero. vi2+0x28c800 fills that mask from the RM head state
+  (head stride 0x154, display IDs at +280/+284) and is called from the worker
+  at vi2+0x2a1fc0; it never runs before the modeset in our boot. Next: find
+  what populates the head state on hardware (likely state read from the
+  display at RM init, or a supervisor/event path the display model lacks).
+- Debugging aids: vi2 is in `no_aslr` (loads at 0x8000000, as nvservices
+  does, so breakpoints can hit either; gate them on arguments). The gdbstub
+  keeps unattached CPU clusters running, so attach to process 3 (the main
+  CPUs) with `target extended-remote`, `detach`, `attach 3`; process 2 is
+  the ADSP. vi2's formatted log strings are returned by its formatter at
+  vi2+0x2de080 (callers at +0x322580, +0x335e94, +0x335f5c).
+  Env tracers: T239_APE_TRACE_HSP, T239_APE_TRACE_AGIC, T239_TRACE_A9TIMER,
+  T239_APE_SAMPLE, T239_TRACE_CODEC, T239_TRACE_HDA,
+  QEMU_ARM_TRACE_SVC_CLUSTER. `-d unimp` lines now name the accessing CPU.
 
 ## Next steps, in order
 

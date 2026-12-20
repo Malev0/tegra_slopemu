@@ -231,7 +231,7 @@ GDBProcess *gdb_get_process(uint32_t pid)
     return NULL;
 }
 
-static GDBProcess *gdb_get_cpu_process(CPUState *cpu)
+GDBProcess *gdb_get_cpu_process(CPUState *cpu)
 {
     return gdb_get_process(gdb_get_cpu_pid(cpu));
 }

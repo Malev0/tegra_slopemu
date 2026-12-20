@@ -25,6 +25,15 @@ OBJECT_DECLARE_SIMPLE_TYPE(T239ApeState, T239_APE)
 /* Paravirtual reset and clock port, written by bpmpmr's clkrst (as the BPMP drives CAR). */
 #define T239_APE_RESET_PORT    0x12010000
 #define T239_APE_ARAM_BASE     0x70000000   /* ADSP-local RAM */
+/*
+ * APE HSP (hardware synchronization primitives): common registers at the
+ * base, shared mailbox n at +0x10000 + n * 0x8000. Mailbox n's full and
+ * empty interrupts are AGIC interrupts 64 + n and 72 + n (audio's named
+ * interrupt table "MailboxN-Full" / "MailboxN-Empty").
+ */
+#define T239_APE_HSP_BASE      0x0a7b0000
+#define T239_APE_HSP_SIZE      0x00050000
+#define T239_APE_HSP_NUM_SM    8
 #define T239_APE_ARAM_SIZE     0x18000
 
 struct T239ApeState {
@@ -39,7 +48,8 @@ struct T239ApeState {
 
     CPUClusterState cluster;
     ARMCPU cpu[T239_APE_MAX_CORES];
-    GICState agic;
+    GICState agic;              /* APE GIC-400: interface 0 host, 1-4 ADSP cores */
+    GICState lgic;              /* the Cortex-A9 MPCore's own GIC, at cbar */
     A9SCUState scu;
     A9GTimerState gtimer;
     ARMMPTimerState mptimer;
@@ -55,14 +65,26 @@ struct T239ApeState {
     unsigned unmapped_logs;
     MemoryRegion ape_alias;
     MemoryRegion aram;
+    MemoryRegion lgic_dist;
+    MemoryRegion hda_alias;     /* the A9 GIC's distributor (traced) */
     MemoryRegion private;       /* A9 private peripherals at cbar */
     MemoryRegion evp;           /* ADSP exception vector page (RAM) */
     MemoryRegion evp_alias;     /* ...seen by the ADSP at address 0 */
     MemoryRegion agic_dist_host;
     MemoryRegion agic_cpu_host;
     MemoryRegion reset_port;
+    MemoryRegion hsp;
+
+    /* HSP shared mailboxes */
+    uint32_t hsp_sm[T239_APE_HSP_NUM_SM];
+    uint32_t hsp_full_ie[T239_APE_HSP_NUM_SM];
+    uint32_t hsp_empty_ie[T239_APE_HSP_NUM_SM];
+    uint32_t hsp_common[0x400 / 4];
+    unsigned hsp_logs;
 
     qemu_irq host_irq;          /* AGIC CPU interface 0 -> host GIC */
+    int agic_host_out;          /* the GIC model's own interface 0 output */
+    int host_level;             /* what host_irq is driven to */
     uint32_t reset_device;
     bool running;
 };

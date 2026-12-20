@@ -20,6 +20,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/log.h"
 #include "hw/hw.h"
 #include "hw/irq.h"
 #include "hw/ptimer.h"
@@ -125,6 +126,14 @@ static void timerblock_write(void *opaque, hwaddr addr,
 {
     TimerBlock *tb = (TimerBlock *)opaque;
     uint32_t control = tb->control;
+    {
+        static unsigned logs;
+        if (getenv("T239_TRACE_A9TIMER") && logs < 300) {
+            logs++;
+            qemu_log("%s: write 0x%02x = 0x%08" PRIx64 " at %" PRId64 " ms\n", "mptimer",
+                     (unsigned)addr, value, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL));
+        }
+    }
     switch (addr) {
     case 0: /* Load */
         ptimer_transaction_begin(tb->timer);

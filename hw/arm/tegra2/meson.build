@@ -87,6 +87,8 @@ arm_ss.add(files(
   'sensors.c',
   'max77851_rtc/max77851_rtc.c',
   'bh1730fvc.c',
+  'rt5658.c',
+  't239_hda.c',
   't239_gpio/t239_gpio.c',
   'ccg6/ccg6.c',
   't239_xusb_padctl/t239_xusb_padctl.c',
