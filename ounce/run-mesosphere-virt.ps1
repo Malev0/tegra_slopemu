@@ -1,36 +1,52 @@
-# Boots Ozone's Mesosphere (qemu-virt board) in this fork's QEMU, in a visible console window.
-# The kernel's debug log arrives over semihosting on QEMU's stdout; it is also copied to a log file.
+# Start Mesosphere on the T239 virt board and log its semihosting output.
 param(
     [string]$Image = (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) "Ozone\mesosphere\out\qemu_virt_arm64_armv8a\debug\mesosphere-kips.bin"),
     [string]$Log = (Join-Path $PSScriptRoot "logs\mesosphere-virt.log"),
     [string]$Msys = "C:\msys64\ucrt64\bin",
     [int]$Cpus = 4,
     [string]$Cpu = "max",
-    # Generic timer frequency. The Switch 2 counter runs at 31.25 MHz and the
-    # firmware converts time with that rate.
+    # The firmware converts time using a 31.25 MHz generic timer.
     [long]$CntFrq = 31250000,
-    # QEMU -d log items. "int" adds every exception; its output goes to logs\qemu-debug.log.
     [string]$Debug = "guest_errors,unimp",
-    # Run the console window hidden (log-only runs). Show it for display tests.
     [switch]$Hidden,
-    # Open the SDL display while retaining serial and semihosting logs.
     [switch]$ShowDisplay,
     # Extra QEMU arguments, e.g. "-dfilter 0xd06c0000+0x200000".
     [string]$Extra = "",
-    # Restore a snapshot made by snapshot-save.ps1 instead of cold booting.
-    # Only valid for the same QEMU binary, image and command line; T239_* trace
-    # env vars may differ between save and load.
-    [string]$Incoming = ""
+    [string]$Incoming,
+    [switch]$ColdBoot,
+    [ValidateRange(1, 65535)][int]$QmpPort = 4444,
+    [ValidateRange(1, 86400)][int]$TimeoutSec = 180,
+    # Regex for a guest milestone. Pass an empty string when booting paused.
+    [AllowEmptyString()][string]$WaitFor
 )
+
+$ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot "tools\qmp.ps1")
+
+if ($ColdBoot -and $Incoming) {
+    throw "Choose either -ColdBoot or -Incoming"
+}
+$checkpoint = Join-Path $PSScriptRoot "logs\boot.snap"
+if (-not $Incoming -and -not $ColdBoot -and (Test-Path -LiteralPath $checkpoint -PathType Leaf)) {
+    $Incoming = $checkpoint
+}
+if ($Incoming) {
+    $Incoming = (Resolve-Path -LiteralPath $Incoming).Path
+} elseif (-not $PSBoundParameters.ContainsKey("WaitFor")) {
+    $WaitFor = 'Horizon Kernel \(Mesosphere\)'
+}
+
 $repo = Split-Path -Parent $PSScriptRoot
-
-$qemu = Join-Path $repo "build\qemu-system-aarch64.exe"
-New-Item -ItemType Directory -Force (Split-Path $Log) | Out-Null
-
-# QEMU was built in MSYS2 UCRT64, so its DLLs live there.
+$qemu = (Resolve-Path -LiteralPath (Join-Path $repo "build\qemu-system-aarch64.exe")).Path
+$Image = (Resolve-Path -LiteralPath $Image).Path
+$Log = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Log)
+$logDir = Split-Path $Log
+New-Item -ItemType Directory -Force $logDir | Out-Null
 $env:PATH = "$Msys;$env:PATH"
 
+$instance = "mesosphere-" + [guid]::NewGuid().ToString("N")
 $qemuArgs = @(
+    "-name", $instance,
     "-machine", "virt,virtualization=on,gic-version=2,num-spis=672,t239-memmap=on",
     "-cpu", "$Cpu,cntfrq=$CntFrq",
     "-smp", "$Cpus",
@@ -39,83 +55,101 @@ $qemuArgs = @(
     "-semihosting-config", "enable=on,target=native,userspace=on",
     "-nic", "none",
     "-L", (Join-Path $repo "pc-bios"),
-    "-qmp", "tcp:127.0.0.1:4444,server,wait=off",
-    "-d", $Debug
+    "-qmp", "tcp:127.0.0.1:$QmpPort,server,wait=off"
 )
+if ($Debug) {
+    $qemuArgs += @("-d", $Debug)
+    if ($Debug -match '\b(int|in_asm|exec|cpu)\b') {
+        $qemuArgs += @("-D", (Join-Path $logDir "qemu-debug.log"))
+    }
+}
 if ($ShowDisplay) {
     $qemuArgs += @("-display", "sdl3", "-serial", "mon:stdio")
 } else {
     $qemuArgs += "-nographic"
 }
-if ($Debug -match '\b(int|in_asm|exec|cpu)\b') {
-    # Exception logs are large: keep them out of the console log.
-    $qemuArgs += @("-D", (Join-Path (Split-Path $Log) "qemu-debug.log"))
-}
-if ($Extra) {
-    $qemuArgs += $Extra
-}
 if ($Incoming) {
-    $incomingPath = (Resolve-Path -LiteralPath $Incoming).Path
     $qemuArgs += @("-incoming", "defer")
 }
-$qemuArgs = $qemuArgs -join ' '
 
-$inner = "`$env:PATH='$Msys;' + `$env:PATH; " +
-         "`$host.UI.RawUI.WindowTitle = 'Mesosphere on QEMU virt (Ctrl+A then X to quit)'; " +
-         "& '$qemu' $qemuArgs 2>&1 | Tee-Object -FilePath '$Log'"
+# Pass each fixed argument as a PowerShell literal, including paths with spaces.
+function Quote-Argument([string]$Value) {
+    "'" + $Value.Replace("'", "''") + "'"
+}
+$quotedArgs = ($qemuArgs | ForEach-Object { Quote-Argument $_ }) -join " "
+$inner = '$host.UI.RawUI.WindowTitle = ''Mesosphere on QEMU virt''; & ' +
+         (Quote-Argument $qemu) + " $quotedArgs $Extra 2>&1 | Tee-Object -FilePath " +
+         (Quote-Argument $Log) + '; exit $LASTEXITCODE'
+$encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($inner))
 
-# FS reads ounce-hostfs.cfg (content roots) through semihosting, relative to QEMU's working directory.
+# FS resolves its semihosting configuration against the guest's host directory.
 $cfg = Join-Path $PSScriptRoot "ounce-hostfs.cfg"
-if (-not (Test-Path $cfg)) {
-    Write-Warning "No ${cfg}: FS will abort. Copy ounce-hostfs.cfg.example and fill in your firmware dump path."
+if (-not (Test-Path -LiteralPath $cfg)) {
+    Write-Warning "Missing $cfg. Copy ounce-hostfs.cfg.example and fill in the local paths."
 }
 
-# Close the window (and its QEMU) from the previous launch, so only one session is open.
-$pidFile = Join-Path (Split-Path $Log) "qemu-window.pid"
-if (Test-Path $pidFile) {
-    $old = Get-Content $pidFile -ErrorAction SilentlyContinue
-    if ($old -and (Get-Process -Id $old -ErrorAction SilentlyContinue)) {
-        & taskkill.exe /T /F /PID $old | Out-Null
+$pidFile = Join-Path $logDir "qemu-window.pid"
+if (Test-Path -LiteralPath $pidFile) {
+    $oldId = 0
+    if ([int]::TryParse((Get-Content -LiteralPath $pidFile -TotalCount 1), [ref]$oldId)) {
+        $old = Get-Process -Id $oldId -ErrorAction SilentlyContinue
+        if ($old -and $old.ProcessName -eq "powershell") {
+            & taskkill.exe /T /F /PID $oldId | Out-Null
+            if (-not $old.WaitForExit(5000)) {
+                throw "Previous launcher PID $oldId is still running"
+            }
+        }
     }
-    Remove-Item $pidFile -ErrorAction SilentlyContinue
 }
 
-$p = Start-Process powershell -ArgumentList @("-NoExit", "-NoProfile", "-Command", $inner) -PassThru -WindowStyle $(if ($Hidden) { "Hidden" } else { "Normal" }) -WorkingDirectory $PSScriptRoot
-Set-Content -Path $pidFile -Value $p.Id
-Write-Output "Started window PID $($p.Id); log: $Log"
+# Remove the previous log's boot markers before polling the new process.
+[IO.File]::WriteAllText($Log, "")
+$windowStyle = if ($Hidden) { "Hidden" } else { "Normal" }
+$p = Start-Process powershell -ArgumentList @("-NoProfile", "-EncodedCommand", $encoded) -PassThru -WindowStyle $windowStyle -WorkingDirectory $PSScriptRoot
+Set-Content -LiteralPath $pidFile -Value $p.Id
+Write-Output "Started QEMU launcher PID $($p.Id). Log $Log"
 
-if ($Incoming) {
-    # Connect to QMP (retry until QEMU listens), then start the deferred incoming migration.
-    $client = $null
-    for ($i = 0; $i -lt 100 -and -not $client; $i++) {
+$deadline = (Get-Date).AddSeconds($TimeoutSec)
+try {
+    if ($Incoming) {
+        $qmp = $null
+        while (-not $qmp -and -not $p.HasExited -and (Get-Date) -lt $deadline) {
+            try {
+                $qmp = Connect-OunceQmp $QmpPort
+            } catch {
+                if ($_.Exception.InnerException -isnot [System.Net.Sockets.SocketException]) { throw }
+                Start-Sleep -Milliseconds 200
+            }
+        }
+        if (-not $qmp) {
+            throw "QEMU did not start its QMP listener on port $QmpPort"
+        }
         try {
-            $client = New-Object System.Net.Sockets.TcpClient
-            $client.Connect("127.0.0.1", 4444)
-        } catch {
-            $client.Close()
-            $client = $null
-            Start-Sleep -Milliseconds 200
+            if ((Invoke-OunceQmp $qmp "query-name").name -ne $instance) {
+                throw "QMP port $QmpPort is already owned by another VM"
+            }
+            $uri = "file:" + $Incoming.Replace('\', '/')
+            $null = Invoke-OunceQmp $qmp "migrate-incoming" @{ uri = $uri }
+            $null = Wait-OunceMigration $qmp $deadline
+            $status = Invoke-OunceQmp $qmp "query-status"
+            Write-Output "Restored $Incoming. VM status $($status.status)"
+        } finally {
+            $qmp.Client.Dispose()
         }
     }
-    if (-not $client) { throw "Could not connect to QMP on 127.0.0.1:4444" }
-    $stream = $client.GetStream()
-    $stream.ReadTimeout = 30000
-    $reader = New-Object System.IO.StreamReader($stream)
-    $writer = New-Object System.IO.StreamWriter($stream)
-    $writer.AutoFlush = $true
-    $null = $reader.ReadLine()   # greeting
-    function Invoke-Qmp($cmd) {
-        $writer.WriteLine($cmd)
-        while ($true) {
-            $line = $reader.ReadLine()
-            if ($null -eq $line) { throw "QMP connection closed" }
-            if ($line -match '"(return|error)"') { return $line }
+    if ($WaitFor) {
+        while (-not $p.HasExited -and (Get-Date) -lt $deadline) {
+            if (Select-String -LiteralPath $Log -Pattern $WaitFor -Quiet) {
+                Write-Output "Guest reached $WaitFor"
+                return
+            }
+            Start-Sleep -Milliseconds 250
         }
+        if ($p.HasExited) {
+            throw "QEMU exited before the guest reached $WaitFor"
+        }
+        throw "Timed out waiting for the guest to reach $WaitFor"
     }
-    $null = Invoke-Qmp '{"execute":"qmp_capabilities"}'
-    $uri = "file:" + ($incomingPath -replace '\\', '/')
-    $reply = Invoke-Qmp ('{"execute":"migrate-incoming","arguments":{"uri":"' + $uri + '"}}')
-    $client.Close()
-    Write-Output "migrate-incoming $uri -> $reply"
-    if ($reply -match '"error"') { exit 1 }
+} catch {
+    throw "$($_.Exception.Message). See $Log"
 }

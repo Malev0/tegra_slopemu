@@ -306,6 +306,20 @@ void tegra_gpu_core_set_trace(TegraGpuCore *core, bool enable)
     core->core.set_trace(enable);
 }
 
+bool tegra_gpu_core_translate_ga10b(TegraGpuCore *core, uint64_t pdb, uint64_t va,
+                                    bool is_write, uint64_t *pa)
+{
+    tegra_gpu::GpuMemory memory(core->core.host(), pdb, true, TEGRA_GPU_ARCH_GA10B);
+    uint64_t page_left;
+    auto physical = memory.translate(va, is_write, page_left);
+
+    if (!physical) {
+        return false;
+    }
+    *pa = *physical;
+    return true;
+}
+
 void tegra_gpu_core_submit(TegraGpuCore *core, const TegraGpuChannelDesc *desc,
                            uint32_t get, uint32_t put)
 {

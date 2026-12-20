@@ -45,7 +45,7 @@
 #include "target/arm/cpu.h"
 #include "t239_host1x.h"
 
-#define NUM_SYNCPTS           512
+#define NUM_SYNCPTS           T239_HOST1X_NUM_SYNCPTS
 #define NUM_WORDS             (NUM_SYNCPTS / 32)
 #define APERTURE_SIZE         T239_HOST1X_SYNC_STRIDE
 

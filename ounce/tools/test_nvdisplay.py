@@ -236,10 +236,13 @@ def run_display_test(repo, qemu, out):
                 submit("core", (0x200c, 76800), (0x2064, 24 << 16 | 32), (0x200, 0))
                 finish_modeset(expect_clock=True)
                 qmp("cont")
+                wr(0x6364, 0xc7980000)
                 qt("clock_step 9999999")
                 assert read_reg(0x1800) == 0
+                assert read_reg(0x6364) == 0xc7980000
                 qt("clock_step 1")
                 assert read_reg(0x1800) == 4
+                assert read_reg(0x6364) == 0x47980000
                 assert read_reg(0x1ec0) == 0
                 assert_display_irq(False)
 
@@ -277,9 +280,50 @@ def run_display_test(repo, qemu, out):
                 wr(0x1858, 2)
                 assert read_reg(0x1ec0) == 0
                 assert_display_irq(False)
+                # The matched immediate update publishes the window's DMA release.
+                put(phys + notify + 0x80, bytes(8))
+                submit("overlay", (0x218, notify_handle), (0x20c, 0x8808),
+                       (0x214, 0x89abcdef), (0x23c, 0x01234567), (0x200, 0x1001))
+                assert get(phys + notify + 0x80, 8) == bytes(8)
+                submit("position", (0x200, 3))
+                assert get(phys + notify + 0x80, 8) == struct.pack("<Q", 0x0123456789abcdef)
+
+                # This context DMA is 256 bytes long. Slot 16 must leave it untouched.
+                put(phys + notify + 0x100, bytes(8))
+                submit("overlay", (0x20c, 0x8810), (0x200, 1))
+                assert get(phys + notify + 0x100, 8) == bytes(8)
+
                 print("Display modeset, vblank, and window awaken events reached GIC IRQ 226 and acknowledged cleanly.")
                 print("T239 NVDisplay passed two-window composition, channel interlock,")
                 print("ownership, clipping, and DMA notification checks.")
+                # GSP display scheduling consumes a request timeline through
+                # a read-only BAR2 alias and releases the corresponding fence.
+                gpu = 0x17000000
+                gpu_inst, l3, l2, l1, l0, pt = range(0x81003000, 0x81009000, 0x1000)
+                req, done = 51, 71
+                request = 0x60000000 + req * 0x10000
+                completion = 0x60000000 + done * 0x10000
+                req_va, done_va = 0x7FE1000, 0x7FC1000
+                put(gpu_inst + 0x200, struct.pack("<Q", l3 | 0x407))
+                for table, next_table in ((l3, l2), (l2, l1), (l1, l0)):
+                    pte(table, 0, (next_table >> 4) | 0xE)
+                pte(l0, ((req_va >> 21) & 0xFF) * 2 + 1, (pt >> 4) | 0xE)
+                pte(pt, (req_va >> 12) & 0x1FF, (request >> 4) | 0x4F)
+                pte(pt, (done_va >> 12) & 0x1FF, (completion >> 4) | 0xF)
+                qt(f"writel {gpu + 0x1714:#x} {0xB0000000 | (gpu_inst >> 12):#x}")
+                qt(f"writel {gpu + 0x110100:#x} 2")
+                qt(f"writel {gpu + 0x110ac0:#x} 0x01010000")
+                for value in (0x2410, 1000000, 1, req_va, 0, 2, 1, done_va, 0):
+                    qt(f"writel {gpu + 0x110ac4:#x} {value:#x}")
+                qt(f"writel {gpu + 0x110c00:#x} 0x10024")
+                for value in (19, 35):
+                    qt(f"writel {0x13e48080 + req * 4:#x} {value:#x}")
+                    qt("clock_step 1000000")
+                    assert int(qt(f"readl {completion:#x}"), 16) == value
+                qt("clock_step 1000000")
+                assert int(qt(f"readl {completion:#x}"), 16) == 35
+                print("GSP scheduler completed both guest-mapped BAR2 syncpoint requests.")
+
                 qmp("quit")
                 vm.wait(timeout=5)
         finally:

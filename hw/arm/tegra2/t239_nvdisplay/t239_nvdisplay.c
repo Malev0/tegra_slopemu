@@ -96,6 +96,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(T239NvDisplayState, T239_NVDISPLAY)
 #define SUPERVISOR_HEAD_MODESET (1u << 12)
 #define SUPERVISOR_HEAD_CLOCK (1u << 16)
 /* Per-head frame counters, 0x800 apart (dev_disp.h v03_00/v05_01). */
+#define HEAD_RASTER_UPDATE(h) PDISP(0x616364 + (h) * 0x800)
+#define HEAD_RASTER_UPDATE_PENDING (1u << 31)
 #define HEAD_LOADV_COUNTER(h)  PDISP(0x61611c + (h) * 0x800)
 #define RG_IN_LOADV_COUNTER(h) PDISP(0x616320 + (h) * 0x800)
 #define RG_DPCA(h)             PDISP(0x616330 + (h) * 0x800)
@@ -181,6 +183,10 @@ typedef struct NvDisplayImage {
     uint32_t input_point;
     uint32_t input_size;
     uint32_t output_size;
+    uint32_t semaphore_handle;
+    uint32_t semaphore_ctl;
+    uint32_t semaphore_payload_lo;
+    uint32_t semaphore_payload_hi;
     uint32_t notifier_handle;
     uint32_t notifier_ctl;
     NvDisplayBlend blend;
@@ -284,6 +290,14 @@ struct T239NvDisplayState {
 
 /* Window channel methods from NVIDIA's published clc67e.h. */
 #define NVC67E_UPDATE                   0x0200
+#define NVC67E_SET_SEMAPHORE_CONTROL    0x020c
+#define NVC67E_SET_SEMAPHORE_RELEASE    0x0214
+#define NVC67E_SET_CONTEXT_DMA_SEMAPHORE 0x0218
+#define NVC67E_SET_SEMAPHORE_RELEASE_HI 0x023c
+#define WIN_SEM_SKIP_ACQUIRE           (1u << 11)
+#define WIN_SEM_WRITE_AWAKEN           (1u << 14)
+#define WIN_SEM_PAYLOAD_64BIT          (1u << 15)
+#define WIN_SEM_SIZEOF                 16
 #define NVC67E_SET_CONTEXT_DMA_NOTIFIER 0x021c
 #define NVC67E_SET_NOTIFIER_CONTROL     0x0220
 #define NVC67E_SET_SIZE                 0x0224
@@ -470,6 +484,8 @@ static void vblank_tick(void *opaque)
 
     /* Head 0 finished a frame: its load-v and frame counters advance. */
     s->regs[HEAD_LOADV_COUNTER(0) / 4]++;
+    /* The head has reached the boundary at which a raster update latches. */
+    s->regs[HEAD_RASTER_UPDATE(0) / 4] &= ~HEAD_RASTER_UPDATE_PENDING;
     s->regs[RG_IN_LOADV_COUNTER(0) / 4]++;
     frames = (s->regs[RG_DPCA(0) / 4] >> 16) + 1;
     s->regs[RG_DPCA(0) / 4] = (frames & 0xffff) << 16;
@@ -914,6 +930,42 @@ static bool read_window(T239NvDisplayState *s, const NvDisplayImage *image,
     return true;
 }
 
+/*
+ * Publish the window's release after the image and its immediate state
+ * have latched. A Tegra context DMA can resolve to the host1x shim.
+ * The acquire-and-release path needs a separate wait before latching.
+ */
+static void window_release_semaphore(T239NvDisplayState *s,
+                                     const NvDisplayImage *image,
+                                     AddressSpace *as, unsigned channel)
+{
+    uint64_t base, limit;
+    uint64_t offset = (image->semaphore_ctl & 0xff) * WIN_SEM_SIZEOF;
+    uint32_t payload[2] = {
+        cpu_to_le32(image->semaphore_payload_lo),
+        cpu_to_le32(image->semaphore_payload_hi),
+    };
+    unsigned size = image->semaphore_ctl & WIN_SEM_PAYLOAD_64BIT ? 8 : 4;
+
+    if (!(image->semaphore_ctl & WIN_SEM_SKIP_ACQUIRE) ||
+        !resolve_ctxdma(s, as, image->semaphore_handle, channel,
+                        &base, &limit, NULL) ||
+        offset + size - 1 > limit - base) {
+        return;
+    }
+    if (dma_memory_write(as, base + offset, payload, size,
+                         MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "t239-nvdisplay: window %u semaphore 0x%" PRIx64
+                      " unwritable\n", channel - 1, base + offset);
+        return;
+    }
+    if (image->semaphore_ctl & WIN_SEM_WRITE_AWAKEN) {
+        s->regs[FE_EVT_AWAKEN_WIN / 4] |= 1u << (channel - 1);
+        update_irq(s);
+    }
+}
+
 static void window_present(T239NvDisplayState *s, NvDisplayWindow *w,
                            const NvDisplayImage *image, AddressSpace *as,
                            bool interlocked)
@@ -930,6 +982,7 @@ static void window_present(T239NvDisplayState *s, NvDisplayWindow *w,
     }
     compose_scanout(s);
 
+    window_release_semaphore(s, image, as, channel);
     w->presentations++;
     status = cpu_to_le32(NV_DISP_WINDOW_NOTIFIER_BEGUN | w->presentations);
     /* Publish the pollable BEGUN state after latching the frame. */
@@ -1069,6 +1122,18 @@ static void window_method(T239NvDisplayState *s, NvDisplayWindow *w,
         break;
     case NVC67E_SET_COMPOSITION_FACTORS:
         image->blend.factors = data;
+        break;
+    case NVC67E_SET_SEMAPHORE_CONTROL:
+        image->semaphore_ctl = data;
+        break;
+    case NVC67E_SET_SEMAPHORE_RELEASE:
+        image->semaphore_payload_lo = data;
+        break;
+    case NVC67E_SET_CONTEXT_DMA_SEMAPHORE:
+        image->semaphore_handle = data;
+        break;
+    case NVC67E_SET_SEMAPHORE_RELEASE_HI:
+        image->semaphore_payload_hi = data;
         break;
     case NVC67E_SET_CONTEXT_DMA_NOTIFIER:
         image->notifier_handle = data;
@@ -1586,6 +1651,10 @@ static const VMStateDescription vmstate_t239_nvdisplay_image = {
         VMSTATE_UINT32(input_point, NvDisplayImage),
         VMSTATE_UINT32(input_size, NvDisplayImage),
         VMSTATE_UINT32(output_size, NvDisplayImage),
+        VMSTATE_UINT32(semaphore_handle, NvDisplayImage),
+        VMSTATE_UINT32(semaphore_ctl, NvDisplayImage),
+        VMSTATE_UINT32(semaphore_payload_lo, NvDisplayImage),
+        VMSTATE_UINT32(semaphore_payload_hi, NvDisplayImage),
         VMSTATE_UINT32(notifier_handle, NvDisplayImage),
         VMSTATE_UINT32(notifier_ctl, NvDisplayImage),
         VMSTATE_STRUCT(blend, NvDisplayImage, 1, vmstate_t239_nvdisplay_blend, NvDisplayBlend),
@@ -1621,8 +1690,8 @@ static const VMStateDescription vmstate_t239_nvdisplay_window = {
 
 static const VMStateDescription vmstate_t239_nvdisplay = {
     .name = "t239-nvdisplay",
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .pre_save = t239_nvdisplay_pre_save,
     .post_load = t239_nvdisplay_post_load,
     .fields = (const VMStateField[]) {

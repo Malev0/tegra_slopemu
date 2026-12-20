@@ -10,11 +10,11 @@ reimplementations (Ozone / Mesosphère / stratosphere, plus our own FS).
 Bring up the stock HOME menu using CPU rendering. Defer full Ampere GPU
 emulation, game rendering and GPU performance work until the menu is
 interactive and System Settings can be opened and closed reliably.
-Keep the memory mappings, synchronization and graphics commands needed
-by the firmware in scope. Audio registers audctl and vi2 completes its
-initial NVKMS modeset. Stock HOME and Overlay start and reach NVN
-initialization, which fails on `/dev/nvhost-prof-gpu` (see "HOME startup").
-Read `ounce/PROJECT.md` first if you are new to the project.
+Keep the memory mappings, synchronization and graphics commands needed by
+the firmware in scope. Stock HOME and Overlay now pass NVN device and queue
+initialization. Audio registers audctl and vi2 completes its initial NVKMS
+modeset. The first stock HOME frame is still pending. See "HOME startup"
+and "Snapshot and display handoff".
 
 ## Pieces and where they live
 
@@ -481,23 +481,93 @@ Use only trusted inputs because the emulator enables native semihosting.
   VIC at 0x15340000 is only a Falcon stub) and arms syncpoint 176 >= 19
   right after setting 193 = 19 (vi2+0xc1400 sets a syncpoint through a
   descriptor table; the threshold call chain is vi2+0xde4c8 -> 0x48754 ->
-  0x1789e0 -> 0x16a94c -> 0x16b5f8 -> 0xb7ae4 -> 0x1c430). Next: find what
-  increments 176 (likely the VIC or another host1x engine) and model the
-  VIC composition path.
+  0x1789e0 -> 0x16a94c -> 0x16b5f8 -> 0xb7ae4 -> 0x1c430).
+  The GSP scheduler now produces 176 as described below. That separate
+  fence does not complete HOME's wait on 197.
 - Host1x trace: T239_TRACE_HOST1X=1 logs threshold, enable, CPU increment
   and syncpoint writes with the caller's LR.
 
+## Snapshot and display handoff
+
+- The saved stream and a fresh QEMU instance had the same six RAM blocks
+  and sizes. The Windows file channel opened snapshots in text mode.
+  Writing expanded LF to CRLF and reading stopped at a Ctrl-Z byte.
+  Open file channels in binary mode. Take a fresh checkpoint with the
+  updated build because the original also lacked semihosting and GPU
+  migration lengths.
+- Guest file descriptors now include their count. The GPU state describes
+  the sizes of its sparse registers, Falcon memory and core state. The
+  Cortex-A9 PMU restores its exact saved raw event counter. The migration
+  completion callback relies on the generic bottom half to release its
+  reference to the migration object.
+- A separate QEMU process restored the late-boot state, with syncpoint 176
+  still at zero and threshold 19. After resume, syncpoint 4 advanced with
+  display vblank. A later checkpoint also restored the GSP scheduler
+  binding and resumed with syncpoints 176 and 193 both at 115.
+  The launcher now waits for the actual migration result,
+  or for a guest log marker on a cold boot. See PROJECT.md for the default
+  checkpoint location and cold boot command.
+- In a diagnostic restore, incrementing 176 to its threshold woke vi2
+  and led to more window pushbuffer submissions. It left 197/198 at zero
+  and produced no HOME image. This confirms the 176 interrupt path;
+  the scheduler trace below identifies the actual source of 176.
+- vi2 opens /dev/nvhost-nvs-gpu and sends ioctl 0xc008060e with
+  syncpoints 193 (request) and 176 (completion). nvservices forwards it
+  as a 36-byte GSP command, unit 0x10. The 64-bit addresses at +0x0c and
+  +0x1c resolve through the GPU BAR2 instance's GA10B page tables to
+  the host1x shim (0x60c10000 and 0x60b00000 in this boot).
+  The GSP model now services that pair on a 1 ms virtual timer after
+  queued GPU work drains. It advances the completion through shim
+  increments and saves the binding and timer in VMState. The normal
+  boot advanced 176 to 115 without a diagnostic write. A synthetic
+  test exercises two requests using different mapped syncpoints.
+- The vi2 and HOME ASLR overrides and the vi2 logging patch were moved
+  out of the active SD config. The stock boot test ran with host1x and
+  GPU trace switches off.
+- The C67E updates from vi2 program semaphore handles 0x16, 0x1f and 0x28.
+  Their context DMA resolves to syncpoints 1, 2 and 3 respectively.
+  NVDisplay now releases these semaphores after presenting the matching
+  window update, including window/immediate interlock. The observed
+  commands set skip-acquire. Other acquire modes still need a wait path.
+  The synthetic display test covers 64-bit payloads and DMA bounds.
+
+- vi2 also polled PDISP 0x616364 until its raster update request cleared
+  bit 31. NVDisplay now clears the request at head 0 vblank. In a
+  restored run, the register changed from 0xc7980000 to 0x47980000 and
+  the scheduler completed more requests, bringing 176 and 193 to 483.
+  The synthetic display test checks that the pending bit clears at the
+  frame boundary. Changes to the raster timing itself are still unmodeled.
+- In that restored run, HOME submitted work on ch150 and chat registered
+  chat:a and chat:sa. Syncpoints 197 and 198 stayed at zero, and the
+  screen capture still showed QEMU's default display. The active
+  default checkpoint is the tested GSP-enabled boot checkpoint, taken
+  before the raster request completed.
+
 ## Next steps, in order
 
-1. GPU work from HOME, Overlay and chat now executes (see "GPU channel
-   execution"). Next: finish compute QMD v3 dispatch so chat registers
-   chat:sa/chat:a and HOME continues; then an SM 8.x shader path (port
-   Seriyounce's Sm80 decoder/emitters to a yuzu-IR frontend, or interpret
-   compute kernels) so HOME's 3D work and chat's kernels produce results;
-   then capture the first stock display submission. Check vblank and
-   completion handling on IRQ 226 and keep nvdrv:s, vi2:v and audctl
-   registration in the normal boot check.
-2. Historical audio diagnostics for panic 0xc9c99. The current board
+1. Capture a thread and handle dump with the raster fix enabled. A
+   capture before the fix put HOME's main thread in
+   WaitProcessWideKeyAtomic. Match its waiting job to the worker and
+   the guest's current channel and fence. Determine the actual producer
+   of the pending completion and compare it with the fresh and restored
+   behavior. Check whether 197/198 are involved before adding a signal.
+2. Capture the first VIC job, including any host1x channel DMA, class
+   methods, stream ID and completion syncpoint. The VIC register model
+   currently completes Falcon boot. Use the existing host1x parsing
+   code and SeriyOunce's VIC implementation where they match the
+   observed job format. Validate the matching composition and release
+   with a synthetic job before trying the guest again.
+3. Follow HOME's actual GPU submissions into the first stock frame.
+   Implement the Ampere command and shader subset used by HOME. Compute
+   QMD v3 already releases completion semaphores and chat registers
+   its services. Shader execution is still pending.
+4. Verify steady presentation and controller input. Move focus, open
+   System Settings, and return to HOME. Keep CPU rendering as the
+   current milestone and defer full GPU/game rendering.
+
+### Historical audio notes
+
+Historical audio diagnostics for panic 0xc9c99. The current board
    runs audio successfully with the split AGIC and private GIC. `t239-ape` runs the ADSP
    firmware that audio carries in its rodata (ARMv7 "AudioAdsp.nss"; a
    ADSP DRAM dump matches its code) on emulated Cortex-A9 cores:
@@ -571,18 +641,11 @@ Use only trusted inputs because the emulator enables native semihosting.
    manual integration and physical calibration remain untested.
    Programs ending d659 and d65f remain absent from the dump.
    The diagnostic KIP occupies fatal:u, so use a normal boot to verify fatal.
-3. Test GPU unlock, fragmented mappings, competing locks and process teardown
-   independently. The observed boot path exercises setting the attribute and
-   locking. Verify the exact hardware behavior before relying on it for DMA.
-   Implement remote memory when required.
-4. Trace how the firmware produces its display layers once the services
-   are available. If it submits GPU work, use SeriyOunce as a reference
-   for the required Ampere methods and use its shader translator where
-   the HOME menu needs it. Validate the command and memory interfaces
-   against synthetic submissions before wiring up a CPU rendering backend.
-5. Verify the first stock HOME frame and steady presentation. Verify that
-   controller input moves focus, opens System Settings and returns to HOME.
-   Reassess full GPU emulation after this milestone.
+### Follow-up device coverage
+
+Test GPU unlock, fragmented mappings, competing locks and process
+teardown independently. Verify the hardware behavior before relying
+on it for DMA. Implement remote memory when required.
 
 ## Bring-up reference
 

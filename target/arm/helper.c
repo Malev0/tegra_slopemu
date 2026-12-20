@@ -1805,8 +1805,8 @@ static void pmevcntr_rawwrite(CPUARMState *env, const ARMCPRegInfo *ri,
 {
     uint8_t counter = ((ri->crm & 3) << 3) | (ri->opc2 & 7);
     assert(counter < pmu_num_counters(env));
+    /* Migration brackets raw writes with pmu_op_start/finish. */
     env->cp15.c14_pmevcntr[counter] = value;
-    pmevcntr_write(env, ri, value, counter);
 }
 
 static uint64_t pmevcntr_rawread(CPUARMState *env, const ARMCPRegInfo *ri)

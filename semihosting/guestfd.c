@@ -363,12 +363,13 @@ static const VMStateDescription vmstate_guestfd_entry = {
 
 static const VMStateDescription vmstate_guestfd = {
     .name = "t239-semihost-guestfd",
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .pre_save = guestfd_pre_save,
     .post_load = guestfd_post_load,
     .fields = (const VMStateField[]) {
-        VMSTATE_STRUCT_VARRAY_ALLOC(entries, GuestFDSnap, count, 1,
+        VMSTATE_INT32(count, GuestFDSnap),
+        VMSTATE_STRUCT_VARRAY_ALLOC(entries, GuestFDSnap, count, 2,
                                     vmstate_guestfd_entry, GuestFDSnapEntry),
         VMSTATE_END_OF_LIST()
     }

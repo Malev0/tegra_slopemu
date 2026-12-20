@@ -16,6 +16,7 @@
 #define T239_HOST1X_SYNC_SPI(n)    (320 + 8 * (n))
 
 /* Syncpoint shim (MMIO index T239_HOST1X_NUM_VMS): 64 KiB per syncpoint. */
+#define T239_HOST1X_NUM_SYNCPTS    512
 #define T239_HOST1X_SHIM_BASE      0x60000000
 #define T239_HOST1X_SHIM_STRIDE    0x10000
 #define T239_HOST1X_SHIM_SIZE      0x4000000

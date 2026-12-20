@@ -87,6 +87,7 @@
 #include "qemu/rcu.h"
 #include "qemu/thread.h"
 #include "qemu/queue.h"
+#include "qemu/timer.h"
 #include "write_tracker.h"
 #include "../ahb/gpu/core/gpu_core.h"
 #include "t239_gpu.h"
@@ -169,7 +170,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(T239GpuState, T239_GPU)
 #define GSP_UNIT_INIT         0x02
 #define GSP_UNIT_QUERY_NO_OF_DOMAINS 0x0b
 #define GSP_UNIT_QUERY_ACTIVE_DOMAIN 0x0c
-#define GSP_UNIT_END          0x10
+#define GSP_UNIT_SET_SYNCPOINTS 0x10
+#define GPU_BAR2_BLOCK         0x001714
 #define GSP_FLAGS_STATUS      0x01
 #define PRISCV_CPUCTL         0x388
 #define PRISCV_CPUCTL_START   0x1
@@ -357,6 +359,9 @@ struct T239GpuState {
     unsigned poll_logs;
     uint8_t *falcon_dmem[5];
     uint8_t *gsp_emem;
+    QEMUTimer *gsp_sync_timer;
+    uint64_t gsp_sync_request;
+    uint64_t gsp_sync_completion;
     uint32_t intr_leaf[FUNC_INTR_LEAVES];
     uint32_t intr_leaf_en[FUNC_INTR_LEAVES];
     uint32_t intr_top_en;
@@ -631,6 +636,7 @@ static void gsp_sched_start(T239GpuState *s)
 }
 
 static void gsp_record_runlist(T239GpuState *s, const uint8_t *cmd);
+static void gsp_set_syncpoints(T239GpuState *s, const uint8_t *cmd);
 
 /* Commands written up to the new head of command queue 0 are acknowledged. */
 static void gsp_sched_doorbell(T239GpuState *s)
@@ -669,6 +675,9 @@ static void gsp_sched_doorbell(T239GpuState *s)
         if (hdr[0] == GSP_UNIT_RUNLIST_UPDATE && hdr[1] >= 0x20 &&
             tail + hdr[1] <= GSP_EMEM_SIZE) {
             gsp_record_runlist(s, s->gsp_emem + tail);
+        } else if (hdr[0] == GSP_UNIT_SET_SYNCPOINTS && hdr[1] == 0x24 &&
+                   tail + hdr[1] <= GSP_EMEM_SIZE) {
+            gsp_set_syncpoints(s, s->gsp_emem + tail);
         }
         reply[0] = hdr[0];
         reply[2] = GSP_FLAGS_STATUS;
@@ -800,6 +809,84 @@ static uint32_t t239_rd32(uint64_t addr)
 
     t239_host_phys_read(NULL, addr, &v, sizeof(v));
     return le32_to_cpu(v);
+}
+
+/*
+ * The scheduling firmware consumes the request timeline and releases its
+ * completion timeline after scheduling work for the new request. The
+ * T239 driver registers these as read-only and writable BAR2 aliases of
+ * host1x counters in its 36-byte GSP command.
+ */
+static bool gsp_syncpoint_address(T239GpuState *s, uint64_t pdb, uint64_t va,
+                                 bool write, uint64_t *pa)
+{
+    return s->core && va && tegra_gpu_core_translate_ga10b(s->core, pdb, va, write, pa) &&
+           *pa >= T239_HOST1X_SHIM_BASE &&
+           *pa < T239_HOST1X_SHIM_BASE +
+                 (uint64_t)T239_HOST1X_NUM_SYNCPTS * T239_HOST1X_SHIM_STRIDE &&
+           (*pa - T239_HOST1X_SHIM_BASE) % T239_HOST1X_SHIM_STRIDE == 0;
+}
+
+static void gsp_syncpoint_tick(void *opaque)
+{
+    T239GpuState *s = opaque;
+    uint32_t request, completion;
+    bool busy;
+
+    if (!s->gsp_sync_request || !s->gsp_sync_completion) {
+        return;
+    }
+    timer_mod(s->gsp_sync_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + SCALE_MS);
+
+    qemu_mutex_lock(&s->queue_lock);
+    busy = s->worker_busy || !QSIMPLEQ_EMPTY(&s->queue);
+    qemu_mutex_unlock(&s->queue_lock);
+    if (busy) {
+        return;
+    }
+
+    request = t239_rd32(s->gsp_sync_request);
+    completion = t239_rd32(s->gsp_sync_completion);
+    int32_t pending = (int32_t)(request - completion);
+
+    /* Each shim release advances the destination by one. Bound the work
+     * per tick even if the guest advances its request by a large amount. */
+    for (int32_t i = 0; i < MIN(pending, 64); i++) {
+        uint32_t payload = cpu_to_le32(completion + i + 1);
+        t239_host_phys_write(s, s->gsp_sync_completion, &payload, sizeof(payload));
+    }
+}
+
+static void gsp_set_syncpoints(T239GpuState *s, const uint8_t *cmd)
+{
+    uint64_t inst = (uint64_t)(s->regs[GPU_BAR2_BLOCK / 4] & 0x0fffffff) << 12;
+    uint64_t pdb = (t239_rd32(inst + 0x200) & 0xfffff000u) |
+                   ((uint64_t)t239_rd32(inst + 0x204) << 32);
+    uint64_t request_va = ldq_le_p(cmd + 0x0c);
+    uint64_t completion_va = ldq_le_p(cmd + 0x1c);
+    uint64_t request, completion;
+
+    timer_del(s->gsp_sync_timer);
+    s->gsp_sync_request = s->gsp_sync_completion = 0;
+    if (!request_va || !completion_va) {
+        return;
+    }
+    if (!pdb ||
+        !gsp_syncpoint_address(s, pdb, request_va, false, &request) ||
+        !gsp_syncpoint_address(s, pdb, completion_va, true, &completion) ||
+        request == completion) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "t239-gpu: invalid GSP syncpoint mapping 0x%" PRIx64
+                      " -> 0x%" PRIx64 "\n", request_va, completion_va);
+        return;
+    }
+
+    s->gsp_sync_request = request;
+    s->gsp_sync_completion = completion;
+    qemu_log_mask(LOG_UNIMP,
+                  "t239-gpu: GSP syncpoint pair 0x%" PRIx64 " -> 0x%" PRIx64 "\n",
+                  request, completion);
+    timer_mod(s->gsp_sync_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + SCALE_MS);
 }
 
 static void *t239_gpu_worker(void *opaque)
@@ -1147,6 +1234,8 @@ static void t239_gpu_reset(DeviceState *dev)
         memset(s->falcon_dmem[f], 0, FALCON_DMEM_SIZE);
     }
     memset(s->gsp_emem, 0, GSP_EMEM_SIZE);
+    timer_del(s->gsp_sync_timer);
+    s->gsp_sync_request = s->gsp_sync_completion = 0;
     s->regs[PMC_BOOT_0 / 4] = PMC_BOOT_0_GA10F_A1;
     for (size_t i = 0; i < ARRAY_SIZE(t239_gpu_init); i++) {
         s->regs[t239_gpu_init[i].off / 4] = t239_gpu_init[i].val;
@@ -1186,6 +1275,7 @@ static void t239_gpu_realize(DeviceState *dev, Error **errp)
         s->falcon_dmem[f] = g_malloc0(FALCON_DMEM_SIZE);
     }
     s->gsp_emem = g_malloc0(GSP_EMEM_SIZE);
+    s->gsp_sync_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, gsp_syncpoint_tick, s);
     s->read_seen = bitmap_new(GPU_SIZE / 4);
 
     {
@@ -1364,8 +1454,8 @@ static const VMStateDescription vmstate_t239_runlist = {
 
 static const VMStateDescription vmstate_t239_gpu = {
     .name = "t239-gpu",
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 3,
+    .minimum_version_id = 2,
     .pre_save = t239_gpu_pre_save,
     .post_save = t239_gpu_post_save,
     .pre_load = t239_gpu_pre_load,
@@ -1379,9 +1469,15 @@ static const VMStateDescription vmstate_t239_gpu = {
         VMSTATE_UINT32_ARRAY(intr_leaf, T239GpuState, FUNC_INTR_LEAVES),
         VMSTATE_UINT32_ARRAY(intr_leaf_en, T239GpuState, FUNC_INTR_LEAVES),
         VMSTATE_UINT32(intr_top_en, T239GpuState),
-        VMSTATE_VBUFFER_ALLOC_UINT32(regs_blob, T239GpuState, 1, NULL, regs_blob_len),
-        VMSTATE_VBUFFER_ALLOC_UINT32(aux_blob, T239GpuState, 1, NULL, aux_blob_len),
-        VMSTATE_VBUFFER_ALLOC_UINT32(core_blob, T239GpuState, 1, NULL, core_blob_len),
+        VMSTATE_UINT32(regs_blob_len, T239GpuState),
+        VMSTATE_VBUFFER_ALLOC_UINT32(regs_blob, T239GpuState, 2, NULL, regs_blob_len),
+        VMSTATE_UINT32(aux_blob_len, T239GpuState),
+        VMSTATE_VBUFFER_ALLOC_UINT32(aux_blob, T239GpuState, 2, NULL, aux_blob_len),
+        VMSTATE_UINT32(core_blob_len, T239GpuState),
+        VMSTATE_VBUFFER_ALLOC_UINT32(core_blob, T239GpuState, 2, NULL, core_blob_len),
+        VMSTATE_UINT64_V(gsp_sync_request, T239GpuState, 3),
+        VMSTATE_UINT64_V(gsp_sync_completion, T239GpuState, 3),
+        VMSTATE_TIMER_PTR_V(gsp_sync_timer, T239GpuState, 3),
         VMSTATE_END_OF_LIST()
     },
 };

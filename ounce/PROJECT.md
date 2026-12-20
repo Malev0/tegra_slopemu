@@ -155,18 +155,19 @@ See "Building" in PLAN.md for the full commands. In short:
   the packaging.
 - A system module: `Ozone/build-ounce-module.sh <module> debug` from the
   devkitPro shell.
-- Boot: `$img = & ounce\pack-image.ps1; & ounce\run-mesosphere-virt.ps1 -Image $img -Hidden`,
-  then poll the log every few seconds. Use a visible window
-  (no `-Hidden`) only for display tests.
-- Snapshots: with the VM running, `& ounce\snapshot-save.ps1 -Path ounce\logs\boot.snap`
-  (QMP `migrate file:`; the VM is resumed afterwards). Restore with
-  `& ounce\run-mesosphere-virt.ps1 -Image $img -Incoming ounce\logs\boot.snap`
-  (`-incoming defer` + QMP `migrate-incoming`); the VM continues where it
-  was saved. A snapshot is only valid for the same QEMU binary, image and
-  command line; `T239_*` trace env vars may differ between save and load.
-  Semihosting file handles are saved as path + flags + offset and reopened on
-  restore (same working directory and files must exist). Snapshots may hold
-  guest memory (firmware-derived): never commit them.
+- Cold boot with `& ounce\run-mesosphere-virt.ps1 -ColdBoot -Hidden`.
+  The launcher waits for the Mesosphère banner. Use `-WaitFor <regex>`
+  for a later guest milestone or `-WaitFor ''` when booting paused.
+  Use `-ShowDisplay` for the SDL display.
+- With the guest running at the desired point, run `& ounce\snapshot-save.ps1`.
+  It saves to `ounce\logs\boot.snap` and resumes the source. The next
+  launcher run restores that file and waits for migration completion.
+  `-Path` on save and `-Incoming` on launch select another checkpoint.
+- Use the same build, kernel image, board settings and backing files when
+  restoring. Semihosting reopens files at the saved offset, so keep the
+  same working directory and corresponding files. The snapshot only
+  contains VM state. It does not roll back NAND or SD card data. Rebuild
+  stale checkpoints with a cold boot. Never commit a snapshot.
 
 Builds and boots take seconds to a few minutes: poll for completion in short
 intervals rather than waiting on long timeouts.

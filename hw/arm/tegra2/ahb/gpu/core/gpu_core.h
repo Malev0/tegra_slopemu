@@ -71,6 +71,10 @@ void tegra_gpu_core_set_shader_dump_dir(TegraGpuCore *core, const char *dir);
 /* Log every method call, by class. */
 void tegra_gpu_core_set_trace(TegraGpuCore *core, bool enable);
 
+/* Translate an Ampere firmware address through the caller's GPU page table. */
+bool tegra_gpu_core_translate_ga10b(TegraGpuCore *core, uint64_t pdb, uint64_t va,
+                                    bool is_write, uint64_t *pa);
+
 /* Process GPFIFO entries [get, put) of a channel. */
 void tegra_gpu_core_submit(TegraGpuCore *core, const TegraGpuChannelDesc *desc,
                            uint32_t get, uint32_t put);

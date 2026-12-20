@@ -68,6 +68,9 @@ qio_channel_file_new_path(const char *path,
 
     ioc = QIO_CHANNEL_FILE(object_new(TYPE_QIO_CHANNEL_FILE));
 
+    /* File channels carry byte streams, including on Windows. */
+    flags |= O_BINARY;
+
     if (flags & O_CREAT) {
         ioc->fd = qemu_create(path, flags & ~O_CREAT, mode, errp);
     } else {
