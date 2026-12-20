@@ -41,6 +41,7 @@
  *   0x022460/80     TOP num_pes_per_gpc / num_rop_per_gpc
  *   0x502608        GPC0 fs_gpc: available TPCs (4:0), zculls (20:16)
  *   0x500c30+4*pes  GPC0 PD pes_tpc_id_mask
+ *   0x504330        GPC0 TPC0 sm_arch: SM 8.8, 48 warps
  *   0x12006c/74/78  PRI ringmaster enum_ltc / enum_fbp / enum_gpc
  *   0x004c7c        FB hshub_prg_config: num_hshubs (2:1) = 1
  *   0x17e280        LTCS CBC_PARAM: bytes per compression tag line per slice
@@ -217,6 +218,11 @@ static const struct {
     { 0x500c30, 0x03 },         /* GPC0 PES0: TPC 0-1 */
     { 0x500c34, 0x0c },         /* GPC0 PES1: TPC 2-3 */
     { 0x500c38, 0x30 },         /* GPC0 PES2: TPC 4-5 */
+    /* GPC0 TPC0 SM_ARCH: SM version 31:20, SPA version 19:8, warp count 7:0.
+     * nvgpu copies it into the GPU characteristics; NVN only has built-in
+     * microcode for SM 8.8 (0x808) and fails device initialization on 0.
+     * Warp count 48 as on other SM 8.6/8.7 parts (provisional). */
+    { 0x504330, (0x808u << 20) | (0x808u << 8) | 48 },
     { 0x12006c, NUM_LTCS },     /* PRI ringmaster enum_ltc */
     { 0x120074, 1 },            /* PRI ringmaster enum_fbp */
     { 0x120078, NUM_GPCS },     /* PRI ringmaster enum_gpc */

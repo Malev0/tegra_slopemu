@@ -386,17 +386,43 @@ Use only trusted inputs because the emulator enables native semihosting.
   (0x78 bytes per device, name pointer first); its device lookup is
   text 0x47440 and its generic open 0x107500.
 
+### NVN device init (2026-12-20, later)
+
+- The `/dev/nvhost-prof-gpu` failure was a symptom. NVN's device init
+  core (HOME 0x2d2120) failed first, and its cleanup path (0x2bfab0 ->
+  destructor 0x2ed140) opens the profiler. The real failure was
+  0x30db30, which looks up NVN's built-in microcode by GPU architecture
+  (0x2f2260 accepts only 0x808, SM 8.8). The architecture comes from
+  nvgpu's GPU characteristics, which nvservices reads from
+  `gr_gpc0_tpc0_sm_arch` (0x504330: warp count 7:0, SPA version 19:8,
+  SM version 31:20; decode at nvservices 0x9e870). The model returned 0.
+  `t239-gpu` now resets it to SM/SPA 0x808 with 48 warps (warp count
+  provisional). GDB confirmed arch 0x808 and a successful init, with no
+  prof-gpu open.
+- nvservices' open check, for reference (text 0x487b8): after the name
+  match, the device's class mask (table entry +0x70: 1 normal, 2
+  dbg/prof/prof-ctx/prof-dev, 4 nvs, 0 ctrl) must be a subset of the
+  client's mask, and class 2 also needs the set:sys debug-mode flag
+  (bss 0x966000, read once at 0x46a00 and made read-only). Its errno
+  table maps -EBADF and -ENFILE to 0x30003. The device table is at data
+  0x22e6f8. Retail consoles do not need debug mode for HOME.
+- HOME's 0x350ac0 only builds device path strings; HOME's open() is
+  0x1f3370, dispatching by path at 0x1f3cb0.
+- GDB: HOME (0400000000001000) can be put in `no_aslr`. vi2 also loads
+  at 0x8000000 and its code is executed at the same addresses, so take
+  vi2 out of `no_aslr` while tracing HOME. QEMU's `-s` (launcher
+  `-Extra '-s'`) opens the gdbstub at boot; detach from process 2, then
+  `attach 3`.
+
 ## Next steps, in order
 
-1. Make `/dev/nvhost-prof-gpu` open for HOME. Either confirm the
-   debug-mode path (settings_debug.is_debug_mode_enabled = 1 reached AM
-   2402 earlier) is what retail consoles do, or find the device-permission
-   check in nvservices' open (break at text 0x107500 and 0x47440 with
-   nvservices in `no_aslr`, base 0x8000000) and the state it reads; retail
-   HOME must pass it. Then resolve the AM wait and verify the NVN
-   device opens. Capture the first stock display and GPU submissions.
-   Check vblank and completion handling on IRQ 226 and keep nvdrv:s,
-   vi2:v and audctl registration in the normal boot check.
+1. HOME now passes nvnDeviceInitialize and fails in what looks like
+   nvnQueueInitialize (HOME text 0x2e1d80, reached through proc-table
+   entry +1576 from 0x663fb0; the caller aborts at 0x66407c). Find the
+   failing step (channel/TSG/GPFIFO setup through nvservices) with GDB,
+   fix the GPU model, then capture the first stock display and GPU
+   submissions. Check vblank and completion handling on IRQ 226 and keep
+   nvdrv:s, vi2:v and audctl registration in the normal boot check.
 2. Historical audio diagnostics for panic 0xc9c99. The current board
    runs audio successfully with the split AGIC and private GIC. `t239-ape` runs the ADSP
    firmware that audio carries in its rodata (ARMv7 "AudioAdsp.nss"; a
