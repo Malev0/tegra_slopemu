@@ -1,0 +1,175 @@
+# Switch 2 ("Ounce") research emulator: project guide
+
+Read this first, then `PLAN.md` in this folder (current status, findings and next
+steps). This file explains what the project is, how the pieces fit, and the
+things that are not obvious from the code.
+
+## Goal and approach
+
+Run the Nintendo Switch 2 system firmware in an emulator **as close to the real
+system as possible**, for research into how the system works.
+
+- Nintendo's own system modules (the decrypted userland from the console) run
+  **unmodified** on an emulated CPU, making their real system calls and IPC.
+- Everything we don't have is **reimplemented faithfully**, Atmosphère-style:
+  the kernel (Mesosphère), the boot-package modules (sm, pm, loader, spl, fs,
+  ncm, boot, plus new Ounce-only ones such as dt, bpmpmr, clkrst), and the
+  hardware (QEMU device models of the T239 SoC).
+- Behaviour is matched to the console, not approximated. When guessing is
+  unavoidable (memory carveouts, pool sizes, partition order), mark it
+  provisional in code comments and in PLAN.md.
+- Current milestone: stock HOME menu rendering with CPU rendering. Full Ampere
+  GPU emulation is deferred; implement only the GPU behaviour the firmware
+  needs to get there.
+
+"Ounce" is the Switch 2's internal platform name (`ATMOSPHERE_BOARD_NINTENDO_OUNCE`,
+board `ounce-bee-001`, CPU Cortex-A78C). The SoC is NVIDIA T239 with an Ampere
+GPU (`ga10f`).
+
+## Workspace layout
+
+All work lives in one folder (`<workspace>`, see `local-paths.md`, which is
+not committed):
+
+| Folder | What it is |
+|---|---|
+| `tegra_slopemu_fork` | QEMU 9.1.1 fork (branch `slop`). T239 device models under `hw/arm/tegra2/`, the virt-board changes in `hw/arm/virt.c`. The `ounce/` folder holds the plan, launch scripts and tools. Fork of alula/tegra_slopemu; remote `fork` = Malev0/tegra_slopemu. |
+| `Ozone` | Atmosphère fork with Ounce support: Mesosphère kernel (qemu-virt board) and the reimplemented system modules under `stratosphere/`. Fork of alula/Ozone; remote `fork` = Malev0/Ozone. |
+| `libnx-ounce`, `libnx-ounce-stage` | libnx for Ounce, used **only** to build Ozone, via `LIBNX=`. Never `make install` it. |
+| `fsdump` | A kaiHEN homebrew app that dumped FS's memory on the real console. Built with **libounce** (homebrew for the console uses libounce, not libnx-ounce). |
+
+alula's original tegra_slopemu targeted the Switch 1 and its Switch 1 models
+(`tegrax1.c` etc.) are not relevant here.
+
+## What we have from the console (all local, never committed)
+
+| Item | Notes |
+|---|---|
+| Firmware 23.0.1, decrypted userland (`<FIRMWARE_DIR>`) | 149 folders named by program ID, each with `exefs/main` (NSO), `exefs/main.npdm`, and `romfs/` when the program has data. No kernel and **no boot-package modules** (no FS, sm, pm, loader, spl, boot, dt, bpmpmr, clkrst). |
+| NAND dump (`<NAND_DIR>`) | Raw partitions. BIS partitions are encrypted (no keys); `DeviceTreeBlob.bin` and `CalibrationBinary.bin` are usable. Assume the Switch 2 keys will never be available. |
+| `fs.elf` | Stock FS code from a third party; same build as the console's (exFAT, SDK 23.3.0). Reference for the FS reimplementation. Its RELRO pointer tables are missing. |
+| FS memory dumps | Taken with `fsdump` on the console (run 001 without heap, 002 with). |
+| ADSP DRAM dump | The audio DSP's memory; the only kernel-side image we can get. |
+| Encrypted kernel images | Present but unusable without keys. |
+
+The user has a modded Switch 2 running **kaiHEN** (ouncebrew/kaiHEN, hot-reloadable)
+and can run homebrew to gather information or dumps on request. Kernel-side
+modules cannot be dumped that way. The console's FTP server is read-only for
+us unless the user says otherwise.
+
+Program IDs on Switch 2 start with `04000000000000xx` for system modules (not
+`0100…` as on Switch 1). `ounce/inventory/` (generated, not committed, made by
+`tools/npdm_inventory.py`) maps program IDs to names, services and permissions.
+Useful ones: nvservices 0x19, nvkernel 0x4f, vi2.autogen 0x63,
+gsvm/gsv1/gsv3/gsv4 0x80/0x81/0x83/0x84, omm 0x45, HOME ("System")
+0x1000.
+
+## How a boot works
+
+1. `ounce/pack-image.ps1` packs the Mesosphère kernel loader + kernel with the
+   initial processes (KIPs): sm, pm, loader, spl, fs, ncm, dt_ounce,
+   bpmpmr_ounce, boot_ounce (clkrst is served from bpmpmr_ounce). It prints
+   the image path.
+2. `ounce/run-mesosphere-virt.ps1 -Image <img>` starts QEMU `virt` with
+   `t239-memmap=on` (DRAM at 0x80000000, kernel at 0x84000000, MMIO below
+   2 GiB logged as unimplemented unless modelled), GICv2 with 704 IRQs, 4 main
+   CPUs plus 4 ADSP Cortex-A9 cores, `-m 4G`, `cntfrq=31250000`, QMP on
+   tcp:127.0.0.1:4444. It closes the previous QEMU first. Its log goes to
+   `ounce/logs/mesosphere-virt.log` (**UTF-16**; convert with
+   `iconv -f UTF-16LE -t UTF-8`).
+3. QEMU semihosting gives the guest host file access. `ounce/ounce-hostfs.cfg`
+   has three lines: firmware directory, SD card directory (`ounce/sdcard`),
+   NAND image (`ounce/nand/nand.img`, made by `tools/mknand`). Semihosting
+   cannot list directories, so `pack-image.ps1` writes `.dirlist` files
+   (`tools/mkdirlist.py`).
+4. Our FS serves the firmware's programs as content, the NAND image's FAT
+   partitions (PRODINFOF, SAFE, SYSTEM, USER; layout follows Switch 1 and is
+   provisional), the device tree as BIS partition 35 (copy `DeviceTreeBlob.bin`
+   to `ounce/dtb/`), and RomFS images from `ounce/romfs/<programid>.romfs`
+   (built by `tools/build-data-romfs.ps1`).
+5. boot_ounce launches boot2, which launches the stock system modules from the
+   firmware (about 75 processes today), including HOME.
+
+Debug-only boot variants: `pack-image.ps1 -Boot fatal_log` (logs fatal
+reports) and `-Boot thread_dump` (dumps every thread's call stack and handle
+table 75 s into the boot, useful for deadlocks).
+
+## Switch 2 differences that matter
+
+- **IPC**: Switch 2 uses TIPC-style raw commands for many services (for
+  example nvkernel) alongside CMIF. sm accepts both the old and the Ounce wire
+  layouts and keeps Ounce and NX registrations separate.
+- **Timer**: CNTFRQ is 31.25 MHz. Timeouts are wrong if this is not set.
+- **PAuth and BTI**: the firmware uses pointer authentication and BTI. EL2
+  must enable PAuth for EL0/EL1 (HCR_EL2.API/APK), and BRAA/BRAB must work on
+  BTI-guarded pages.
+- **New SVCs and attributes**: SVC 0x80 is SetGpuMemoryAttribute.
+  MemoryAttribute bit 5 is GpuSharable and bit 6 GpuShared.
+- **New services** that live in the boot package and must be reimplemented:
+  `dt` (device tree), `bpmpmr` (BPMP mailbox), `clkrst` (clocks and resets).
+  See "Bring-up reference" in PLAN.md and
+  [SwitchBrew](https://switchbrew.org/wiki/Main_Page) (Switch 2 pages).
+- **GPU stack**: nvservices hosts nvdrv (registers nvdrv:s/:t/:v and
+  nvdrvdbg only). Applets such as HOME receive their nvdrv session from gsv3,
+  not from sm. NVN in each applet opens `/dev/nvhost-*` devices through it.
+  nvkernel and the gsv* services sit between the applets and the GPU.
+  vi2 drives the display through an NVKMS/RM port.
+- **Audio**: audio loads the ADSP firmware it carries in its rodata onto
+  four emulated Cortex-A9 cores (`hw/arm/tegra2/t239_ape`).
+- **Memory pools**: the qemu-virt board's pool split (application 768 MiB,
+  applet 1536 MiB) is a guess sized to let HOME and Overlay start.
+
+## Reverse-engineering workflow
+
+- `tools/nso_text.py <nso> <prefix>` decompresses an NSO into `.text`,
+  `.rodata`, `.data` with their load offsets. Disassemble with
+  `aarch64-none-elf-objdump -D -b binary -m aarch64` (devkitA64).
+- For fixed load addresses, list the program ID in
+  `ounce/sdcard/atmosphere/config/no_aslr/` (one empty file per program).
+  Such programs load at 0x8000000.
+- GDB: QEMU's gdbstub on 127.0.0.1:1234. The gdbstub keeps CPU clusters
+  separate: use `target extended-remote`, then `attach 3` for the main CPUs
+  (process 2 is the ADSP).
+- The debug kernel logs: every SM registration and open (`[sm]`), user
+  exceptions with a call-stack walk, failing memory-state checks, and IPC
+  traffic for the client/server pairs in `TracedPairs`
+  (`libmesosphere/source/kern_k_server_session.cpp`). The IPC trace also
+  prints the first bytes of a request's send buffer, such as the device path
+  of an nvdrv Open.
+- `-Debug "guest_errors,unimp"` makes QEMU log every unmodelled register
+  access with the accessing CPU, which is how missing hardware shows up.
+- Result codes: module = value & 0x1ff, description = (value >> 9) & 0x1fff.
+  Common ones: 0x25a0b HIPC session closed (often an unknown command),
+  0x1003 os OutOfMemory, 0xd401 invalid memory state, 0x10801 out of memory
+  (kernel). NvError 0x30003 is FileOperationFailed.
+
+## Building and running
+
+See "Building" in PLAN.md for the full commands. In short:
+
+- QEMU: MSYS2 UCRT64, `ninja qemu-system-aarch64.exe` in `build/`. Close
+  QEMU first; the executable is locked while it runs.
+- Kernel: devkitPro MSYS2, `make -j8 qemu_virt_a57_debug` in
+  `Ozone/mesosphere`. Exit code 2 is expected (the packaging step needs
+  Windows Python); check that `kernel.bin` is fresh. `pack-image.ps1` does
+  the packaging.
+- A system module: `Ozone/build-ounce-module.sh <module> debug` from the
+  devkitPro shell.
+- Boot: `$img = & ounce\pack-image.ps1; & ounce\run-mesosphere-virt.ps1 -Image $img -Hidden`,
+  then poll the log every few seconds. Use a visible window
+  (no `-Hidden`) only for display tests.
+
+Builds and boots take seconds to a few minutes: poll for completion in short
+intervals rather than waiting on long timeouts.
+
+## Working rules
+
+- Commit as `Malev` with no AI attribution or co-author lines.
+- Commit only explicit file lists. Many files in the QEMU repo show as
+  modified because of line endings; never `git add -A`.
+- Never commit firmware-derived data (inventory, dumps, fs.elf, DTB,
+  calibration data, RomFS images, the ADSP dump, SD card contents),
+  personal paths, or build logs (`*-build.log`, `*.rc`, `kip-*.log`).
+- Commit locally; push to the `fork` remotes only when asked.
+- Before starting QEMU, close the one you started before (the launcher does
+  this). Stop only processes you started.

@@ -246,6 +246,8 @@ struct T239NvDisplayState {
     uint32_t supervisor_heads[T239_NUM_HEADS];
     AddressSpace *supervisor_as;
     uint32_t supervisor_update;
+    uint32_t supervisor_notifier_handle;
+    uint32_t supervisor_notifier_ctl;
     unsigned supervisor_logs;
 };
 
@@ -442,7 +444,9 @@ static void update_frame_period(T239NvDisplayState *s)
     }
 }
 
-static void core_update_finish(T239NvDisplayState *s, AddressSpace *as, uint32_t data);
+static void core_update_finish(T239NvDisplayState *s, AddressSpace *as,
+                               uint32_t data, uint32_t notifier_handle,
+                               uint32_t ctl);
 
 /* Heads an UPDATE reconfigures: compare assembly and armed core state. */
 static void supervisor_heads(T239NvDisplayState *s, uint32_t *heads, bool *any)
@@ -513,7 +517,8 @@ static void supervisor_restart(T239NvDisplayState *s)
     for (unsigned h = 0; h < T239_NUM_HEADS; h++) {
         s->regs[FE_SUPERVISOR_HEAD(h) / 4] = 0;
     }
-    core_update_finish(s, s->supervisor_as, s->supervisor_update);
+    core_update_finish(s, s->supervisor_as, s->supervisor_update,
+                       s->supervisor_notifier_handle, s->supervisor_notifier_ctl);
 }
 
 /*
@@ -536,16 +541,21 @@ static void core_update(T239NvDisplayState *s, AddressSpace *as, uint32_t data)
         }
         s->supervisor_as = as;
         s->supervisor_update = data;
+        /* Supervisor work may submit other updates with their own notifiers. */
+        s->supervisor_notifier_handle = s->core_notifier_handle;
+        s->supervisor_notifier_ctl = s->core_notifier_ctl;
         s->supervisor_stage = 1;
         supervisor_raise(s);
         return;
     }
-    core_update_finish(s, as, data);
+    core_update_finish(s, as, data, s->core_notifier_handle,
+                       s->core_notifier_ctl);
 }
 
-static void core_update_finish(T239NvDisplayState *s, AddressSpace *as, uint32_t data)
+static void core_update_finish(T239NvDisplayState *s, AddressSpace *as,
+                               uint32_t data, uint32_t notifier_handle,
+                               uint32_t ctl)
 {
-    uint32_t ctl = s->core_notifier_ctl;
     uint64_t base, limit, addr;
     uint32_t v = cpu_to_le32(NV_DISP_NOTIFIER_STATUS_FINISHED);
     bool changed = s->viewport != s->pending_viewport;
@@ -564,7 +574,7 @@ static void core_update_finish(T239NvDisplayState *s, AddressSpace *as, uint32_t
     }
 
     if (!(ctl & NOTIFIER_CONTROL_NOTIFY) ||
-        !resolve_ctxdma(s, as, s->core_notifier_handle, 0, &base, &limit, NULL)) {
+        !resolve_ctxdma(s, as, notifier_handle, 0, &base, &limit, NULL)) {
         return;
     }
     addr = base + NOTIFIER_CONTROL_OFFSET(ctl) * NV_DISP_NOTIFIER_SIZEOF;

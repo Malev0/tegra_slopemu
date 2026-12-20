@@ -84,6 +84,7 @@ def run_display_test(repo, qemu, out):
                 handle = 0x1234
                 overlay_handle = 0x2234
                 notify_handle = 0x2235
+                core_notify_handle = 0x2236
                 notify = image + 0x5000
 
                 def wr(off, value):
@@ -108,6 +109,7 @@ def run_display_test(repo, qemu, out):
                 put(phys + inst, struct.pack("<II", handle, (1 << 25) | (0x200 << 14)))
                 put(phys + inst + 8, struct.pack("<II", overlay_handle, (2 << 25) | (0x204 << 14)))
                 put(phys + inst + 16, struct.pack("<II", notify_handle, (2 << 25) | (0x208 << 14)))
+                put(phys + inst + 24, struct.pack("<II", core_notify_handle, 0x208 << 14))
                 image_ctx = struct.pack("<IIIII", 3, image >> 8, 0, (image + 0x4fff) >> 8, 0)
                 put(phys + inst + 0x2000, image_ctx)
                 put(phys + inst + 0x2040, image_ctx)
@@ -144,9 +146,46 @@ def run_display_test(repo, qemu, out):
                 def position(x, y):
                     return (x & 0xffff) | ((y & 0xffff) << 16)
 
+                # Route the display interrupt through the T239 machine's GIC.
+                qt("writel 0x0800011c 4")
+                qt("writel 0x08000000 1")
+
+                def read_reg(off):
+                    return int(qt(f"readl {mmio + off:#x}"), 16)
+
+                def assert_display_irq(asserted):
+                    pending = int(qt("readl 0x0800021c"), 16)
+                    assert bool(pending & 4) == asserted, hex(pending)
+
+                def finish_modeset(expect_clock=False):
+                    for stage in (1, 2, 4):
+                        assert read_reg(0x1860) == stage
+                        assert read_reg(0x1c30) == stage
+                        heads = read_reg(0x7ac)
+                        assert heads & 0x1000, hex(heads)
+                        assert bool(heads & 0x10000) == expect_clock, hex(heads)
+                        assert_display_irq(True)
+                        wr(0x1860, stage)
+                        assert_display_irq(False)
+                        wr(0x7ac, 0)
+                        wr(0x7a8, 1 << 31)
+                    assert read_reg(0x1860) == 0
+
+                wr(0x1cf0, 7)
+                wr(0x1db0, 7)
+
                 put(phys + image, struct.pack("<I", 0x000000ff) * (32 * 24))
                 put(phys + image + 0x1000, struct.pack("<I", 0x80ff0000) * (16 * 12))
-                submit("core", (0x204c, 24 << 16 | 32), (0x200, 0))
+                submit("core", (0x208, core_notify_handle), (0x20c, 0x1060),
+                       (0x204c, 24 << 16 | 32), (0x200, 0))
+                # RM can send another core update while the modeset is pending.
+                submit("core", (0x20c, 0x1070), (0x200, 0))
+                finished = struct.pack("<I", 2 << 30)
+                assert get(phys + notify + 0x60, 4) == bytes(4)
+                assert get(phys + notify + 0x70, 4) == finished
+                finish_modeset()
+                assert get(phys + notify + 0x60, 4) == finished
+                submit("core", (0x20c, 0))
                 submit("base", (0x224, 24 << 16 | 32), (0x22c, 0xe6), (0x230, 2),
                        (0x240, handle), (0x260, 0), (0x2ec, 200 << 4), (0x200, 0))
                 check("nvdisplay-multi-base", frame())
@@ -194,18 +233,8 @@ def run_display_test(repo, qemu, out):
                 submit("overlay", (0x240, 0), (0x200, 0))
                 check("nvdisplay-multi-disable", frame())
 
-                # Route the display interrupt through the T239 machine's GIC.
-                qt("writel 0x0800011c 4")
-                qt("writel 0x08000000 1")
-
-                def read_reg(off):
-                    return int(qt(f"readl {mmio + off:#x}"), 16)
-
-                def assert_display_irq(asserted):
-                    pending = int(qt("readl 0x0800021c"), 16)
-                    assert bool(pending & 4) == asserted, hex(pending)
-
                 submit("core", (0x200c, 76800), (0x2064, 24 << 16 | 32), (0x200, 0))
+                finish_modeset(expect_clock=True)
                 qmp("cont")
                 qt("clock_step 9999999")
                 assert read_reg(0x1800) == 0
@@ -228,8 +257,9 @@ def run_display_test(repo, qemu, out):
                 assert read_reg(0x1ec0) == 1
                 assert_display_irq(True)
 
-                submit("core", (0x200c, 0), (0x200, 0))
                 wr(0x1800, 4)
+                submit("core", (0x200c, 0), (0x200, 0))
+                finish_modeset(expect_clock=True)
                 qt("clock_step 100000000")
                 assert read_reg(0x1800) == 0
                 assert_display_irq(False)
@@ -247,7 +277,7 @@ def run_display_test(repo, qemu, out):
                 wr(0x1858, 2)
                 assert read_reg(0x1ec0) == 0
                 assert_display_irq(False)
-                print("Display vblank and window awaken events reached GIC IRQ 226 and acknowledged cleanly.")
+                print("Display modeset, vblank, and window awaken events reached GIC IRQ 226 and acknowledged cleanly.")
                 print("T239 NVDisplay passed two-window composition, channel interlock,")
                 print("ownership, clipping, and DMA notification checks.")
                 qmp("quit")

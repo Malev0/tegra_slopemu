@@ -11,8 +11,10 @@ Bring up the stock HOME menu using CPU rendering. Defer full Ampere GPU
 emulation, game rendering and GPU performance work until the menu is
 interactive and System Settings can be opened and closed reliably.
 Keep the memory mappings, synchronization and graphics commands needed
-by the firmware in scope. Audio now registers audctl. vi2's NVKMS
-modeset fails; see "Session 2026-12-19" below.
+by the firmware in scope. Audio registers audctl and vi2 completes its
+initial NVKMS modeset. Stock HOME and Overlay start and reach NVN
+initialization, which fails on `/dev/nvhost-prof-gpu` (see "HOME startup").
+Read `ounce/PROJECT.md` first if you are new to the project.
 
 ## Pieces and where they live
 
@@ -322,13 +324,81 @@ Use only trusted inputs because the emulator enables native semihosting.
   T239_APE_SAMPLE, T239_TRACE_CODEC, T239_TRACE_HDA,
   QEMU_ARM_TRACE_SVC_CLUSTER. `-d unimp` lines now name the accessing CPU.
 
+## HOME startup (2026-12-20)
+
+- Commit 98c9f5a6cd adds display supervisor interrupts, armed display
+  state and the bootloader's panel mode. It also fixes BRAA and BRAB on
+  BTI-guarded pages. The display regression now services all three
+  supervisor stages before checking DMA and composition.
+- The normal boot opens /dev/nvhost-ctrl-gpu and /dev/nvhost-as-gpu.
+  HOME requests /dev/nvhost-prof-gpu and gets 0x30003. GDB verified the
+  request. The nvservices open checks include the caller's device
+  permissions and the debug-mode flag read from set:sys.
+- An isolated boot enabled the guest's documented
+  settings_debug.is_debug_mode_enabled setting. set:sys returned 1 to
+  nvservices. This run reaches an earlier wait in AM command 2402.
+  Continue with the live AM handler trace before making a permanent
+  configuration change.
+- Loader's 64 pinned-process slots returned 0xe09 during concurrent
+  Overlay and crash-reporter launches. Ounce now uses 96 slots to match
+  PM. PM divides the processes across two wait sets and removes each
+  process from its set on exit. In the follow-up run, creport launched
+  and exited and PM continued handling process events.
+
+- omm's touchscreen check: hid:sys 1362 reads panel state through the
+  NT36683 touch controller's mailbox (SPI 0x03230000 CS0). hid writes
+  0x26c28 = 0, host command 0x73 at 0x25150, the reply length at 0x26c2a
+  and parameters from 0x26c2b, then 0x26c28 = 1. It polls 0x26c29 for 2,
+  reads the reply at 0x26c3f and sets 0x26c28 = 2. Parameters
+  `00 0a 00 de b0 3f` (reply length 3) are the panel-state request; omm
+  needs bits 0x98 in byte 0. `hw/arm/tegra2/t239_spi/nt36683.c` answers
+  it. Without this omm panicked with 0xffaca.
+- FS: fsp-srv 200 OpenDataStorageByCurrentProcess, 210
+  OpenDataStorageByCurrentProcessForBatchRead and 211
+  OpenDataStorageByProgramIdForBatchRead ([23.0.0+]) are implemented, as
+  is IStorageForBatchRead 10 BatchRead (up to seven output buffers, one
+  input buffer of s64 offsets). The program's RomFS is served from its
+  data content. HOME panicked with 0x25a0b (session closed on an unknown
+  command) before this. 212 and 213 are still missing.
+- Kernel: HOME marks a heap buffer GpuSharable with svc 0x80
+  (SetGpuMemoryAttribute), the GPU mapping adds GpuShared, then HOME calls
+  SetMemoryAttribute(mask Uncached). Both GPU attribute bits (0x20, 0x40)
+  are now ignored by SetMemoryAttribute's state check; it returned 0xd401
+  before. A debug build logs each block when that check fails.
+- Pools (qemu-virt): application 768 MiB, applet 1536 MiB. HOME needs a
+  328 MiB allocation (it retried os OutOfMemory 0x1003 for 30 s) and
+  Overlay's SetHeapSize(0x9a00000) failed with 0x10801 on a 512 MiB
+  applet pool. The console's real split is unknown.
+- HOME and Overlay now both run until NVN device init fails; each then
+  takes a data abort reading +0xe0 from a null global (HOME text+0x941c24,
+  global at bss 0x1250438, stored at 0x26f804 only on success).
+  NVN init path in HOME: 0x26f400 resolves nvnDeviceInitialize through
+  the bootstrap at 0x2d33c0, then opens the GPU device set at 0x350ac0.
+  That function opens ctrl, as, dbg, prof, prof-ctx, prof-dev and tsg
+  only when its flag argument bit 0 is set; HOME's caller (0x344e90)
+  passes 1. HOME gets its nvdrv session from gsv3 command 0x589, not from
+  sm; nvservices registers only nvdrvdbg, nvdrv:v, nvdrv:s and nvdrv:t.
+  The debug kernel's IPC trace now prints the first bytes of a request's
+  send buffer, which showed the opens:
+  `/dev/nvhost-ctrl-gpu` fd ok, `/dev/nvhost-as-gpu` fd ok,
+  `/dev/nvhost-prof-gpu` fd -1 with NvError 0x30003, decided inside
+  nvservices with no IPC. nvservices' device table is at data 0x22e6f8
+  (0x78 bytes per device, name pointer first); its device lookup is
+  text 0x47440 and its generic open 0x107500.
+
 ## Next steps, in order
 
-1. Capture the first stock display submissions. Verify their vblank
-   and completion interrupt handling on IRQ 226, then implement any
-   required presentation scheduling, semaphore and pixel format behavior.
-   Keep nvdrv:s and vi2:v registration in the normal boot check.
-2. Audio 0xc9c99, ADSP now running (2026-12-19). `t239-ape` runs the ADSP
+1. Make `/dev/nvhost-prof-gpu` open for HOME. Either confirm the
+   debug-mode path (settings_debug.is_debug_mode_enabled = 1 reached AM
+   2402 earlier) is what retail consoles do, or find the device-permission
+   check in nvservices' open (break at text 0x107500 and 0x47440 with
+   nvservices in `no_aslr`, base 0x8000000) and the state it reads; retail
+   HOME must pass it. Then resolve the AM wait and verify the NVN
+   device opens. Capture the first stock display and GPU submissions.
+   Check vblank and completion handling on IRQ 226 and keep nvdrv:s,
+   vi2:v and audctl registration in the normal boot check.
+2. Historical audio diagnostics for panic 0xc9c99. The current board
+   runs audio successfully with the split AGIC and private GIC. `t239-ape` runs the ADSP
    firmware that audio carries in its rodata (ARMv7 "AudioAdsp.nss"; a
    ADSP DRAM dump matches its code) on emulated Cortex-A9 cores:
    - Start-up: audio writes the EVP vectors (0x0a740700, reset -> 0xd06cb000),

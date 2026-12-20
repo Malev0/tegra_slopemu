@@ -1,7 +1,7 @@
-"""Write the decompressed .text (and .rodata) of an NSO, for disassembly.
+"""Write the decompressed .text, .rodata and .data of an NSO, for disassembly.
 
 usage: python -I nso_text.py <main> <out prefix>
-Writes <prefix>.text and <prefix>.rodata, and prints their load offsets.
+Writes <prefix>.text, .rodata and .data, and prints their load offsets.
 """
 import struct, sys
 import lz4.block
@@ -16,8 +16,7 @@ def main():
         file_off, mem_off, size = struct.unpack_from('<3I', d, 0x10 + i * 0x10)
         raw = d[file_off:file_off + comp_sizes[i]]
         seg = lz4.block.decompress(raw, uncompressed_size=size) if flags & (1 << i) else raw[:size]
-        if name != 'data':
-            open(f'{prefix}.{name}', 'wb').write(seg)
+        open(f'{prefix}.{name}', 'wb').write(seg)
         print(f'{name}: mem 0x{mem_off:x} size 0x{size:x}')
 
 if __name__ == '__main__':

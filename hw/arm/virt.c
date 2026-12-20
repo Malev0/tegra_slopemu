@@ -2436,11 +2436,11 @@ static void create_t239_pcie(VirtMachineState *vms)
 static void create_t239_spi(VirtMachineState *vms)
 {
     static const struct { hwaddr base; int spi; } controllers[] = {
-        { 0x03210000, 0x24 },
+        { 0x03210000, 0x24 },   /* IG2200 */
         { 0x0c260000, 0x25 },   /* sixaxis sensor */
         { 0x03230000, 0x26 },   /* touch panel (Novatek NT36683) */
         { 0x0c270000, 0x3f },
-        { 0x0c280000, 0x40 },   /* IG2200 */
+        { 0x0c280000, 0x40 },
     };
     int i;
 
@@ -2451,6 +2451,11 @@ static void create_t239_spi(VirtMachineState *vms)
             SSIBus *bus = (SSIBus *)qdev_get_child_bus(dev, "spi");
             DeviceState *imu = ssi_create_peripheral(bus, "icm426xx");
             qdev_connect_gpio_out_named(dev, "cs", 0, qdev_get_gpio_in_named(imu, SSI_GPIO_CS, 0));
+        }
+        if (controllers[i].base == 0x03230000) {
+            SSIBus *bus = (SSIBus *)qdev_get_child_bus(dev, "spi");
+            DeviceState *ts = ssi_create_peripheral(bus, "nt36683");
+            qdev_connect_gpio_out_named(dev, "cs", 0, qdev_get_gpio_in_named(ts, SSI_GPIO_CS, 0));
         }
     }
 }

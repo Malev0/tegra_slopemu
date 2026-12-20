@@ -152,6 +152,7 @@ static void t239_spi_transfer(T239SpiState *s)
     unsigned per_word = packed ? 32 / bits : 1;
     uint32_t word_mask = bits >= 32 ? 0xffffffffu : (1u << bits) - 1;
     uint32_t tx_word = 0, rx_word = 0;
+    uint32_t sent[8];
     unsigned i;
 
     if (s->dma_ctl & DMA_CTL_DMA) {
@@ -172,6 +173,9 @@ static void t239_spi_transfer(T239SpiState *s)
             }
             out = (tx_word >> (lane * bits)) & word_mask;
         }
+        if (i < ARRAY_SIZE(sent)) {
+            sent[i] = out;
+        }
         in = t239_spi_shift_word(s, out, bits) & word_mask;
         if (cmd & CMD1_RX_EN) {
             rx_word |= in << (lane * bits);
@@ -184,6 +188,22 @@ static void t239_spi_transfer(T239SpiState *s)
 
     if (!(cmd & CMD1_CS_SW_HW)) {
         t239_spi_set_cs(s, cs, false);
+    }
+
+    if (QTAILQ_EMPTY(&BUS(s->bus)->children)) {
+        /* No peripheral model yet: show what the driver sends. */
+        qemu_log_mask(LOG_UNIMP, "t239-spi@%" HWADDR_PRIx ": cs%u %u x %u-bit%s%s%s%s"
+                      " cmd1 0x%08x, nothing attached\n", s->mmio.addr, cs, blocks,
+                      bits, packed ? " packed" : "", (cmd & CMD1_TX_EN) ? " tx" : "",
+                      (cmd & CMD1_RX_EN) ? " rx" : "",
+                      (s->dma_ctl & DMA_CTL_DMA) ? " dma" : "", cmd);
+        if (cmd & CMD1_TX_EN) {
+            qemu_log_mask(LOG_UNIMP, "t239-spi@%" HWADDR_PRIx ":   tx", s->mmio.addr);
+            for (i = 0; i < MIN(blocks, ARRAY_SIZE(sent)); i++) {
+                qemu_log_mask(LOG_UNIMP, " %0*x", (bits + 3) / 4, sent[i]);
+            }
+            qemu_log_mask(LOG_UNIMP, "%s\n", blocks > ARRAY_SIZE(sent) ? " ..." : "");
+        }
     }
 
     s->command1 &= ~CMD1_PIO;
