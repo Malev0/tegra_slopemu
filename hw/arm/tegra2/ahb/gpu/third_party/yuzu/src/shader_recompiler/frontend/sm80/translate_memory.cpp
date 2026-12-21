@@ -78,6 +78,10 @@ int WordCount(int mem_type) {
 } // Anonymous namespace
 
 void Visitor::S2R() {
+    if (const int sr{inst.Field(72, 8)}; sr >= 46 && sr < 54) {
+        // Shared and local memory windows: LD could then reach those memories
+        Unsupported("memory window register");
+    }
     const IR::U32 value{ReadSpecialRegister(ir, inst.Field(72, 8))};
     if (op == Op::S2UR) {
         SetUR(inst.Field(16, 6), value);
@@ -315,7 +319,10 @@ IR::U64 Visitor::GlobalAddress64(int uniform_start, int wide_bit, bool has_unifo
     // Built as PackUint2x32(lo, hi) plus an immediate, the form the global memory to storage
     // buffer pass tracks back to the constant buffer holding the base address
     const int ra{inst.SrcA()};
-    const int ur{has_uniform ? inst.Field(uniform_start, 6) : URZ};
+    // In the 0x98x forms, bit 76 makes the uniform register a memory descriptor instead of an
+    // address offset (NVDisasm prints no offset then)
+    const bool is_descriptor{(inst.Opcode() & 0xff0) == 0x980 && inst.Bit(76)};
+    const int ur{has_uniform && !is_descriptor ? inst.Field(uniform_start, 6) : URZ};
     const s32 offset{Imm24(inst)};
     if (ra == RZ && ur == URZ) {
         return ir.Imm64(static_cast<s64>(offset));
@@ -346,7 +353,12 @@ IR::U64 Visitor::GlobalAddress64(int uniform_start, int wide_bit, bool has_unifo
     return address;
 }
 
+/// Also LD, the generic load. Shared and local memory are only reachable through it with
+/// addresses based on the window special registers, which S2R rejects, so it is global here.
 void Visitor::LDG() {
+    if (inst.Opcode() == 0x980 && inst.Field(90, 2) != 3) {
+        Unsupported("32-bit generic address");
+    }
     const int mem_type{inst.Field(73, 3)};
     if (mem_type > 6) {
         Unsupported("size");
@@ -571,8 +583,10 @@ void Visitor::ATOMG() {
 /// Global reduction without a result: uniform register at 64 if bit 91 is set (then the 64-bit
 /// flag of the register is 90), operation at 87-89, type at 73-75
 void Visitor::RED() {
-    const bool has_uniform{inst.Bit(91)};
-    const IR::U64 address{GlobalAddress64(64, has_uniform ? 90 : 72, has_uniform)};
+    // The uniform register of 0x98e is always a memory descriptor
+    const bool has_uniform{inst.Bit(91) && inst.Opcode() != 0x98e};
+    const int wide_bit{inst.Bit(91) ? 90 : 72};
+    const IR::U64 address{GlobalAddress64(64, wide_bit, has_uniform)};
     if (!GlobalAtomic(ir, inst.Field(87, 3), inst.Field(73, 3), address, R(inst.SrcB()))) {
         Unsupported("operation or type");
     }

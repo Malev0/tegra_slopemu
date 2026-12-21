@@ -88,9 +88,46 @@ void VerifyCopyAndMatrixIR() {
     assert(read_copy_blocks == 1 && zero_copy_blocks == 1);
     assert(shared_half_reads == 2 && fmas == 64 && barriers == 1);
 }
+
+// The uniform register of a global access is an address offset, unless bit 76 makes it a memory
+// descriptor.
+void VerifyGlobalAddresses() {
+    constexpr u64 registers = (80ULL << 16) | (70ULL << 24) | (12ULL << 32);
+    constexpr u64 descriptor = 0xc101d0c;
+    constexpr u64 offset = 0xc100d0c;
+    const auto count = [](IR::Opcode access, u64 opcode, u64 high) {
+        const std::array<u64, 4> words{registers | opcode, high, 0x794d, 0x03800000};
+        ComputeEnvironment env(words);
+        ObjectPool<IR::Inst> inst_pool;
+        ObjectPool<IR::Block> block_pool;
+        ObjectPool<Maxwell::Flow::Block> flow_pool;
+        Maxwell::Flow::CFG cfg{env, flow_pool, Sm80::IndexToLocation(0)};
+        const IR::AbstractSyntaxList ast{Maxwell::BuildASL(inst_pool, block_pool, env, cfg, {})};
+        size_t accesses = 0;
+        size_t adds = 0;
+        for (const auto& node : ast) {
+            if (node.type != IR::AbstractSyntaxNode::Type::Block) {
+                continue;
+            }
+            for (const IR::Inst& inst : *node.data.block) {
+                accesses += inst.GetOpcode() == access;
+                adds += inst.GetOpcode() == IR::Opcode::IAdd32;
+            }
+        }
+        assert(accesses == 1);
+        return adds;
+    };
+    for (const u64 opcode : {0x7980, 0x7981}) { // LD.E.128, LDG.E.128
+        assert(count(IR::Opcode::LoadGlobal128, opcode, descriptor) == 0);
+        assert(count(IR::Opcode::LoadGlobal128, opcode, offset) != 0);
+    }
+    assert(count(IR::Opcode::WriteGlobal128, 0x7986, descriptor) == 0); // STG.E.128
+    assert(count(IR::Opcode::WriteGlobal128, 0x7986, offset) != 0);
+}
 } // namespace
 
 int main() {
     VerifyCopyAndMatrixIR();
-    std::puts("SM80 copy branches, matrix load and multiply, and cache barrier passed");
+    VerifyGlobalAddresses();
+    std::puts("SM80 copy branches, matrix load and multiply, cache barrier and global addresses passed");
 }
