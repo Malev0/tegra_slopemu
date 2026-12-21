@@ -17,7 +17,8 @@
  *   0x10b388  PMU and GSP RISC-V cpuctl (GSP at 0x111388): starting a
  *             core does not run its boot ROM or NVIDIA's signed firmware;
  *             the boot ROM result (br_retcode, +0x65c) reads PASS at once.
- *             The GSP is started through its falcon cpuctl (0x110100).
+ *             Stand-ins speak the firmware's message protocols instead.
+ *             The GSP runs the ACR first, then the runlist scheduler.
  *   0x409xxx  FECS (graphics context-switch falcon): its microcode is not
  *             run. Starting the CPU (cpuctl 0x409100 or its alias 0x409130,
  *             STARTCPU bit 1) posts "init complete" (1) in mailbox 0, and
@@ -133,6 +134,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(T239GpuState, T239_GPU)
 #define GSP_CMDQ_SIZE         0x1000
 #define GSP_MSGQ_OFF          0x1000
 #define GSP_MSGQ_SIZE         0x1000
+#define GSP_MAILBOX0          0x110040
 #define GSP_IRQSSET           0x110000
 #define GSP_IRQSCLR           0x110004
 #define GSP_IRQSTAT           0x110008
@@ -166,6 +168,44 @@ OBJECT_DECLARE_SIMPLE_TYPE(T239GpuState, T239_GPU)
 #define FUNC_INTR_LEAVES      8
 #define FUNC_INTR_SUBTREES    4
 #define GSP_INTR_VECTOR       0x9b
+#define PMU_INTR_VECTOR       0x98
+
+/*
+ * PMU (high-level). nvservices starts NVIDIA's signed PMU RTOS on the RISC-V
+ * core; a stand-in answers its message protocol, nvgpu's "FB queue" flavour.
+ * The mailboxes hold the physical address of an "NVRM" argument block (low
+ * word in mailbox 0), which names the super surface by GPU address and the
+ * PMU's instance block in the format of pwr_pmu_new_instblk. The surface has
+ * two command queues of 16 0x800-byte elements and a message queue of 16
+ * 0x40-byte ones; heads and tails are element indices in PMU registers.
+ */
+#define PMU_IRQSSET           0x10a000
+#define PMU_IRQSCLR           0x10a004
+#define PMU_IRQSTAT           0x10a008
+#define PMU_IRQ_SWGEN0        0x40
+#define PMU_IRQ_SWGEN1        0x80
+#define PMU_MAILBOX0          0x10a040
+#define PMU_MSGQ_HEAD         0x10a4c8
+#define PMU_MSGQ_TAIL         0x10a4cc
+#define PMU_QUEUE_HEAD(i)     (0x10a800 + (i) * 4)
+#define PMU_QUEUE_TAIL(i)     (0x10a820 + (i) * 4)
+#define PMU_RISCV_IRQMASK     0x10b528
+#define PMU_RISCV_IRQDEST     0x10b52c
+#define PMU_ARGS_MAGIC        0x4e56524d    /* "NVRM" */
+#define PMU_ARGS_SURFACE_VA   0xa4
+#define PMU_ARGS_INSTBLK      0xb4
+#define PMU_CMD_QUEUES        2
+#define PMU_QUEUE_ELEMENTS    16
+#define PMU_CMDQ_OFF(i)       (0x200 + (i) * 0x8000)
+#define PMU_CMDQ_ELEMENT      0x800
+#define PMU_MSGQ_OFF          0x10200
+#define PMU_MSGQ_ELEMENT      0x40
+#define PMU_UNIT_INIT         0x01
+#define PMU_UNIT_PG           0x03        /* power gating */
+#define PMU_PG_RPC_DISALLOW   0x05
+#define PMU_FLAGS_RPC_EVENT   0x08
+#define PMU_DMEM_SW_OFF       0x4000      /* provisional */
+#define PMU_DMEM_SW_SIZE      0x4000      /* provisional */
 
 #define GSP_UNIT_REWIND       0x00
 #define GSP_UNIT_INIT         0x02
@@ -176,6 +216,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(T239GpuState, T239_GPU)
 #define GSP_FLAGS_STATUS      0x01
 #define PRISCV_CPUCTL         0x388
 #define PRISCV_CPUCTL_START   0x1
+#define PRISCV_CPUCTL_HALTED  0x10
 #define PRISCV_BR_RETCODE     0x65c
 #define PRISCV_BR_PASS        0x3
 #define FECS_CPUCTL           0x409100
@@ -253,8 +294,20 @@ static const struct {
     { 0x11012c, (1 << 8) | (1 << 12) | (GSP_DMEM_TAG_WIDTH << 21) },
     /* GSP hwcfg: EMEM size in 256-byte blocks. */
     { 0x110abc, GSP_EMEM_SIZE / 256 },
+    /* fb_mmu_wpr1_addr_lo/hi (address >> 8): the protected range the
+     * loader copies the falcon firmware to (provisional address). */
+    { 0x1fa81c, 0xfe000000 >> 8 },
+    { 0x1fa820, 0xfe200000 >> 8 },
+    /* Retail fuses: privileged security on. nvgpu then has the ACR load the
+     * falcon firmware. Its other path never releases the PMU image buffer, so
+     * the GPU could not power on again after sleep. */
+    { 0x820410, 1 },            /* fuse_opt_wpr_enabled */
+    { 0x8205ec, 1 },            /* GCPLEX config: WPR enabled */
+    { 0x820434, 1 },            /* fuse_opt_priv_sec_en */
     { 0x820af8, 1 },            /* fuse_pmu_dcs: RISC-V core selected */
     { 0x820b00, 1 },            /* fuse_pmu_nvriscv_bre_en */
+    { 0x820afc, 1 },            /* fuse_gsp_dcs */
+    { 0x820b14, 1 },            /* fuse_gsp_nvriscv_bre_en */
 };
 
 #define GPCS_BCAST_BASE       0x418000
@@ -368,10 +421,13 @@ struct T239GpuState {
     uint32_t poll_count;
     unsigned poll_logs;
     uint8_t *falcon_dmem[5];
+    bool trace_regs;            /* log every access; qom-set trace-regs */
     uint8_t *gsp_emem;
     QEMUTimer *gsp_sync_timer;
     uint64_t gsp_sync_request;
     uint64_t gsp_sync_completion;
+    uint64_t pmu_pdb;           /* PMU address space; 0: the PMU is not running */
+    uint64_t pmu_surface;       /* its super surface, a GPU address there */
     uint32_t intr_leaf[FUNC_INTR_LEAVES];
     uint32_t intr_leaf_en[FUNC_INTR_LEAVES];
     uint32_t intr_top_en;
@@ -475,8 +531,17 @@ static bool gsp_intr_asserted(T239GpuState *s)
     return (s->regs[0x110008 / 4] & s->regs[0x111528 / 4] & s->regs[0x11152c / 4]) != 0;
 }
 
+static bool pmu_intr_asserted(T239GpuState *s)
+{
+    return (s->regs[PMU_IRQSTAT / 4] & s->regs[PMU_RISCV_IRQMASK / 4] &
+            s->regs[PMU_RISCV_IRQDEST / 4]) != 0;
+}
+
 static void intr_sample_sources(T239GpuState *s)
 {
+    if (pmu_intr_asserted(s)) {
+        s->intr_leaf[PMU_INTR_VECTOR / 32] |= 1u << (PMU_INTR_VECTOR % 32);
+    }
     if (gsp_intr_asserted(s)) {
         s->intr_leaf[GSP_INTR_VECTOR / 32] |= 1u << (GSP_INTR_VECTOR % 32);
     }
@@ -912,6 +977,130 @@ static void gsp_set_syncpoints(T239GpuState *s, const uint8_t *cmd)
     timer_mod(s->gsp_sync_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + SCALE_MS);
 }
 
+static bool pmu_surface_access(T239GpuState *s, uint32_t off, void *buf, uint32_t len, bool write)
+{
+    uint64_t pa;
+
+    /* No queue element crosses a page. */
+    return s->core && s->pmu_pdb &&
+           tegra_gpu_core_translate_ga10b(s->core, s->pmu_pdb, s->pmu_surface + off, write, &pa) &&
+           (write ? t239_host_phys_write(s, pa, buf, len) : t239_host_phys_read(s, pa, buf, len));
+}
+
+/* Appends a message, whose header gives its size, to the message queue. */
+static bool pmu_post_msg(T239GpuState *s, const uint8_t *msg)
+{
+    uint32_t head = s->regs[PMU_MSGQ_HEAD / 4] % PMU_QUEUE_ELEMENTS;
+    uint8_t element[PMU_MSGQ_ELEMENT] = { 0 };
+
+    assert(msg[1] <= sizeof(element) - 4);
+    memcpy(element + 4, msg, msg[1]);
+    if (!pmu_surface_access(s, PMU_MSGQ_OFF + head * PMU_MSGQ_ELEMENT, element,
+                            sizeof(element), true)) {
+        qemu_log_mask(LOG_GUEST_ERROR, "t239-gpu: PMU message queue is not mapped\n");
+        return false;
+    }
+    s->regs[PMU_MSGQ_HEAD / 4] = (head + 1) % PMU_QUEUE_ELEMENTS;
+    s->regs[PMU_IRQSTAT / 4] |= PMU_IRQ_SWGEN0;
+    return true;
+}
+
+/* What the PMU firmware does once started: announce its queues. */
+static void pmu_start(T239GpuState *s)
+{
+    uint64_t args = s->regs[PMU_MAILBOX0 / 4];
+    uint32_t instblk = t239_rd32(args + PMU_ARGS_INSTBLK);
+    uint64_t inst = (uint64_t)(instblk & 0x0fffffff) << 12;
+    uint8_t msg[36] = { 0 };
+
+    s->pmu_pdb = 0;
+    if (t239_rd32(args) != PMU_ARGS_MAGIC || !inst) {
+        qemu_log_mask(LOG_GUEST_ERROR, "t239-gpu: no PMU arguments at 0x%" PRIx64 "\n", args);
+        return;
+    }
+    s->pmu_surface = t239_rd32(args + PMU_ARGS_SURFACE_VA) |
+                     ((uint64_t)t239_rd32(args + PMU_ARGS_SURFACE_VA + 4) << 32);
+    s->pmu_pdb = (t239_rd32(inst + 0x200) & 0xfffff000u) |
+                 ((uint64_t)t239_rd32(inst + 0x204) << 32);
+
+    s->regs[PMU_MSGQ_HEAD / 4] = s->regs[PMU_MSGQ_TAIL / 4] = 0;
+    for (unsigned i = 0; i < PMU_CMD_QUEUES; i++) {
+        s->regs[PMU_QUEUE_HEAD(i) / 4] = s->regs[PMU_QUEUE_TAIL(i) / 4] = 0;
+    }
+    /* The firmware routes its software interrupts to the host. */
+    s->regs[PMU_IRQSTAT / 4] = 0;
+    s->regs[PMU_RISCV_IRQMASK / 4] = PMU_IRQ_SWGEN0 | PMU_IRQ_SWGEN1;
+    s->regs[PMU_RISCV_IRQDEST / 4] = PMU_IRQ_SWGEN0 | PMU_IRQ_SWGEN1;
+
+    msg[0] = PMU_UNIT_INIT;
+    msg[1] = sizeof(msg);
+    /* Queue registers of the high and low priority and the message queue. */
+    msg[4 + 13] = 0;
+    msg[4 + 14] = 1;
+    msg[4 + 16] = 4;
+    /* The DMEM area the driver allocates from; nothing here uses it. */
+    stw_le_p(msg + 4 + 28, PMU_DMEM_SW_OFF);
+    stw_le_p(msg + 4 + 30, PMU_DMEM_SW_SIZE);
+    if (pmu_post_msg(s, msg)) {
+        qemu_log_mask(LOG_UNIMP, "t239-gpu: PMU init message posted, super surface 0x%" PRIx64 "\n",
+                      s->pmu_surface);
+    }
+}
+
+/*
+ * Acknowledges the commands between the tail and the head of each queue. They
+ * are RPCs whose parameters, results included, sit in the queue element after
+ * the command. The driver zeroes them, so untouched ones report success.
+ */
+static void pmu_run_queues(T239GpuState *s)
+{
+    if (!s->pmu_pdb) {
+        return;
+    }
+    for (unsigned i = 0; i < PMU_CMD_QUEUES; i++) {
+        uint32_t head = s->regs[PMU_QUEUE_HEAD(i) / 4] % PMU_QUEUE_ELEMENTS;
+        uint32_t tail = s->regs[PMU_QUEUE_TAIL(i) / 4] % PMU_QUEUE_ELEMENTS;
+
+        while (tail != head) {
+            /* element header (8), command header {unit, size, flags, sequence}, command */
+            /* and, for an RPC, its {unit, function, ...} header (12) and parameters */
+            uint8_t element[64], reply[12] = { 0 };
+
+            /* A command holds until the driver has made room for its two messages. */
+            if ((s->regs[PMU_MSGQ_TAIL / 4] - s->regs[PMU_MSGQ_HEAD / 4] - 1) %
+                    PMU_QUEUE_ELEMENTS < 2) {
+                break;
+            }
+            if (!pmu_surface_access(s, PMU_CMDQ_OFF(i) + tail * PMU_CMDQ_ELEMENT, element,
+                                    sizeof(element), false)) {
+                break;
+            }
+            if (getenv("T239_TRACE_PMU")) {
+                qemu_log_mask(LOG_UNIMP, "t239-gpu: PMU queue %u element %u:", i, tail);
+                for (unsigned j = 0; j < sizeof(element); j += 4) {
+                    qemu_log_mask(LOG_UNIMP, " %08x", (uint32_t)ldl_le_p(element + j));
+                }
+                qemu_log_mask(LOG_UNIMP, "\n");
+            }
+            memcpy(reply, element + 8, sizeof(reply));
+            reply[1] = sizeof(reply);
+            reply[2] = 0;
+            if (!pmu_post_msg(s, reply)) {
+                break;
+            }
+            if (element[20] == PMU_UNIT_PG && element[21] == PMU_PG_RPC_DISALLOW) {
+                /* The engine is out of power gating: ASYNC_CMD_RESP, DISALLOW_ACK. */
+                uint8_t event[20] = { PMU_UNIT_PG, sizeof(event), PMU_FLAGS_RPC_EVENT };
+
+                event[16] = element[32];
+                pmu_post_msg(s, event);
+            }
+            tail = (tail + 1) % PMU_QUEUE_ELEMENTS;
+        }
+        s->regs[PMU_QUEUE_TAIL(i) / 4] = tail;
+    }
+}
+
 /* A paused VM is inspected (gdb, memory dumps): show what the GPU rendered. */
 static void t239_gpu_vm_state_changed(void *opaque, bool running, RunState state)
 {
@@ -1143,9 +1332,8 @@ static void t239_channel_doorbell(T239GpuState *s, uint32_t value)
     qemu_mutex_unlock(&s->queue_lock);
 }
 
-static uint64_t t239_gpu_read(void *opaque, hwaddr off, unsigned size)
+static uint64_t gpu_reg_read(T239GpuState *s, hwaddr off)
 {
-    T239GpuState *s = opaque;
     uint32_t v = s->regs[off / 4];
 
     /* The virtual GPU has no fused device identifier. Its zero-valued
@@ -1179,9 +1367,24 @@ static uint64_t t239_gpu_read(void *opaque, hwaddr off, unsigned size)
     return v;
 }
 
+static uint64_t t239_gpu_read(void *opaque, hwaddr off, unsigned size)
+{
+    T239GpuState *s = opaque;
+    uint32_t v = gpu_reg_read(s, off);
+
+    if (s->trace_regs) {
+        qemu_log_mask(LOG_UNIMP, "t239-gpu: r %06" HWADDR_PRIx " %08x\n", off, v);
+    }
+    return v;
+}
+
 static void t239_gpu_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
 {
     T239GpuState *s = opaque;
+
+    if (s->trace_regs) {
+        qemu_log_mask(LOG_UNIMP, "t239-gpu: w %06" HWADDR_PRIx " %08x\n", off, (uint32_t)v);
+    }
 
     {
         uint32_t data = v;
@@ -1259,6 +1462,21 @@ static void t239_gpu_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
             intr_update(s);
         }
         return;
+    case PMU_QUEUE_HEAD(0):
+    case PMU_QUEUE_HEAD(1):
+    case PMU_MSGQ_TAIL:
+        s->regs[off / 4] = v;
+        pmu_run_queues(s);
+        intr_update(s);
+        return;
+    case PMU_IRQSSET:
+        s->regs[PMU_IRQSTAT / 4] |= v;
+        intr_update(s);
+        return;
+    case PMU_IRQSCLR:
+        s->regs[PMU_IRQSTAT / 4] &= ~v;
+        intr_update(s);
+        return;
     case GSP_IRQSSET:
         s->regs[GSP_IRQSTAT / 4] |= v;
         intr_update(s);
@@ -1293,6 +1511,19 @@ static void t239_gpu_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
             qemu_log_mask(LOG_UNIMP, "t239-gpu: %s RISC-V started (firmware not run)\n",
                           base == PMU_RISCV_BASE ? "PMU" : "GSP");
             s->regs[(base + PRISCV_BR_RETCODE) / 4] = PRISCV_BR_PASS;
+            if (base == PMU_RISCV_BASE) {
+                pmu_start(s);
+                intr_update(s);
+            } else if (s->regs[GSP_MAILBOX0 / 4]) {
+                /* The ACR, which takes its descriptor's address in mailbox 0.
+                 * It verifies the falcon firmware and copies it to the WPR;
+                 * we run neither, so it reports success (0) and halts. */
+                s->regs[GSP_MAILBOX0 / 4] = 0;
+                s->regs[off / 4] = PRISCV_CPUCTL_HALTED;
+            } else {
+                gsp_sched_start(s);
+                intr_update(s);
+            }
         }
         return;
     case TRIGGER_12004C:
@@ -1324,6 +1555,7 @@ static void t239_gpu_reset(DeviceState *dev)
     memset(s->gsp_emem, 0, GSP_EMEM_SIZE);
     timer_del(s->gsp_sync_timer);
     s->gsp_sync_request = s->gsp_sync_completion = 0;
+    s->pmu_pdb = s->pmu_surface = 0;
     s->regs[PMC_BOOT_0 / 4] = PMC_BOOT_0_GA10F_A1;
     for (size_t i = 0; i < ARRAY_SIZE(t239_gpu_init); i++) {
         s->regs[t239_gpu_init[i].off / 4] = t239_gpu_init[i].val;
@@ -1354,6 +1586,16 @@ static void t239_gpu_reset(DeviceState *dev)
     s->poll_count = 0;
 }
 
+static bool t239_gpu_get_trace_regs(Object *obj, Error **errp)
+{
+    return T239_GPU(obj)->trace_regs;
+}
+
+static void t239_gpu_set_trace_regs(Object *obj, bool value, Error **errp)
+{
+    T239_GPU(obj)->trace_regs = value;
+}
+
 static void t239_gpu_realize(DeviceState *dev, Error **errp)
 {
     T239GpuState *s = T239_GPU(dev);
@@ -1365,6 +1607,8 @@ static void t239_gpu_realize(DeviceState *dev, Error **errp)
     s->gsp_emem = g_malloc0(GSP_EMEM_SIZE);
     s->gsp_sync_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, gsp_syncpoint_tick, s);
     s->read_seen = bitmap_new(GPU_SIZE / 4);
+    object_property_add_bool(OBJECT(dev), "trace-regs", t239_gpu_get_trace_regs,
+                             t239_gpu_set_trace_regs);
 
     {
         TegraGpuHost host = {
@@ -1547,7 +1791,7 @@ static const VMStateDescription vmstate_t239_runlist = {
 
 static const VMStateDescription vmstate_t239_gpu = {
     .name = "t239-gpu",
-    .version_id = 3,
+    .version_id = 4,
     .minimum_version_id = 2,
     .pre_save = t239_gpu_pre_save,
     .post_save = t239_gpu_post_save,
@@ -1571,6 +1815,8 @@ static const VMStateDescription vmstate_t239_gpu = {
         VMSTATE_UINT64_V(gsp_sync_request, T239GpuState, 3),
         VMSTATE_UINT64_V(gsp_sync_completion, T239GpuState, 3),
         VMSTATE_TIMER_PTR_V(gsp_sync_timer, T239GpuState, 3),
+        VMSTATE_UINT64_V(pmu_pdb, T239GpuState, 4),
+        VMSTATE_UINT64_V(pmu_surface, T239GpuState, 4),
         VMSTATE_END_OF_LIST()
     },
 };
