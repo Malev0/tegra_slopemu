@@ -2370,6 +2370,13 @@ static void create_t239_misc(VirtMachineState *vms, DeviceState *smmu)
         sysbus_mmio_map(sbd, 2, T239_APE_AGIC_BASE + 0x2000);
         sysbus_mmio_map(sbd, 3, T239_APE_RESET_PORT);
         sysbus_mmio_map(sbd, 4, T239_APE_HSP_BASE);
+        sysbus_mmio_map(sbd, 5, T239_APE_AMISC_BASE);
+        /* The audio path: AXBAR, I2S, ADMAIF, ADMA (t239_ape_audio.c). */
+        SysBusDevice *audio = SYS_BUS_DEVICE(&T239_APE(ape)->audio);
+        sysbus_mmio_map(audio, 0, T239_APE_AXBAR_BASE);
+        sysbus_mmio_map(audio, 1, T239_APE_I2S_BASE);
+        sysbus_mmio_map(audio, 2, T239_APE_ADMAIF_BASE);
+        sysbus_mmio_map(audio, 3, T239_APE_ADMA_BASE);
         sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(vms->gic, 145));
     }
     /* MIPI pad calibration: vi2 calibrates the DSI pads before each modeset. */

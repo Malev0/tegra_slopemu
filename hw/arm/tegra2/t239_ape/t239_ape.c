@@ -444,6 +444,7 @@ static const MemoryRegionOps agic_control_ops = {
 };
 
 static const MemoryRegionOps t239_ape_hsp_ops;
+static const MemoryRegionOps t239_ape_amisc_ops;
 
 static void t239_ape_realize(DeviceState *dev, Error **errp)
 {
@@ -655,6 +656,19 @@ static void t239_ape_realize(DeviceState *dev, Error **errp)
     memory_region_init_io(&s->hsp, OBJECT(s), &t239_ape_hsp_ops, s, "t239-ape-hsp",
                           T239_APE_HSP_SIZE);
     sysbus_init_mmio(sbd, &s->hsp);                                   /* 4 */
+
+    memory_region_init_io(&s->amisc, OBJECT(s), &t239_ape_amisc_ops, s, "t239-ape-amisc", 0x10000);
+    sysbus_init_mmio(sbd, &s->amisc);                                 /* 5 */
+
+    /* The audio DMA reads and writes memory through the ADSP's SMMU stream. */
+    object_property_set_link(OBJECT(&s->audio), "dma", OBJECT(&s->bus), &error_abort);
+    if (!sysbus_realize(SYS_BUS_DEVICE(&s->audio), errp)) {
+        return;
+    }
+    for (i = 0; i < T239_ADMA_NUM_CH; i++) {
+        sysbus_connect_irq(SYS_BUS_DEVICE(&s->audio), i,
+                           qdev_get_gpio_in(gicdev, T239_APE_AGIC_ADMA - 32 + i));
+    }
     ape_instance = s;
 }
 
@@ -788,6 +802,75 @@ static const MemoryRegionOps t239_ape_hsp_ops = {
     .valid = { .min_access_size = 4, .max_access_size = 4 },
 };
 
+/*
+ * AMISC. Before audio cuts the ADSP's power for sleep it tells the ADSP to
+ * suspend, then polls ADSP_STATUS every 10 ms until the L2 cache is idle
+ * with its clock stopped, four times in a row; after 99 tries it aborts.
+ * The ADSP kernel ends its suspend by flushing the caches and parking every
+ * core in a WFI loop, which is when the hardware stops the L2. Six words
+ * from 0x60 (not identified, one of audio's "still busy" conditions when set,
+ * cleared through 0x78-0x80) stay zero.
+ */
+#define AMISC_ADSP_STATUS       0x14
+#define ADSP_STATUS_L2_IDLE     (1u << 31)
+#define ADSP_STATUS_L2_CLKSTOP  (1u << 30)
+/* The system counter, as the ADSP reads it for time stamps. */
+#define AMISC_TSC_LO            0x4c
+#define AMISC_TSC_HI            0x50
+#define AMISC_TSC_PERIOD_NS     32              /* 31.25 MHz */
+
+static bool t239_ape_cores_asleep(T239ApeState *s)
+{
+    for (unsigned i = 0; i < s->num_cores; i++) {
+        CPUARMState *env = &s->cpu[i].env;
+
+        /*
+         * A parked core has also turned its data cache off, which tells it
+         * from a running one if a pending interrupt keeps ending its WFI.
+         */
+        if (s->cpu[i].power_state != PSCI_OFF && !qatomic_read(&CPU(&s->cpu[i])->halted) &&
+            (A32_BANKED_CURRENT_REG_GET(env, sctlr) & SCTLR_C)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static uint64_t t239_ape_amisc_read(void *opaque, hwaddr addr, unsigned size)
+{
+    T239ApeState *s = opaque;
+    uint64_t ticks = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / AMISC_TSC_PERIOD_NS;
+
+    switch (addr) {
+    case AMISC_ADSP_STATUS:
+        return t239_ape_cores_asleep(s) ? ADSP_STATUS_L2_IDLE | ADSP_STATUS_L2_CLKSTOP : 0;
+    case AMISC_TSC_LO:
+        return extract64(ticks, 0, 32);
+    case AMISC_TSC_HI:
+        return extract64(ticks, 32, 32);
+    case 0x60 ... 0x74:
+        return 0;
+    default:
+        qemu_log_mask(LOG_UNIMP, "t239-ape: AMISC read 0x%03" HWADDR_PRIx "\n", addr);
+        return 0;
+    }
+}
+
+static void t239_ape_amisc_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
+{
+    if (addr < 0x78 || addr > 0x80) {
+        qemu_log_mask(LOG_UNIMP, "t239-ape: AMISC write 0x%03" HWADDR_PRIx " = 0x%08" PRIx64 "\n",
+                      addr, val);
+    }
+}
+
+static const MemoryRegionOps t239_ape_amisc_ops = {
+    .read = t239_ape_amisc_read,
+    .write = t239_ape_amisc_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+};
+
 static void t239_ape_agic_host_irq(void *opaque, int n, int level)
 {
     T239ApeState *s = opaque;
@@ -807,6 +890,7 @@ static void t239_ape_init(Object *obj)
     object_initialize_child(obj, "gtimer", &s->gtimer, TYPE_A9_GTIMER);
     object_initialize_child(obj, "mptimer", &s->mptimer, TYPE_ARM_MPTIMER);
     object_initialize_child(obj, "wdt", &s->wdt, TYPE_ARM_MPTIMER);
+    object_initialize_child(obj, "audio", &s->audio, TYPE_T239_APE_AUDIO);
     qdev_init_gpio_in_named(DEVICE(obj), t239_ape_agic_host_irq, "agic-host", 1);
 }
 

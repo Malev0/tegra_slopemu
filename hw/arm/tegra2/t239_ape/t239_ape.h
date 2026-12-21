@@ -13,6 +13,7 @@
 #include "hw/timer/a9gtimer.h"
 #include "hw/timer/arm_mptimer.h"
 #include "target/arm/cpu.h"
+#include "t239_ape_audio.h"
 
 #define TYPE_T239_APE "t239-ape"
 OBJECT_DECLARE_SIMPLE_TYPE(T239ApeState, T239_APE)
@@ -22,6 +23,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(T239ApeState, T239_APE)
 /* Host-side addresses (the audio sysmodule maps 0x0a000000-0x0ad40000). */
 #define T239_APE_EVP_BASE      0x0a740000   /* ADSP exception vectors at +0x700 */
 #define T239_APE_AGIC_BASE     0x0abb0000   /* GIC-400: distributor +0x1000, CPU interface +0x2000 */
+#define T239_APE_AMISC_BASE    0x0a700000   /* APE miscellaneous registers */
 /* Paravirtual reset and clock port, written by bpmpmr's clkrst (as the BPMP drives CAR). */
 #define T239_APE_RESET_PORT    0x12010000
 #define T239_APE_ARAM_BASE     0x70000000   /* ADSP-local RAM */
@@ -74,6 +76,9 @@ struct T239ApeState {
     MemoryRegion agic_cpu_host;
     MemoryRegion reset_port;
     MemoryRegion hsp;
+    MemoryRegion amisc;
+
+    T239ApeAudioState audio;    /* AHUB, ADMAIF and ADMA */
 
     /* HSP shared mailboxes */
     uint32_t hsp_sm[T239_APE_HSP_NUM_SM];
