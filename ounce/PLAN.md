@@ -992,8 +992,8 @@ console answers, to replace our guesses. Its output is private.
    shows on HOME and starts. (In progress in the Ozone `titles` branch.)
 2. Audio: a delayed stock `audout:u` client now plays through I2S3 and the host
    WAV backend. Trace the ADSP lifecycle error if a client opens during
-   boot. Reproduce the PSC transition from MinimumAwake to SleepReady and
-   test wake separately from display blanking.
+   boot. Fix the `nvservices` crash during PSC SleepReady before testing
+   physical wake, ADSP restart and a second round of audible playback.
 3. Bring the replacement modules closer to stock. Known differences:
    - spl: 6000 takes no input or output, 6001 is missing, general command 2 is
      the first 0xD bytes of ConfigItem 8 byte-swapped, 5 is GetConfigWithBuffer;
@@ -1014,8 +1014,9 @@ console answers, to replace our guesses. Its output is private.
    and touch if short gestures are lost.
 6. Verify the channel waits added in ccbc9fe697 with HOME buffer reuse and
    overlapping submissions. Check that a delayed producer can signal before
-   the current two-second timeout, including across a snapshot. Translate
-   LDGSTS and HMMA if a visible feature needs them.
+   the current two-second timeout, including across a snapshot. Compare
+   the new SM80 compute results with a reference and fill the remaining
+   instruction modes as workloads exercise them.
 7. Remove fixed process load addresses and verbose traces from the normal boot
    profile.
 8. Later: emulate the Joy-Con 2 rail (I2C exchange, then USB). The virtual_input
@@ -1061,11 +1062,13 @@ idle status and a transfer resumed from a snapshot.
 - The audio trace now retains peak measurements across late buffer starts.
   A regression plays packets separated by 50 ms and checks the interval
   peak. Failed DMA reads produce silence on the host output.
-- The quiet guest reached PSC MinimumAwake (state 1) and the display
-  became inactive. The recorded transition produced no ADSP reset after
-  initial boot, and virtual HOME presses did not restore scanout. Capture
-  the PSC requests and acknowledgements before treating this as a full
-  system suspend.
+- A quiet run blanked scanout at PSC MinimumAwake (state 1). A later run
+  progressed to SleepReady (state 2), and the ADSP entered reset. During that
+  transition, stock `nvservices` hit a data abort at main+0xa6fd0 when
+  reading a field at +0x7de9 through a null pointer. The call came from its
+  device shutdown path. The guest stayed running and accepted HOME through
+  HID, but the ADSP did not restart and scanout stayed inactive. Diagnose
+  the driver failure before interpreting this as a wake-event routing bug.
 - AMISC 0x4c/0x50 is the 31.25 MHz system counter, the ADSP's clock.
 - Sleep: audio sends the ADSP suspend messages 3 and 4, then polls AMISC
   every 10 ms until ADSP_STATUS (0x14) has bits 31 and 30 set (L2 idle, L2
@@ -1079,6 +1082,33 @@ idle status and a transfer resumed from a snapshot.
   `-audiodev 'wav,id=a,path=x.wav,out.frequency=48000' -global
   t239-ape-audio.audiodev=a`. `T239_TRACE_AUDIO=1` logs stream starts and
   peaks. Snapshots from builds without this device need a cold boot.
+
+### SM80 compute coverage
+
+The driver submitted shaders that used unimplemented SM80 instructions.
+The translator now handles FP16 HMMA for 16x8x8 and 16x8x16 tiles with warp
+shuffles, packed FP16 HSET2 and HMNMX2, and basic and transposed LDSM shared
+matrix loads. The matrix path accumulates in FP32 and rounds to FP16 after
+each eight products.
+[NVIDIA PTX matrix fragment layout](https://docs.nvidia.com/cuda/parallel-thread-execution/#warp-level-matrix-instructions-mma)
+
+The observed 128-bit LDGSTS form copies synchronously into shared memory.
+Its disabled source stores zeros via a separate branch, without reading the
+global address. LDGDEPBAR has no pending copy groups to commit on this path.
+CCTL.IVALL emits a host memory barrier.
+[NVIDIA asynchronous copy guide](https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/async-copies.html)
+
+On a cold boot, nine of the 17 previously rejected compute programs translated past all unsupported instructions. Eight now stop at general LD.E.128 (0x980), verified with NVDisasm. Check how those addresses select global, shared or local memory before lowering the load. The new shaders have not been checked for pixel or numeric equivalence.
+
+`tools/test_sm80_ir.cpp` checks the copy and zero-fill branches, matrix
+load and multiply operations, and cache barrier without firmware. Build
+the emulator first, then compile this fixture against its shader library.
+
+```sh
+c++ -std=c++20 -I hw/arm/tegra2/ahb/gpu/third_party/yuzu/src \
+    ounce/tools/test_sm80_ir.cpp build/hw/arm/tegra2/libtegra2_shader_recompiler.a \
+    -o build/test_sm80_ir
+```
 
 ### Historical audio notes
 

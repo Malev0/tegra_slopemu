@@ -16,6 +16,7 @@
 #include "shader_recompiler/frontend/ir/ir_emitter.h"
 #include "shader_recompiler/frontend/maxwell/structured_control_flow.h"
 #include "shader_recompiler/frontend/maxwell/translate/translate.h"
+#include "shader_recompiler/frontend/sm80/translate.h"
 #include "shader_recompiler/host_translate_info.h"
 #include "shader_recompiler/object_pool.h"
 
@@ -679,7 +680,12 @@ private:
                 break;
             case StatementType::Code: {
                 ensure_block();
-                Translate(env, current_block, stmt.block->begin.Offset(), stmt.block->end.Offset());
+                if (const auto index{stmt.block->sm80_zero_copy}) {
+                    Sm80::TranslateZeroCopy(env, current_block, *index);
+                } else {
+                    Translate(env, current_block, stmt.block->begin.Offset(),
+                              stmt.block->end.Offset());
+                }
                 break;
             }
             case StatementType::SetVariable: {

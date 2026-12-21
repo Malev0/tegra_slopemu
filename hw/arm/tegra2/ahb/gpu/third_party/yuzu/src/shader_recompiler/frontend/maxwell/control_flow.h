@@ -88,6 +88,7 @@ struct Block {
     IR::Reg branch_reg{};
     s32 branch_offset{};
     std::vector<IndirectBranch> indirect_branches;
+    std::optional<u32> sm80_zero_copy;
 };
 
 struct Label {

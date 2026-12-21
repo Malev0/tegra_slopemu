@@ -82,6 +82,10 @@ struct Table {
         Alu(0x124, Op::OUT_);
 
         // Instructions with a fixed encoding
+        Add(0x233, Op::HSET2);
+        Add(0x23c, Op::HMMA);
+        Add(0x240, Op::HMNMX2);
+        Add(0xa40, Op::HMNMX2);
         Add(0x805, Op::CS2R);
         Add(0x822, Op::FSWZADD);
         Add(0x806, Op::VOTE);
@@ -124,6 +128,8 @@ struct Table {
         Add(0x394, Op::SUATOM);
 
         Add(0x981, Op::LDG);
+        Add(0xfae, Op::LDGSTS);
+        Add(0x9af, Op::LDGDEPBAR);
         Add(0x381, Op::LDG);
         Add(0x986, Op::STG);
         Add(0x386, Op::STG);
@@ -131,6 +137,7 @@ struct Table {
         Add(0x987, Op::STL);
         Add(0x387, Op::STL);
         Add(0x984, Op::LDS);
+        Add(0x83b, Op::LDSM);
         Add(0x988, Op::STS);
         Add(0x388, Op::STS);
         Add(0x9a8, Op::ATOMG);
@@ -180,6 +187,7 @@ struct Table {
         Add(0x9ab, Op::ERRBAR);
         Add(0xb1d, Op::BAR);
         Add(0x992, Op::MEMBAR);
+        Add(0x98f, Op::CCTL);
     }
 };
 
@@ -214,13 +222,16 @@ const char* NameOf(Op op) {
         return #x;
         N(Invalid) N(MOV) N(UMOV) N(P2R) N(R2P) N(SEL) N(FSEL) N(FMNMX) N(FSET) N(FSETP) N(ISETP)
         N(IADD3) N(LEA) N(LOP3) N(IABS) N(PRMT) N(IMNMX) N(SHF) N(SGXT) N(BMSK) N(PLOP3) N(FMUL)
-        N(FADD) N(FFMA) N(IMAD) N(IMAD_WIDE) N(IMAD_HI) N(HADD2) N(HMUL2) N(HFMA2) N(I2FP) N(FLO)
+        N(FADD) N(FFMA) N(IMAD) N(IMAD_WIDE) N(IMAD_HI) N(HADD2) N(HMUL2) N(HFMA2) N(HMMA) N(HSET2)
+        N(HMNMX2) N(I2FP) N(FLO)
         N(BREV) N(F2F) N(F2I) N(I2F) N(FRND) N(MUFU) N(POPC) N(OUT_) N(CS2R) N(FSWZADD) N(VOTE)
         N(VOTEU) N(S2R) N(S2UR) N(R2UR) N(LDC) N(ULDC) N(IPA) N(ALD) N(AST) N(ISBERD) N(ISBEWR)
         N(TEX) N(TLD) N(TLD4) N(TMML) N(TXD) N(TXQ) N(SULD) N(SUST) N(SURED) N(SUATOM) N(LDG)
-        N(STG) N(LDL) N(STL) N(LDS) N(STS) N(ATOMG) N(RED) N(ATOMS) N(SHFL) N(MATCH) N(REDUX)
+        N(LDGSTS) N(LDGDEPBAR)
+        N(STG) N(LDL) N(STL) N(LDS) N(LDSM) N(STS) N(ATOMG) N(RED) N(ATOMS) N(SHFL) N(MATCH) N(REDUX)
         N(UP2UR) N(F2FP) N(BRA) N(BRX) N(EXIT) N(KILL) N(CALL) N(RET) N(BSSY) N(BSYNC) N(BREAK)
         N(BMOV) N(LEPC) N(WARPSYNC) N(FCHK) N(HSETP2) N(YIELD) N(NOP) N(DEPBAR) N(ERRBAR) N(BAR) N(MEMBAR)
+        N(CCTL)
 #undef N
     }
     return "?";

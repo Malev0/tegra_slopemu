@@ -322,6 +322,29 @@ CFG::AnalysisState CFG::AnalyzeInstSm80(Block* block, FunctionId function_id, Lo
         }
         return AnalysisState::Branch;
     }
+    case Op::LDGSTS: {
+        const Cond source{inst.Field(87, 3), inst.Bit(90), false};
+        if (!guard.IsTrue() || source.IsTrue() || source.IsFalse()) {
+            break;
+        }
+        // A disabled source writes zeros without issuing a global read.
+        const bool starts_here{block->begin == pc};
+        AnalyzeCondInst(block, function_id, pc, EndClass::Branch, source.ToCondition());
+        if (starts_here) {
+            Block* const zero{block_pool.Create()};
+            zero->begin = pc.Virtual();
+            zero->end = zero->begin;
+            zero->cond = IR::Condition{true};
+            zero->end_class = EndClass::Branch;
+            zero->branch_true = block->branch_false;
+            zero->sm80_zero_copy = index;
+            functions[function_id].blocks.insert(*zero);
+            block->begin = pc.VirtualOuter();
+            block->end = block->begin;
+            block->branch_false = zero;
+        }
+        return AnalysisState::Branch;
+    }
     case Op::RET: {
         IR::Condition cond;
         bool never;

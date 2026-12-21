@@ -4,6 +4,7 @@
 // System registers, constants, attributes, memory and warp instructions. After seriyounce's
 // Sm80EmitMisc.cs, with encodings checked against Mesa NAK's sm70_encode.rs.
 
+#include <array>
 #include <bit>
 #include <optional>
 
@@ -386,6 +387,76 @@ void Visitor::LDG() {
         return;
     }
     }
+}
+
+// Load 8x8 half-word matrices from shared memory. The eight
+// row addresses for each matrix come from eight different lanes.
+void Visitor::LDSM() {
+    const int size{inst.Field(72, 2)};
+    const int count{1 << size};
+    const int dst{inst.Dest()};
+    const bool transpose{inst.Bit(78)};
+    const bool has_uniform{inst.Bit(91)};
+    const int uniform{inst.SrcB()};
+    if (env.ShaderStage() != Stage::Compute || inst.Pred() != PT || inst.PredInv() ||
+        size == 3 || (static_cast<u32>(inst.hi) & ~0x08004300U) != 0 ||
+        (has_uniform ? uniform > URZ : uniform != 0) ||
+        dst % count != 0 || dst + count > RZ) {
+        Unsupported("matrix load mode");
+    }
+    IR::U32 row_address{R(inst.SrcA())};
+    if (has_uniform && uniform != URZ) {
+        row_address = IR::U32{ir.IAdd(row_address, UR(uniform))};
+    }
+    const IR::U32 lane{ir.LaneId()};
+    const IR::U32 group{ir.ShiftRightLogical(lane, Imm(2))};
+    const IR::U32 thread{ir.BitwiseAnd(lane, Imm(3))};
+    const IR::U32 row{transpose ? IR::U32{ir.ShiftLeftLogical(thread, Imm(1))} : group};
+    const IR::U32 column_bytes{transpose ? ir.ShiftLeftLogical(group, Imm(1))
+                                        : ir.ShiftLeftLogical(thread, Imm(2))};
+    const IR::U32 byte_offset{ir.IAdd(column_bytes, Imm(inst.SField(40, 24)))};
+    const auto load{[&](int row_base, int bits) {
+        const IR::U32 row_lane{ir.BitwiseOr(row, Imm(row_base))};
+        const IR::U32 base{ir.ShuffleIndex(row_address, row_lane, Imm(31), Imm(0))};
+        return IR::U32{ir.LoadShared(bits, false, ir.IAdd(base, byte_offset))};
+    }};
+    std::array<IR::U32, 4> loaded;
+    for (int matrix = 0; matrix < count; ++matrix) {
+        if (transpose) {
+            const IR::U32 lo{load(matrix * 8, 16)};
+            const IR::U32 hi{load(matrix * 8 + 1, 16)};
+            loaded[matrix] = IR::U32{ir.BitwiseOr(lo, ir.ShiftLeftLogical(hi, Imm(16)))};
+        } else {
+            loaded[matrix] = load(matrix * 8, 32);
+        }
+    }
+    for (int matrix = 0; matrix < count; ++matrix) {
+        SetR(dst + matrix, loaded[matrix]);
+    }
+}
+
+void Visitor::LDGSTS(bool zero_copy) {
+    // Match the 128-bit L2 promotion form used by the system shaders. Its
+    // register pair, offsets and zero-fill predicate follow Lichii's decoder.
+    const u32 encoding{static_cast<u32>(inst.hi)};
+    const int src{inst.SrcA()};
+    if (env.ShaderStage() != Stage::Compute || inst.Pred() != PT || inst.PredInv() ||
+        (encoding & ~0x0780003fU) != 0x08101d40U || src % 2 != 0 || src + 1 >= RZ ||
+        inst.Field(44, 4) != 0) {
+        Unsupported("global-to-shared copy mode");
+    }
+    const IR::U32 shared{ir.IAdd(R(inst.Dest()), Imm(inst.SField(44, 20)))};
+    if (zero_copy || (inst.Field(87, 3) == PT && inst.Bit(90))) {
+        const IR::U32 zero{Imm(0)};
+        ir.WriteShared(128, shared, ir.CompositeConstruct(zero, zero, zero, zero));
+        return;
+    }
+    IR::U64 global{Pack64(R(src), R(src + 1))};
+    const s32 offset{inst.SField(32, 12)};
+    if (offset != 0) {
+        global = IR::U64{ir.IAdd(global, ir.Imm64(static_cast<s64>(offset)))};
+    }
+    ir.WriteShared(128, shared, ir.LoadGlobal128(global));
 }
 
 void Visitor::STG() {

@@ -21,6 +21,10 @@ void Translate(Environment& env, IR::Block* block, u32 location_begin, u32 locat
     }
 }
 
+void TranslateZeroCopy(Environment& env, IR::Block* block, u32 index) {
+    Visitor{env, *block}.Run(index, true);
+}
+
 void Visitor::Unsupported(const char* what) {
     throw NotImplementedException("SM80 {} {} at 0x{:x} ({:016x}{:016x})", NameOf(op), what,
                                   index * INST_SIZE, inst.hi, inst.lo);
@@ -189,7 +193,7 @@ std::pair<IR::U32, IR::U32> Visitor::MulWide(const IR::U32& a, const IR::U32& b,
     return {low, high};
 }
 
-void Visitor::Run(u32 index_) {
+void Visitor::Run(u32 index_, bool zero_copy) {
     index = index_;
     inst = Read(env, index);
     op = Decode(inst);
@@ -205,6 +209,12 @@ void Visitor::Run(u32 index_) {
             return FMUL();
         case Op::FFMA:
             return FFMA();
+        case Op::HSET2:
+            return HSET2();
+        case Op::HMNMX2:
+            return HMNMX2();
+        case Op::HMMA:
+            return HMMA();
         case Op::HADD2:
             return HALF_BINARY(true, false);
         case Op::HMUL2:
@@ -306,10 +316,26 @@ void Visitor::Run(u32 index_) {
             return EXIT();
         case Op::BAR:
             return BAR();
+        case Op::CCTL:
+            if (inst.Dest() != 0 || inst.SrcA() != RZ || inst.Imm32() != 0 ||
+                static_cast<u32>(inst.hi) != 0x02000000) {
+                Unsupported("cache control mode");
+            }
+            // Map CCTL.IVALL to a host memory barrier. The backend does not
+            // model the guest global load cache separately from host memory.
+            return ir.DeviceMemoryBarrier();
         case Op::MEMBAR:
             return MEMBAR();
         case Op::LEPC:
             return LEPC();
+        case Op::LDGSTS:
+            return LDGSTS(zero_copy);
+        case Op::LDGDEPBAR:
+            // The global-to-shared writes have already completed.
+            if (inst.Bits(16, 48) != 0 || inst.Bits(64, 32) != 0) {
+                Unsupported("copy-group commit mode");
+            }
+            return;
         case Op::LDG:
             return LDG();
         case Op::STG:
@@ -320,6 +346,8 @@ void Visitor::Run(u32 index_) {
             return RED();
         case Op::ATOMS:
             return ATOMS();
+        case Op::LDSM:
+            return LDSM();
         case Op::LDS:
             return LocalLoad(true);
         case Op::LDL:

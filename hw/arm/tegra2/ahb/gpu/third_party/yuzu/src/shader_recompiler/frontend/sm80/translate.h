@@ -12,4 +12,7 @@ namespace Shader::Sm80 {
 /// locations, see instruction.h) into @block.
 void Translate(Environment& env, IR::Block* block, u32 location_begin, u32 location_end);
 
+/// Emits the disabled-source half of a split LDGSTS instruction.
+void TranslateZeroCopy(Environment& env, IR::Block* block, u32 index);
+
 } // namespace Shader::Sm80

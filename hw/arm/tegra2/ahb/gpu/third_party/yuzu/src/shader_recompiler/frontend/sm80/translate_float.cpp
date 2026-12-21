@@ -4,6 +4,7 @@
 // Floating point instructions. After seriyounce's Sm80EmitFloat.cs.
 
 #include <array>
+#include <limits>
 #include <numbers>
 
 #include "shader_recompiler/frontend/maxwell/translate/impl/common_funcs.h"
@@ -47,6 +48,64 @@ std::array<IR::F32, 2> HalfUnpack(IR::IREmitter& ir, const IR::U32& value, int s
     }
 }
 } // Anonymous namespace
+
+// The FP16 fragment layout follows the PTX mma.m16n8k8 and mma.m16n8k16
+// tables. Like Lichii's software expansion, use F32 FMA and round to F16
+// after each group of eight products.
+void Visitor::HMMA() {
+    const int mode{inst.Field(72, 24)};
+    const int depth{mode == 0 ? 8 : 16};
+    const int a{inst.SrcA()};
+    const int b{inst.SrcB()};
+    const int c{inst.SrcC()};
+    const int dst{inst.Dest()};
+    if (env.ShaderStage() != Stage::Compute || inst.Pred() != PT || inst.PredInv() ||
+        (mode != 0 && mode != 8) || inst.Field(40, 24) != 0 ||
+        inst.Field(96, 9) != 0 || inst.Field(126, 2) != 0 ||
+        a % (depth / 4) != 0 || a + depth / 4 > RZ ||
+        b % (depth / 8) != 0 || b + depth / 8 > RZ ||
+        (c != RZ && (c % 2 != 0 || c + 2 > RZ)) || dst % 2 != 0 || dst + 2 > RZ) {
+        Unsupported("FP16 matrix multiply mode");
+    }
+
+    // Each lane produces two adjacent columns in rows lane/4 and lane/4 + 8.
+    // For A, a group of four lanes shares a row. For B, it shares a column.
+    const IR::U32 lane{ir.LaneId()};
+    const IR::U32 a_group{ir.BitwiseAnd(lane, Imm(0x1c))};
+    const IR::U32 b_group{ir.ShiftLeftLogical(ir.BitwiseAnd(lane, Imm(3)), Imm(3))};
+    const auto gather{[&](int reg, const IR::U32& src_lane) {
+        return HalfUnpack(ir, ir.ShuffleIndex(R(reg), src_lane, Imm(31), Imm(0)), 0);
+    }};
+    std::array<std::array<IR::F32, 2>, 2> acc{
+        HalfUnpack(ir, R(c), 0), HalfUnpack(ir, R(c == RZ ? RZ : c + 1), 0)};
+
+    for (int tile = 0; tile < depth / 8; ++tile) {
+        for (int pair = 0; pair < 4; ++pair) {
+            const IR::U32 a_lane{ir.BitwiseOr(a_group, Imm(pair))};
+            const IR::U32 b_lane{ir.BitwiseOr(b_group, Imm(pair))};
+            const std::array a_rows{
+                gather(a + tile * 2, a_lane), gather(a + tile * 2 + 1, a_lane)};
+            const std::array b_columns{
+                gather(b + tile, b_lane), gather(b + tile, ir.BitwiseOr(b_lane, Imm(4)))};
+            for (size_t row = 0; row < acc.size(); ++row) {
+                for (size_t col = 0; col < acc[row].size(); ++col) {
+                    for (size_t half = 0; half < a_rows[row].size(); ++half) {
+                        acc[row][col] =
+                            IR::F32{ir.FPFma(a_rows[row][half], b_columns[col][half], acc[row][col])};
+                    }
+                }
+            }
+        }
+        for (size_t row = 0; row < acc.size(); ++row) {
+            const IR::U32 packed{ir.PackHalf2x16(ir.CompositeConstruct(acc[row][0], acc[row][1]))};
+            if (tile + 1 == depth / 8) {
+                SetR(dst + static_cast<int>(row), packed);
+            } else {
+                acc[row] = HalfUnpack(ir, packed, 0);
+            }
+        }
+    }
+}
 
 // FADD/FMUL/FFMA: saturate at bit 77. Rounding (78-79), FTZ (80) and FMZ/DNZ (76) are left to
 // the host.
@@ -193,6 +252,29 @@ void Visitor::FMNMX() {
     SetRF(inst.Dest(), IR::F32{ir.Select(is_min, ir.FPMin(a, b), ir.FPMax(a, b))});
 }
 
+void Visitor::HMNMX2() {
+    const bool register_form{inst.Opcode() == 0x240};
+    if ((register_form ? inst.Field(40, 20) != 0 : inst.Field(32, 6) != 0) ||
+        inst.Field(64, 8) != 0 || (inst.Field(76, 11) & ~(1 << 5)) != 0 || inst.Bit(91)) {
+        Unsupported("packed min/max mode");
+    }
+    const auto a{HalfUnpack(ir, R(inst.SrcA()), inst.Field(74, 2))};
+    const auto b{HalfUnpack(ir, SlotB(), inst.Field(60, 2))};
+    const IR::U1 is_min{PredSrc(87, 90)};
+    std::array<IR::F32, 2> result;
+    for (size_t i = 0; i < result.size(); ++i) {
+        const IR::F32 lhs{FAbsNeg(a[i], inst.Bit(73), inst.Bit(72))};
+        const IR::F32 rhs{FAbsNeg(b[i], inst.Bit(62), inst.Bit(63))};
+        result[i] = IR::F32{ir.Select(is_min, ir.FPMin(lhs, rhs), ir.FPMax(lhs, rhs))};
+        if (inst.Bit(81)) {
+            const IR::U1 has_nan{ir.LogicalOr(ir.FPIsNan(lhs), ir.FPIsNan(rhs))};
+            result[i] = IR::F32{ir.Select(has_nan, ImmF(std::numeric_limits<float>::quiet_NaN()),
+                                           result[i])};
+        }
+    }
+    SetR(inst.Dest(), ir.PackHalf2x16(ir.CompositeConstruct(result[0], result[1])));
+}
+
 void Visitor::FSEL() {
     SetRF(inst.Dest(), IR::F32{ir.Select(PredSrc(87, 90), FSrcA(), FSrcB())});
 }
@@ -326,11 +408,8 @@ void Visitor::F2F() {
     }
 }
 
-/// HSETP2: compares both halves (A: negate 72, absolute 73, swizzle 74-75; B: register,
-/// immediate or constant with swizzle 60-61, absolute 62, negate 63), combines each with the
-/// predicate at 87-89 (negated by 90) using the operation at 69-70. Comparison at 76-79,
-/// .H_AND (both halves) at 71, destinations at 81-83 and 84-86.
-void Visitor::HSETP2() {
+/// Packed FP16 comparisons share the operand swizzles and sign modifiers.
+std::pair<IR::U1, IR::U1> Visitor::CompareHalves() {
     std::array<IR::F32, 2> a{HalfUnpack(ir, R(inst.SrcA()), inst.Field(74, 2))};
     for (auto& h : a) {
         h = FAbsNeg(h, inst.Bit(73), inst.Bit(72));
@@ -345,10 +424,30 @@ void Visitor::HSETP2() {
         }
     }
     const FPCompareOp cmp_op{static_cast<FPCompareOp>(inst.Field(76, 4))};
+    return {Maxwell::FloatingPointCompare(ir, a[0], b[0], cmp_op),
+            Maxwell::FloatingPointCompare(ir, a[1], b[1], cmp_op)};
+}
+
+void Visitor::HSET2() {
+    if (inst.Field(40, 20) != 0 || inst.Field(64, 5) != 0 || inst.Field(69, 2) > 2 ||
+        inst.Field(80, 7) != 0 || inst.Bit(91)) {
+        Unsupported("register comparison mode");
+    }
+    const auto [lo, hi]{CompareHalves()};
+    const IR::U1 pred{PredSrc(87, 90)};
+    const BooleanOp bop{static_cast<BooleanOp>(inst.Field(69, 2))};
+    const u32 true_half{inst.Bit(71) ? 0x3c00U : 0xffffU};
+    const IR::U32 low{ir.Select(Maxwell::PredicateCombine(ir, lo, pred, bop),
+                              Imm(true_half), Imm(0))};
+    const IR::U32 high{ir.Select(Maxwell::PredicateCombine(ir, hi, pred, bop),
+                               Imm(true_half << 16), Imm(0))};
+    SetR(inst.Dest(), ir.BitwiseOr(low, high));
+}
+
+void Visitor::HSETP2() {
     const BooleanOp bop{static_cast<BooleanOp>(inst.Field(69, 2))};
     const IR::U1 pred{PredSrc(87, 90)};
-    IR::U1 lo{Maxwell::FloatingPointCompare(ir, a[0], b[0], cmp_op)};
-    IR::U1 hi{Maxwell::FloatingPointCompare(ir, a[1], b[1], cmp_op)};
+    auto [lo, hi]{CompareHalves()};
     if (inst.Bit(71)) {
         lo = ir.LogicalAnd(lo, hi);
         hi = ir.LogicalNot(lo);

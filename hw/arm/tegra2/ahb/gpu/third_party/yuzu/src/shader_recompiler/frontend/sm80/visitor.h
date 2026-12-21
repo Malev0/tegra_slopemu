@@ -20,7 +20,7 @@ class Visitor {
 public:
     Visitor(Environment& env_, IR::Block& block) : env{env_}, ir(block) {}
 
-    void Run(u32 index);
+    void Run(u32 index, bool zero_copy = false);
 
     Environment& env;
     IR::IREmitter ir;
@@ -121,7 +121,11 @@ public:
     void F2F();
     void F2FP();
     void FCHK();
+    std::pair<IR::U1, IR::U1> CompareHalves();
     void HSETP2();
+    void HSET2();
+    void HMNMX2();
+    void HMMA();
 
     void MOV();
     void IADD3();
@@ -161,6 +165,8 @@ public:
 
     IR::U64 GlobalAddress64(int uniform_start, int wide_bit, bool has_uniform);
     void LDG();
+    void LDGSTS(bool zero_copy);
+    void LDSM();
     void STG();
     void ATOMG();
     void RED();
