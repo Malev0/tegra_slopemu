@@ -134,6 +134,7 @@ struct Table {
         Add(0x980, Op::LDG);
         Add(0x986, Op::STG);
         Add(0x386, Op::STG);
+        Add(0x985, Op::STG);
         Add(0x983, Op::LDL);
         Add(0x987, Op::STL);
         Add(0x387, Op::STL);

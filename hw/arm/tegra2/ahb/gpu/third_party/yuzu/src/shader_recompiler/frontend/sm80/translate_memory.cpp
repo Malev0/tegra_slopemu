@@ -471,7 +471,11 @@ void Visitor::LDGSTS(bool zero_copy) {
     ir.WriteShared(128, shared, ir.LoadGlobal128(global));
 }
 
+/// Also ST, the generic store: see LDG
 void Visitor::STG() {
+    if (inst.Opcode() == 0x985 && inst.Field(90, 2) != 3) {
+        Unsupported("32-bit generic address");
+    }
     const int mem_type{inst.Field(73, 3)};
     if (mem_type > 6) {
         Unsupported("size");

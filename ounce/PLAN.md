@@ -1035,8 +1035,8 @@ orphaned contents at boot, hence the staging in Contents/pending.
 
 ## Next steps, in order
 
-1. Fix the storage buffer addresses of GameChat's compute programs, then enable
-   ST (0x985).
+1. Run the GameChat compute programs that choose between several pointers. They
+   are skipped now, which is safe; GameChat itself is untested.
 2. Performance. First HOME: profile on an idle host, raise the frame rate, and
    check whether controller presses are still lost. Then games, once a title with
    a valid licence is available.
@@ -1148,15 +1148,18 @@ load; S2R of a window register is rejected. In LD, LDG, ST and STG, bit 76 makes
 the uniform register a memory descriptor and not an address offset. RED's is
 always a descriptor. We used to add it to the address.
 
-Eight of GameChat's compute programs still stop at ST (0x985), the generic
-store. Lowering it like STG makes every dumped program translate, but `chat`
-then aborts with 0xcee2 (2226-0103) and takes HOME with it. The log shows
-"compute: cannot read storage buffer at 0x2800000008" and similar: the storage
-buffer pass takes the wrong constant buffer words for the base addresses of
-pointers loaded from tables in memory. Fix that before enabling ST.
+ST (0x985) is lowered like STG. That first made `chat` abort with 0xcee2
+(2226-0103) and take HOME with it: the storage buffer pass took the nearest
+constant as the buffer address, often an index or a stride, and the program
+then wrote elsewhere. For compute, the pass now follows both words of the
+address through additions, selects and phis to one 64-bit constant buffer
+pointer. A program whose pointer may be one of several, or comes from memory, is
+rejected and does not run; that is 22 of the 73 dumped programs. They need real
+global memory access. The buffer size is unknown, so a dispatch takes what is
+mapped behind the pointer, up to 16 MiB, and writes back only what changed.
 
 `tools/test_sm80_ir.cpp` checks the copy and zero-fill branches, matrix
-load and multiply operations, cache barrier and global addresses without firmware. Build
+load and multiply operations, cache barrier, global addresses and pointers without firmware. Build
 the emulator first, then compile this fixture against its shader library.
 
 ```sh

@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include "common/alignment.h"
@@ -361,8 +363,107 @@ std::optional<StorageBufferAddr> Track(const IR::Value& value, const Bias* bias)
     return BreadthFirstSearch(value, pred);
 }
 
+/// Collects the constant buffer words that a 32-bit word of an address is a sum of. Offsets that
+/// were multiplied, shifted, extended or loaded are not followed: they are no pointers.
+struct PointerWords {
+    void Visit(const IR::Value& value, u32 word) {
+        if (value.IsImmediate()) {
+            return;
+        }
+        IR::Inst* const inst{value.InstRecursive()};
+        if (std::ranges::find(visited, std::pair{inst, word}) != visited.end()) {
+            return;
+        }
+        visited.emplace_back(inst, word);
+        switch (inst->GetOpcode()) {
+        case IR::Opcode::GetCbufU32:
+        case IR::Opcode::GetCbufU32x2:
+            if (inst->Arg(0).IsImmediate() && inst->Arg(1).IsImmediate()) {
+                const bool is_pair{inst->GetOpcode() == IR::Opcode::GetCbufU32x2};
+                found.insert({
+                    .index = inst->Arg(0).U32(),
+                    .offset = inst->Arg(1).U32() + (is_pair ? word * 4 : 0),
+                });
+            }
+            break;
+        case IR::Opcode::CompositeConstructU32x2:
+            Visit(inst->Arg(word), 0);
+            break;
+        case IR::Opcode::CompositeExtractU32x2:
+            if (inst->Arg(1).IsImmediate()) {
+                Visit(inst->Arg(0), inst->Arg(1).U32());
+            }
+            break;
+        case IR::Opcode::PackUint2x32:
+        case IR::Opcode::UnpackUint2x32:
+        case IR::Opcode::ISub32:
+        case IR::Opcode::ISub64:
+            Visit(inst->Arg(0), word);
+            break;
+        case IR::Opcode::IAdd32:
+        case IR::Opcode::IAdd64:
+            Visit(inst->Arg(0), word);
+            Visit(inst->Arg(1), word);
+            break;
+        case IR::Opcode::SelectU32:
+        case IR::Opcode::SelectU64:
+            Visit(inst->Arg(1), word);
+            Visit(inst->Arg(2), word);
+            break;
+        case IR::Opcode::Phi:
+            for (size_t i = 0; i < inst->NumArgs(); ++i) {
+                Visit(inst->Arg(i), word);
+            }
+            break;
+        default:
+            break;
+        }
+    }
+
+    StorageBufferSet found;
+    std::vector<std::pair<IR::Inst*, u32>> visited;
+};
+
+/// Finds the one 64-bit pointer in a constant buffer that an address is based on: its low word has
+/// to reach the low word of the address and its high word the high word. Compute drivers pass
+/// pointers next to sizes and strides, so the first constant found is often not the pointer.
+StorageBufferAddr TrackPointer(const IR::Inst& inst) {
+    PointerWords low;
+    PointerWords high;
+    low.Visit(inst.Arg(0), 0);
+    high.Visit(inst.Arg(0), 1);
+    std::optional<StorageBufferAddr> pointer;
+    for (const StorageBufferAddr& word : low.found) {
+        if (!Common::IsAligned(word.offset, 8U) ||
+            !high.found.contains({.index = word.index, .offset = word.offset + 4})) {
+            continue;
+        }
+        if (pointer) {
+            throw NotImplementedException("Global memory access through pointers {:#x} and {:#x}", pointer->offset, word.offset);
+        }
+        pointer = word;
+    }
+    if (!pointer) {
+        throw NotImplementedException("Global memory pointer not from a constant buffer");
+    }
+    return *pointer;
+}
+
 /// Collects the storage buffer used by a global memory instruction and the instruction itself
-void CollectStorageBuffers(IR::Block& block, IR::Inst& inst, StorageInfo& info) {
+void CollectStorageBuffers(IR::Block& block, IR::Inst& inst, StorageInfo& info, bool is_compute) {
+    if (is_compute) {
+        const StorageBufferAddr pointer{TrackPointer(inst)};
+        if (IsGlobalMemoryWrite(inst)) {
+            info.writes.insert(pointer);
+        }
+        info.set.insert(pointer);
+        info.to_replace.push_back(StorageInst{
+            .storage_buffer{pointer},
+            .inst = &inst,
+            .block = &block,
+        });
+        return;
+    }
     // NVN puts storage buffers in a specific range, we have to bias towards these addresses to
     // avoid getting false positives
     static constexpr Bias nvn_bias{
@@ -522,7 +623,7 @@ void GlobalMemoryToStorageBufferPass(IR::Program& program, const HostTranslateIn
             if (!IsGlobalMemory(inst)) {
                 continue;
             }
-            CollectStorageBuffers(*block, inst, info);
+            CollectStorageBuffers(*block, inst, info, program.stage == Stage::Compute);
         }
     }
     for (const StorageBufferAddr& storage_buffer : info.set) {

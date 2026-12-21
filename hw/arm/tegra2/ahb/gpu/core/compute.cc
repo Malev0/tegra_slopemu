@@ -476,6 +476,7 @@ private:
         }
         for (const auto &desc : info.storage_buffers_descriptors) {
             for (uint32_t k = 0; k < desc.count; k++) {
+                /* A null pointer is fine if the program does not use it. */
                 gather_storage_buffer(in, cbufs, desc.cbuf_index, desc.cbuf_offset + 16 * k,
                                       desc.is_written);
             }
@@ -487,22 +488,63 @@ private:
             channel_.log_once("compute: ran program 0x%" PRIx64, program);
             return;
         }
+        std::vector<std::vector<uint8_t>> before;
+        for (const StorageBufferData &b : in.storage_buffers) {
+            before.push_back(b.written ? b.data : std::vector<uint8_t>{});
+        }
         if (!core.dispatch(in)) {
             return;
         }
         channel_.log_once("compute: ran program 0x%" PRIx64, program);
-        for (const StorageBufferData &b : in.storage_buffers) {
-            if (b.written) {
-                memory.write(b.address, b.data.data(), b.data.size());
+        for (size_t i = 0; i < in.storage_buffers.size(); i++) {
+            if (in.storage_buffers[i].written) {
+                write_changes(in.storage_buffers[i], before[i]);
             }
         }
     }
 
-    /* As the 3D engine's: the address in the constant buffer, the size after it in cbuf 0. */
+    /*
+     * Write back what the program changed and nothing else: the window is
+     * larger than the program's buffer, and others may write next to it.
+     */
+    void write_changes(const StorageBufferData &b, const std::vector<uint8_t> &before)
+    {
+        constexpr size_t kBlock = 4096;
+        const uint8_t *now = b.data.data(), *old = before.data();
+        const size_t size = b.data.size();
+        size_t start = 0, end = 0; /* of the pending run */
+        const auto flush = [&] {
+            if (end > start) {
+                channel_.memory().write(b.address + start, now + start, end - start);
+            }
+        };
+        for (size_t block = 0; block < size; block += kBlock) {
+            const size_t limit = std::min(block + kBlock, size);
+            if (!std::memcmp(now + block, old + block, limit - block)) {
+                continue;
+            }
+            for (size_t i = block; i < limit; i++) {
+                if (now[i] == old[i]) {
+                    continue;
+                }
+                if (i != end) {
+                    flush();
+                    start = i;
+                }
+                end = i + 1;
+            }
+        }
+        flush();
+    }
+
+    /*
+     * The program's pointer is in the constant buffer. The size of what it
+     * points to is not known, so take what is mapped behind it, up to a limit.
+     */
     void gather_storage_buffer(ComputeInput &in, const ComputeConstBuffers &cbufs,
                                uint32_t cbuf_index, uint32_t cbuf_offset, bool written)
     {
-        constexpr uint32_t kDefaultSize = 0x10000;
+        constexpr uint64_t kMaxSize = 16u << 20;
         constexpr uint64_t kAlignment = 256;
         const auto word = [&](uint32_t offset) {
             uint32_t value = 0;
@@ -513,14 +555,15 @@ private:
         };
         StorageBufferData &b = in.storage_buffers.emplace_back();
         const uint64_t address = word(cbuf_offset) | uint64_t(word(cbuf_offset + 4)) << 32;
-        uint32_t size = cbuf_index == 0 ? word(cbuf_offset + 8) : 0;
-        if (!size || size > (64u << 20)) {
-            size = kDefaultSize;
-        }
         b.address = address & ~(kAlignment - 1);
         b.written = written;
-        b.data.resize(address - b.address + size);
-        if (!address || !channel_.memory().read(b.address, b.data.data(), b.data.size())) {
+        uint64_t size = 0, page_left = 0;
+        while (address && size < kMaxSize &&
+               channel_.memory().translate(b.address + size, written, page_left)) {
+            size += page_left;
+        }
+        b.data.resize(size ? std::min(size, kMaxSize) : kAlignment);
+        if (!size || !channel_.memory().read(b.address, b.data.data(), b.data.size())) {
             channel_.log_unimp("compute: cannot read storage buffer at 0x%" PRIx64, address);
             b.written = false;
         }

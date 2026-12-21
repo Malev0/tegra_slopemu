@@ -7,6 +7,7 @@
 #include <span>
 
 #include "shader_recompiler/frontend/maxwell/structured_control_flow.h"
+#include "shader_recompiler/frontend/maxwell/translate_program.h"
 #include "shader_recompiler/frontend/sm80/instruction.h"
 #include "shader_recompiler/host_translate_info.h"
 
@@ -121,13 +122,41 @@ void VerifyGlobalAddresses() {
         assert(count(IR::Opcode::LoadGlobal128, opcode, descriptor) == 0);
         assert(count(IR::Opcode::LoadGlobal128, opcode, offset) != 0);
     }
-    assert(count(IR::Opcode::WriteGlobal128, 0x7986, descriptor) == 0); // STG.E.128
-    assert(count(IR::Opcode::WriteGlobal128, 0x7986, offset) != 0);
+    for (const u64 opcode : {0x7985, 0x7986}) { // ST.E.128, STG.E.128
+        assert(count(IR::Opcode::WriteGlobal128, opcode, descriptor) == 0);
+        assert(count(IR::Opcode::WriteGlobal128, opcode, offset) != 0);
+    }
+}
+
+// A compute program's buffer is the pointer in the constant buffer, not the index next to it.
+void VerifyPointerTracking() {
+    constexpr std::array<u64, 10> words{
+        0x680000027a02, 0xfe20000000f00,     // MOV R2, c[0x0][0x1a0]
+        0x400037802,    0xfe20000000f00,     // MOV R3, 0x4
+        0x640002027625, 0xfcc00078e0203,     // IMAD.WIDE R2, R2, R3, c[0x0][0x190]
+        0x802027981,    0xea2000c1e1900,     // LDG.E R2, [R2.64]
+        0x794d,         0x03800000,          // EXIT
+    };
+    ComputeEnvironment env(words);
+    ObjectPool<IR::Inst> inst_pool;
+    ObjectPool<IR::Block> block_pool;
+    ObjectPool<Maxwell::Flow::Block> flow_pool;
+    Maxwell::Flow::CFG cfg{env, flow_pool, Sm80::IndexToLocation(0)};
+    HostTranslateInfo host_info{};
+    host_info.support_float64 = true;
+    host_info.support_int64 = true;
+    host_info.min_ssbo_alignment = 256;
+    const IR::Program program{
+        Maxwell::TranslateProgram(inst_pool, block_pool, env, cfg, host_info)};
+    const auto& buffers = program.info.storage_buffers_descriptors;
+    assert(buffers.size() == 1 && buffers[0].cbuf_index == 0 && buffers[0].cbuf_offset == 0x190);
+    assert(!buffers[0].is_written);
 }
 } // namespace
 
 int main() {
     VerifyCopyAndMatrixIR();
     VerifyGlobalAddresses();
-    std::puts("SM80 copy branches, matrix load and multiply, cache barrier and global addresses passed");
+    VerifyPointerTracking();
+    std::puts("SM80 copy branches, matrix load and multiply, cache barrier, global addresses and pointers passed");
 }
