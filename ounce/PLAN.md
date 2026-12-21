@@ -902,7 +902,11 @@ Use only trusted inputs because the emulator enables native semihosting.
   agreement page work with buttons and touch.
 - hw/arm/tegra2/t239_virtual_input is an emulator-only device at 0x1fff0000.
   It reports the host keyboard as Joy-Con buttons and the pointer as one
-  touch, and keeps short presses visible for 120 ms.
+  touch. Each button queues up to 16 pending presses. The first poll starts
+  a 120 ms press, followed by a release of at least 32 ms. Alternate keys for
+  a held button share its state. `tools/test_virtual_input.py` covers delayed
+  polls, rapid taps, aliases and held keys. In a cold boot, three 20 ms A taps
+  produced six successful right-controller state updates through hid:dbg.
 - boot_ounce built with AMS_OUNCE_BOOT_VIRTUAL_INPUT polls it and forwards
   the state through hid:dbg. Build with the usual Ounce debug settings plus
   `ATMOSPHERE_BUILD_SETTINGS=-DAMS_BUILD_FOR_DEBUGGING -DAMS_OUNCE_BOOT_VIRTUAL_INPUT`,
@@ -986,10 +990,10 @@ console answers, to replace our guesses. Its output is private.
 1. Titles: spl key engine, NCA and concatenation-file support in our FS, real
    ncm for the user storage, and application records, until an installed title
    shows on HOME and starts. (In progress in the Ozone `titles` branch.)
-2. Audio: verify non-silent data from a stock guest audio client through
-   ADMA and the host WAV backend. The APE data path and ADSP idle test are
-   implemented. The quiet HOME boot reached MinimumAwake; trace the PSC
-   transition to SleepReady and test wake separately from display blanking.
+2. Audio: a delayed stock `audout:u` client now plays through I2S3 and the host
+   WAV backend. Trace the ADSP lifecycle error if a client opens during
+   boot. Reproduce the PSC transition from MinimumAwake to SleepReady and
+   test wake separately from display blanking.
 3. Bring the replacement modules closer to stock. Known differences:
    - spl: 6000 takes no input or output, 6001 is missing, general command 2 is
      the first 0xD bytes of ConfigItem 8 byte-swapped, 5 is GetConfigWithBuffer;
@@ -1005,7 +1009,9 @@ console answers, to replace our guesses. Its output is private.
 4. A fork branch that serves kaihen's FS and RO behaviour as if it were the
    system firmware: LayeredFS paths under sdmc:/kaihen natively in our FS, its
    `ro` module, and its HEN program 0x3a.
-5. Speed: profile on an idle host. Fix dropped quick presses.
+5. Speed: profile on an idle host. Short controller button taps now queue
+   until polled. Check HOME navigation during slow frames and verify stick
+   and touch if short gestures are lost.
 6. Verify the channel waits added in ccbc9fe697 with HOME buffer reuse and
    overlapping submissions. Check that a delayed producer can signal before
    the current two-second timeout, including across a snapshot. Translate
@@ -1048,8 +1054,10 @@ idle status and a transfer resumed from a snapshot.
 - A boot-time `audout:u` client tried to open a PCM stream but the stock
   audio service aborted with 0x000c8699. The codec acknowledged its setup
   writes. The abort came from a host-side ADSP cleanup request that expected
-  lifecycle state 2. Repeat the tone after the guest is fully up to separate
-  early-client timing from a lifecycle error in the running system.
+  lifecycle state 2. With the first open delayed by 25 guest seconds,
+  twelve 4,800-frame stereo tone buffers completed. The driver reported
+  57,600 played samples, and the 48 kHz stereo WAV captured the test tone.
+  ADMA channel 0 also recorded a nonzero peak on the I2S3 route.
 - The audio trace now retains peak measurements across late buffer starts.
   A regression plays packets separated by 50 ms and checks the interval
   peak. Failed DMA reads produce silence on the host output.

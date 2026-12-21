@@ -28,10 +28,13 @@
 #define VIRTUAL_INPUT_MAGIC 0x31444150
 /* Short presses stay visible this long, so that slow guest frames see them. */
 #define VIRTUAL_INPUT_MIN_NS (120 * SCALE_MS)
+/* The guest forwards changes to HID every 16 ms. Keep releases visible too. */
+#define VIRTUAL_INPUT_RELEASE_NS (32 * SCALE_MS)
+#define VIRTUAL_INPUT_MAX_PENDING 16
 
 OBJECT_DECLARE_SIMPLE_TYPE(T239VirtualInputState, T239_VIRTUAL_INPUT)
 
-enum { SIDE_LEFT, SIDE_RIGHT };
+enum { SIDE_LEFT, SIDE_RIGHT, SIDE_COUNT };
 
 typedef struct {
     QKeyCode key;
@@ -86,11 +89,19 @@ typedef struct {
     int64_t pressed_at;
 } KeyState;
 
+typedef struct {
+    uint8_t held_keys;
+    uint8_t pending;
+    bool pressed;
+    int64_t deadline_ns;
+} ButtonState;
+
 struct T239VirtualInputState {
     SysBusDevice parent_obj;
 
     MemoryRegion iomem;
     KeyState keys[KEY_TOUCH + 1];
+    ButtonState buttons[SIDE_COUNT][32];
     bool attached[2];
     int pointer[2];
     int touch[2];
@@ -115,13 +126,57 @@ static bool key_active(T239VirtualInputState *s, unsigned index)
                          now - key->pressed_at < VIRTUAL_INPUT_MIN_NS);
 }
 
+static void set_button_key(T239VirtualInputState *s, unsigned index, bool down)
+{
+    const ButtonMap *map = &button_map[index];
+    ButtonState *button = &s->buttons[map->side][map->bit];
+    KeyState *key = &s->keys[index];
+
+    if (key->down == down) {
+        return;
+    }
+    key->down = down;
+    if (down) {
+        /* Alternate bindings for a held button are the same press. */
+        if (button->held_keys++ == 0 &&
+            button->pending < VIRTUAL_INPUT_MAX_PENDING) {
+            button->pending++;
+        }
+    } else {
+        button->held_keys--;
+    }
+}
+
+static bool poll_button(ButtonState *button, int64_t now)
+{
+    if (now < button->deadline_ns) {
+        return button->pressed;
+    }
+    if (button->pressed) {
+        if (button->held_keys && !button->pending) {
+            return true;
+        }
+        button->pressed = false;
+        button->deadline_ns = now + VIRTUAL_INPUT_RELEASE_NS;
+        return false;
+    }
+    if (button->pending) {
+        button->pending--;
+        button->pressed = true;
+        /* Start the minimum pulse when the guest first sees the press. */
+        button->deadline_ns = now + VIRTUAL_INPUT_MIN_NS;
+    }
+    return button->pressed;
+}
+
 static uint32_t read_buttons(T239VirtualInputState *s, unsigned side)
 {
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     uint32_t value = 0;
 
-    for (unsigned i = 0; i < ARRAY_SIZE(button_map); i++) {
-        if (button_map[i].side == side && key_active(s, i)) {
-            value |= 1u << button_map[i].bit;
+    for (unsigned bit = 0; bit < ARRAY_SIZE(s->buttons[side]); bit++) {
+        if (poll_button(&s->buttons[side][bit], now)) {
+            value |= 1u << bit;
         }
     }
     return value;
@@ -188,7 +243,7 @@ static void virtual_input_event(DeviceState *dev, QemuConsole *src,
 
         for (unsigned i = 0; i < ARRAY_SIZE(button_map); i++) {
             if (button_map[i].key == code) {
-                set_key(s, i, key->down);
+                set_button_key(s, i, key->down);
             }
         }
         for (unsigned i = 0; i < ARRAY_SIZE(stick_map); i++) {
@@ -252,6 +307,7 @@ static void virtual_input_reset(DeviceState *dev)
     T239VirtualInputState *s = T239_VIRTUAL_INPUT(dev);
 
     memset(s->keys, 0, sizeof(s->keys));
+    memset(s->buttons, 0, sizeof(s->buttons));
 }
 
 static void virtual_input_realize(DeviceState *dev, Error **errp)
