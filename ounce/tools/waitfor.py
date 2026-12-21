@@ -71,7 +71,7 @@ def read_log(path):
 
 
 def wait_text(path, regex, count, cap, from_end, poll, qmp_resume):
-    rx = re.compile(regex)
+    rx = re.compile(regex, re.MULTILINE)
     start = len(read_log(path)) if from_end else 0
     t0 = time.time()
     q = None
@@ -79,7 +79,8 @@ def wait_text(path, regex, count, cap, from_end, poll, qmp_resume):
         text = read_log(path)[start:]
         hits = rx.findall(text)
         if len(hits) >= count:
-            last = [l for l in text.splitlines() if rx.search(l)][-1]
+            lines = [l for l in text.splitlines() if rx.search(l)]
+            last = lines[-1] if lines else str(hits[-1])
             print('met after %.0fs: %s' % (time.time() - t0, last.strip()[:200]))
             return 0
         if qmp_resume:

@@ -806,6 +806,31 @@ Use only trusted inputs because the emulator enables native semihosting.
     format 0xd5 at 0xe2df4000+) which stays all zero: whatever renders the
     composited frame (likely the compute passes) never ran.
   - `T239_GPU_RT_LOG=1` logs each distinct render target (VA, PA, size).
+- **HOME renders (SM80 frontend landed, commit 981d9d9fa8).** Cold boot
+  with `T239_GPU_GL=1` shows HOME's intro scene (console + Joy-Cons,
+  ~318k non-black pixels), then freezes after 35 frames (167=0x23).
+  Snapshot: `logs/home-gpu.snap`. Desktop `Sw2SS.bat` (user's) takes a
+  landscape screenshot of the running session through QMP.
+- **Stall state (home-gpu.snap / kernel [mw]/[sig] logs).** The whole system
+  is idle: HOME waits on adraw's event, adraw's main multiwait (adraw+0x398c,
+  12 handles: 3 KReadableEvents nobody ever signals, 2 KServerPorts, 7
+  KServerSessions) gets no requests, and the only traffic is adraw polling
+  vi2 with message 0xe4 every ~0.5 s (vi2 handler 0xebae0 -> 0xf0c60 returns
+  display state word [disp+208] = 0x80000000 when state ([+0x7620]) is 2).
+  adraw's broadcaster (adraw+0x2c1e0: subscriber list stride 0x50, entry
+  +16 armed, +17 disabled, +64 kind 2 = event handle +48) is not called at
+  all after the stall. With heavy kernel logging one boot stalled at frame 4.
+- **Next steps, in order:**
+  1. Find what makes adraw broadcast (callers 0x2a060, 0x2baa0, 0x2c3e0) and
+     which input stops: break on those in a pre-stall snapshot (save one
+     ~10 frames into HOME) and compare with the stalled state.
+  2. Check whether the 17 untranslated compute programs (LDGSTS 0xfae,
+     HMMA 0x23c) or zeroed compute storage buffers (`cannot read storage
+     buffer at 0x1`, NVN compute cbuf layout) feed the stall: e.g. a
+     compositor waiting for a compute result written to memory.
+  3. Image quality: grey colours and stripes at surface edges (block-linear
+     detile of the scanout or render-target writeback; format 0xd5/0xd6).
+  4. Show the display landscape (panel is portrait 1080x1920).
 - Next: identify which service/session fa7e0 serves (find its vtable
   owner; the service is one vi2 registers, or an internal session) and
   which client should send the per-head event messages (likely a
