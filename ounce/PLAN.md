@@ -7,10 +7,11 @@ reimplementations (Ozone / Mesosphère / stratosphere, plus our own FS).
 
 ## Current priority
 
-The stock HOME menu is up (2026-12-21). Now confirm it from a clean cold boot,
-then verify opening and closing System Settings, the local applets and audio.
-Use the existing Ampere-to-OpenGL path for the commands and shaders HOME needs.
-Defer general GPU emulation, game rendering and GPU performance work.
+The stock HOME menu works from a clean cold boot (2026-12-21), including the
+HOME button, System Settings, Album, Controllers, user page, Quick Settings,
+Virtual Game Cards and the software keyboard. Now: titles from the NAND,
+audible audio and sleep, then bring our nine replacement modules closer to the
+stock ones. See "Next steps, in order".
 
 ## Pieces and where they live
 
@@ -952,34 +953,66 @@ D-pad navigation between tiles. Two blockers were fixed on the way:
   registers all five and acknowledges each request. If `fs:stcfg` is ever
   served, drop 0x47 and 0x48 there, since the real owners will register them.
 
-What is verified, and what is not:
+### HOME from a clean boot (2026-12-21, later)
 
-- HOME was first reached from a snapshot older than the bpmpmr fix, by moving
-  omm past its wait once in GDB. That press saved the setup-complete flag.
-- A cold boot from that NAND with the new kernel, pm and bpmpmr shows the lock
-  screen, with no psc module left pending on the previous cold boot. Unlocking
-  it, and the HOME button on that build, have not been tested yet.
-- The keyboard has not been retried without the live RAM patch of the limit.
+After a cold boot and unlock the screen stayed grey although HOME presented
+frames. HOME draws to two vi2 display objects (fences 197 and 198). vi2 keeps
+the LCD's current frame until window 0's completion semaphore (syncpoint 1)
+reaches the update's payload, and ours was 62 behind. NVDisplay returned early
+for a surface it could not show (the 960x544 R5G6B5 boot image) and never
+released the semaphore. Hardware latches every update, so ours now releases
+every one, shown or not, and R5G6B5 is supported. `test_nvdisplay.py` covers it.
 
-`logs/home-menu.snap` with `nand/home-menu.img` restores the menu (local, not
-committed). It predates the bpmpmr fix, so replace it with one from a cold boot.
+Checked from a cold boot without GDB: lock screen (A, then the same button three
+times), HOME, and every local applet named under "Current priority".
+`logs/home-clean.snap` with `nand/home-clean.img` restores HOME (local only).
+
+GPU speed: render targets are written back when something reads them instead of
+at each fence, draws are queued to the GL thread and draw inputs go through a
+persistent ring. HOME went from 3.5 to 6.8 fps on a host that was busy with
+builds; the picture is the same. `T239_GPU_EAGER_WB=1`, `T239_GPU_SYNC_GL=1` and
+`T239_GPU_NO_RING=1` turn each part off and `T239_GPU_STATS=1` prints counters.
+A guest CPU read of a block-linear target sees old data until a scanout, VIC
+blit, pause or snapshot. lichii translates to Maxwell and is not usable with our
+renderer; its opcode notes can help with LDGSTS, HMMA, SURED and SUATOM.
+
+Tools: `tools/nand_install.py` grows a NAND image and installs NSPs (NCAs to
+USER:/Contents/registered, meta and tickets to USER:/Contents/pending for the
+guest). `console-dumper/` is read-only homebrew that records what the real
+console answers, to replace our guesses. Its output is private.
 
 ## Next steps, in order
 
-1. Cold boot from the completed-setup NAND, unlock, and confirm HOME opens and
-   the HOME button works without GDB. Save a new snapshot and NAND pair.
-2. From HOME, open and close System Settings, the album, the controller and
-   user pages, and the software keyboard. Check audible audio output. eShop and
-   News are out of scope.
-3. Fix dropped quick presses (setup screens run at about 15 fps; 2 of 3 fast
-   D-pad presses registered on HOME).
-4. Verify GPU acquire timing while HOME reuses buffers. The GPU currently
+1. Titles: spl key engine, NCA and concatenation-file support in our FS, real
+   ncm for the user storage, and application records, until an installed title
+   shows on HOME and starts. (In progress in the Ozone `titles` branch.)
+2. Audio: route PCM from the APE to the host. Entering sleep makes audio abort
+   (svc::Break in its suspend path, after unmodelled registers at 0x0a700014 and
+   0x0a700070-80), so also model the ADSP power-down. (In progress, `audio-out`.)
+   Then test sleep and wake.
+3. Bring the replacement modules closer to stock. Known differences:
+   - spl: 6000 takes no input or output, 6001 is missing, general command 2 is
+     the first 0xD bytes of ConfigItem 8 byte-swapped, 5 is GetConfigWithBuffer;
+     SMC GetConfig mostly returns 0.
+   - fs: about 60 commands missing, `fs:stcfg` missing, IDeviceOperator still
+     serves commands Switch 2 removed (0-117, 400-402), GetFsVariant and the BIS
+     partition order are guesses.
+   - bpmpmr: GetClkrstStateTableCount and per-device clock ranges are guesses.
+   - pm limits are guesses. loader skips the ACID check.
+   - Atmosphere-only features to compile out: sm mitm, pm's
+     AtmosphereGetProcessInfo, loader's hbl override and exefs patches, no_aslr.
+   Use the console dump once it exists.
+4. A fork branch that serves kaihen's FS and RO behaviour as if it were the
+   system firmware: LayeredFS paths under sdmc:/kaihen natively in our FS, its
+   `ro` module, and its HEN program 0x3a.
+5. Speed: profile on an idle host. Fix dropped quick presses.
+6. Verify GPU acquire timing while HOME reuses buffers. The GPU currently
    continues past an unsatisfied acquire. Translate the remaining compute
    programs (LDGSTS 0xfae, HMMA 0x23c) if a visible feature needs them.
-5. Remove fixed process load addresses and verbose traces from the normal boot
+7. Remove fixed process load addresses and verbose traces from the normal boot
    profile.
-6. Later: serve `fs:stcfg` so sdcard and gc run, and emulate the Joy-Con 2
-   rail (I2C exchange, then USB). The virtual_input boot module covers input.
+8. Later: emulate the Joy-Con 2 rail (I2C exchange, then USB). The virtual_input
+   boot module covers input.
    [Nintendo first-time setup](https://en-americas-support.nintendo.com/app/answers/detail/a_id/68482/~/nintendo-switch%C2%A02-first-time-setup)
    [Connector patent summary](https://ninpatentswatch.com/2026/07/20/switch-2-magnetic-connector-communications-and-terminals-detailed/)
 
