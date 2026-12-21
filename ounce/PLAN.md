@@ -986,10 +986,10 @@ console answers, to replace our guesses. Its output is private.
 1. Titles: spl key engine, NCA and concatenation-file support in our FS, real
    ncm for the user storage, and application records, until an installed title
    shows on HOME and starts. (In progress in the Ozone `titles` branch.)
-2. Audio: route PCM from the APE to the host. Entering sleep makes audio abort
-   (svc::Break in its suspend path, after unmodelled registers at 0x0a700014 and
-   0x0a700070-80), so also model the ADSP power-down. (In progress, `audio-out`.)
-   Then test sleep and wake.
+2. Audio: verify non-silent data from a stock guest audio client through
+   ADMA and the host WAV backend. The APE data path and ADSP idle test are
+   implemented. The quiet HOME boot reached MinimumAwake; trace the PSC
+   transition to SleepReady and test wake separately from display blanking.
 3. Bring the replacement modules closer to stock. Known differences:
    - spl: 6000 takes no input or output, 6001 is missing, general command 2 is
      the first 0xD bytes of ConfigItem 8 byte-swapped, 5 is GetConfigWithBuffer;
@@ -1006,9 +1006,10 @@ console answers, to replace our guesses. Its output is private.
    system firmware: LayeredFS paths under sdmc:/kaihen natively in our FS, its
    `ro` module, and its HEN program 0x3a.
 5. Speed: profile on an idle host. Fix dropped quick presses.
-6. Verify GPU acquire timing while HOME reuses buffers. The GPU currently
-   continues past an unsatisfied acquire. Translate the remaining compute
-   programs (LDGSTS 0xfae, HMMA 0x23c) if a visible feature needs them.
+6. Verify the channel waits added in ccbc9fe697 with HOME buffer reuse and
+   overlapping submissions. Check that a delayed producer can signal before
+   the current two-second timeout, including across a snapshot. Translate
+   LDGSTS and HMMA if a visible feature needs them.
 7. Remove fixed process load addresses and verbose traces from the normal boot
    profile.
 8. Later: emulate the Joy-Con 2 rail (I2C exchange, then USB). The virtual_input
@@ -1019,8 +1020,9 @@ console answers, to replace our guesses. Its output is private.
 ### Audio output path (2026-12-21)
 
 `hw/arm/tegra2/t239_ape/t239_ape_audio.c` models the AHUB crossbar, I2S,
-ADMAIF and ADMA; `t239_ape.c` models AMISC. Tested without firmware by
-`python ounce/tools/test_ape_audio.py`. Not yet confirmed in a full boot.
+ADMAIF and ADMA; `t239_ape.c` models AMISC. `test_ape_audio.py` verifies PCM
+contents, transfer timing, capture, continuous mode, AGIC interrupts, ADSP
+idle status and a transfer resumed from a snapshot.
 
 - Blocks (Tegra186+ register layouts, one 64 KiB page each): AXBAR
   0x0a000000, I2S1-6 0x0a020000-0x0a07ffff, ADMAIF 0x0a5c0000 (20 channels,
@@ -1037,7 +1039,25 @@ ADMAIF and ADMA; `t239_ape.c` models AMISC. Tested without firmware by
   are set to 1.536 MHz. I2S3 is taken to be the ALC5658 codec and I2S4 the
   "front-end input" (FEI) processor: inferred from the driver names and the
   capture directions, not proven. `-global t239-ape-audio.output-i2s=4`
-  makes the other one audible.
+  selects the other route for host capture.
+- A quiet cold boot from a private copy of the HOME NAND reached Overlay
+  in 25 seconds. Both I2S3 and I2S4 produced WAV frames, with zero samples
+  on both captures. The live SMMU mappings for ADMA channels 0 and 3 were
+  valid and their PCM source buffers also contained zeros. This points to
+  the software mixer or the absence of a playing client during that test.
+- A boot-time `audout:u` client tried to open a PCM stream but the stock
+  audio service aborted with 0x000c8699. The codec acknowledged its setup
+  writes. The abort came from a host-side ADSP cleanup request that expected
+  lifecycle state 2. Repeat the tone after the guest is fully up to separate
+  early-client timing from a lifecycle error in the running system.
+- The audio trace now retains peak measurements across late buffer starts.
+  A regression plays packets separated by 50 ms and checks the interval
+  peak. Failed DMA reads produce silence on the host output.
+- The quiet guest reached PSC MinimumAwake (state 1) and the display
+  became inactive. The recorded transition produced no ADSP reset after
+  initial boot, and virtual HOME presses did not restore scanout. Capture
+  the PSC requests and acknowledgements before treating this as a full
+  system suspend.
 - AMISC 0x4c/0x50 is the 31.25 MHz system counter, the ADSP's clock.
 - Sleep: audio sends the ADSP suspend messages 3 and 4, then polls AMISC
   every 10 ms until ADSP_STATUS (0x14) has bits 31 and 30 set (L2 idle, L2

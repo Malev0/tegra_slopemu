@@ -182,6 +182,13 @@ def test_streams(repo, qemu, out):
         assert abs(r(CHAN + 0x30) - 960) <= 4
         w(CHAN, 0)
         assert r(CHAN + 0x0c) == 0
+
+        # Repeated late buffers must still contribute to the peak report.
+        w(CHAN + 0x24, 0x08004102)
+        for _ in range(24):
+            step(50 * MS)
+            submit(w, CHAN, 0x34, IOVA, size)
+            step(5 * MS)
         w(I2S3, 0)
         assert r(I2S3 + 0x0c) & 1 == 0
         step(400 * MS)
@@ -192,6 +199,8 @@ def test_streams(repo, qemu, out):
     assert data[start:start + len(pcm)] == pcm, "The WAV file differs from the played samples"
     log = (out / "audio-streams-qemu.log").read_text()
     assert "ch0 start: out ADMAIF1 I2S3, 48000 Hz, 2 channels" in log, log
+    assert any("ch0 out ADMAIF1 I2S3:" in line and "peak 0/" not in line
+               for line in log.splitlines()), "Late playback erased the peak report"
     print("Playback pace, interrupts, position, samples, capture and ring transfers pass")
 
 

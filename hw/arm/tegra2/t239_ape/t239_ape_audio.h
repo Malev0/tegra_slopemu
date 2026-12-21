@@ -33,6 +33,8 @@ typedef struct T239AdmaChannel {
     QEMUTimer *timer;
 
     /* tracing, not migrated */
+    bool trace_started;
+    int64_t trace_last_start_ns;
     int64_t stat_ns;
     uint64_t stat_frames;
     uint32_t stat_transfers;

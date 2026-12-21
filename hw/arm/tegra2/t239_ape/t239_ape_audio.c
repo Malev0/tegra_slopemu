@@ -226,7 +226,9 @@ static void t239_adma_move(T239ApeAudioState *s, T239AdmaChannel *ch, const Stre
     while (len >= st->frame_bytes) {
         uint32_t n = MIN(len, chunk) / st->frame_bytes * st->frame_bytes;
 
-        dma_memory_read(&s->dma_as, addr, buf, n, MEMTXATTRS_UNSPECIFIED);
+        if (dma_memory_read(&s->dma_as, addr, buf, n, MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
+            memset(buf, 0, n);
+        }
         for (uint32_t i = 0; i < n; i += st->frame_bytes) {
             int16_t l = t239_audio_sample(&buf[i], st->sample_bytes, wide);
             int16_t r = st->channels == 1 ? l :
@@ -349,16 +351,23 @@ static void t239_adma_start(T239ApeAudioState *s, unsigned n)
         qemu_log_mask(LOG_UNIMP, "t239-audio: ch%u: unsupported transfer, CTRL 0x%08x\n",
                       n, ch->regs[CH_CTRL]);
     }
-    if (s->trace && !follows) {
+    /* A late buffer is still part of the same stream. Retain interval
+     * statistics across it and log a restart only after a long gap. */
+    if (s->trace && (!ch->trace_started ||
+                     now - ch->trace_last_start_ns >= NANOSECONDS_PER_SECOND)) {
         qemu_log("t239-audio: ch%u start: %s ADMAIF%u I2S%d, %u Hz, %u channels, %u-byte samples, "
                  "%s, %u bytes at 0x%08x\n", n, st.to_ahub ? "out" : "in", st.admaif + 1,
                  st.i2s + 1, SAMPLE_RATE, st.channels, st.sample_bytes,
                  st.continuous ? "continuous" : "once", ch->regs[CH_TC],
                  ch->regs[st.to_ahub ? CH_SOURCE : CH_TARGET]);
+        ch->trace_started = true;
         ch->stat_ns = now;
         ch->stat_frames = 0;
         ch->stat_transfers = 0;
         ch->peak = 0;
+    }
+    if (s->trace) {
+        ch->trace_last_start_ns = now;
     }
     ch->running = true;
     ch->done = 0;
