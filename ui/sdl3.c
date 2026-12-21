@@ -43,6 +43,10 @@ typedef struct Sdl3Console {
     DisplayChangeListener dcl;
     DisplaySurface *surface;
     SDL_Texture *texture;
+    SDL_Rect dirty;
+    bool pixels_pending;
+    bool surface_pending;
+    bool fit_pending;
     void *metal_pb;
     QKbdState *kbd;
     char *label;
@@ -128,19 +132,33 @@ static bool sdl3_bind_metal_texture(Sdl3Console *scon)
 static void sdl3_update(DisplayChangeListener *dcl, int x, int y, int w, int h)
 {
     Sdl3Console *scon = container_of(dcl, Sdl3Console, dcl);
-    DisplaySurface *surf = scon->surface;
     SDL_Rect rect = { x, y, w, h };
 
-    if (sdl3_bind_metal_texture(scon)) {
+    if (scon->pixels_pending) {
+        SDL_Rect combined;
+
+        SDL_GetRectUnion(&scon->dirty, &rect, &combined);
+        scon->dirty = combined;
+    } else {
+        scon->dirty = rect;
+        scon->pixels_pending = true;
+    }
+}
+
+static void sdl3_upload_pending(Sdl3Console *scon)
+{
+    DisplaySurface *surface = scon->surface;
+    const SDL_Rect *rect = &scon->dirty;
+
+    scon->pixels_pending = false;
+    if (sdl3_bind_metal_texture(scon) || !scon->texture || !surface) {
         return;
     }
-    if (!scon->texture) {
-        return;
-    }
-    SDL_UpdateTexture(scon->texture, &rect,
-                      (uint8_t *)surface_data(surf) +
-                      surface_bytes_per_pixel(surf) * x + surface_stride(surf) * y,
-                      surface_stride(surf));
+    SDL_UpdateTexture(scon->texture, rect,
+                      (uint8_t *)surface_data(surface) +
+                      surface_bytes_per_pixel(surface) * rect->x +
+                      surface_stride(surface) * rect->y,
+                      surface_stride(surface));
 }
 
 static SDL_PixelFormat sdl3_pixel_format(pixman_format_code_t format)
@@ -190,13 +208,34 @@ static void sdl3_fit_window(void)
                       sdl3_gui_chrome_height(sdl3_num_consoles));
 }
 
+/*
+ * A device can replace the surface on a vCPU thread. SDL texture and
+ * window operations belong to the main thread that polls SDL's events.
+ */
 static void sdl3_switch(DisplayChangeListener *dcl, DisplaySurface *surface)
 {
     Sdl3Console *scon = container_of(dcl, Sdl3Console, dcl);
     DisplaySurface *old = scon->surface;
-    int i = scon - sdl3_consoles;
 
     scon->surface = surface;
+    scon->surface_pending = true;
+    scon->pixels_pending = false;
+    if (surface) {
+        int width = surface_width(surface);
+        int height = surface_height(surface);
+
+        sdl3_update(dcl, 0, 0, width, height);
+        scon->fit_pending |= qemu_console_is_graphic(dcl->con) &&
+            (!old || surface_width(old) != width || surface_height(old) != height);
+    }
+}
+
+static void sdl3_rebuild_texture(Sdl3Console *scon)
+{
+    DisplaySurface *surface = scon->surface;
+    int i = scon - sdl3_consoles;
+
+    scon->surface_pending = false;
     scon->metal_pb = NULL;
     if (scon->texture) {
         SDL_DestroyTexture(scon->texture);
@@ -224,14 +263,7 @@ static void sdl3_switch(DisplayChangeListener *dcl, DisplaySurface *surface)
         sdl3_gui_consoles[i].height = surface_height(surface);
     }
     /* Text stays sharp when scaled with nearest filtering. */
-    sdl3_gui_consoles[i].smooth = qemu_console_is_graphic(dcl->con);
-    sdl3_update(dcl, 0, 0, surface_width(surface), surface_height(surface));
-
-    if (i == sdl3_active && qemu_console_is_graphic(dcl->con) &&
-        (!old || surface_width(old) != surface_width(surface) ||
-         surface_height(old) != surface_height(surface))) {
-        sdl3_fit_window();
-    }
+    sdl3_gui_consoles[i].smooth = qemu_console_is_graphic(scon->dcl.con);
 }
 
 static void sdl3_select(int i)
@@ -481,6 +513,23 @@ static void sdl3_frame(void)
 
     while (SDL_PollEvent(&ev)) {
         sdl3_handle_event(&ev);
+    }
+
+    for (int i = 0; i < sdl3_num_consoles; i++) {
+        Sdl3Console *scon = &sdl3_consoles[i];
+
+        if (scon->surface_pending) {
+            sdl3_rebuild_texture(scon);
+        }
+        if (scon->pixels_pending) {
+            sdl3_upload_pending(scon);
+        }
+        if (scon->fit_pending) {
+            scon->fit_pending = false;
+            if (i == sdl3_active) {
+                sdl3_fit_window();
+            }
+        }
     }
 
     if (tegra_dc_has_display && tegra_dc_has_display()) {

@@ -8,12 +8,13 @@
 
 #define TYPE_T239_HOST1X_SYNC "t239-host1x-sync"
 
-/* VM apertures at 0x13e40000 + n * 0x10000, one interrupt line each. */
+/* VM apertures at 0x13e40000 + n * 0x10000. */
 #define T239_HOST1X_SYNC_BASE      0x13e40000
 #define T239_HOST1X_SYNC_STRIDE    0x10000
 #define T239_HOST1X_NUM_VMS        6
-/* VM n interrupts on SPI 320 + 8 * n. */
-#define T239_HOST1X_SYNC_SPI(n)    (320 + 8 * (n))
+#define T239_HOST1X_IRQS_PER_VM   8
+#define T239_HOST1X_SYNC_SPI(vm, line) \
+    (320 + T239_HOST1X_IRQS_PER_VM * (vm) + (line))
 
 /* Syncpoint shim (MMIO index T239_HOST1X_NUM_VMS): 64 KiB per syncpoint. */
 #define T239_HOST1X_NUM_SYNCPTS    512

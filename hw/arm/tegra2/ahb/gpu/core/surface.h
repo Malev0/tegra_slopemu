@@ -29,6 +29,7 @@ struct Surface {
     bool pitch_linear = false;
     uint32_t pitch = 0;
     uint32_t block_height_log2 = 0; /* in GOBs */
+    bool turing_color = false;
 
     uint64_t size() const;
     /* Byte offset of pixel (x, y). */

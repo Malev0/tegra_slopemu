@@ -14,33 +14,12 @@
 #include <cmath>
 #include <cstring>
 
+#include "../../../include/tegra_block_linear.h"
 #include "memory.h"
 
 namespace tegra_gpu {
 
 namespace {
-
-/* A GOB is 64 bytes by 8 rows. */
-constexpr uint32_t kGobWidthShift = 6;
-constexpr uint32_t kGobHeightShift = 3;
-constexpr uint32_t kGobShift = kGobWidthShift + kGobHeightShift;
-
-/* Scatter the low bits of @value into the set bits of @mask. */
-constexpr uint32_t pdep(uint32_t value, uint32_t mask)
-{
-    uint32_t result = 0;
-    for (uint32_t bit = 1; mask; bit <<= 1) {
-        const uint32_t lowest = mask & -mask;
-        if (value & bit) {
-            result |= lowest;
-        }
-        mask &= mask - 1;
-    }
-    return result;
-}
-
-constexpr uint32_t kSwizzleXBits = 0b100101111;
-constexpr uint32_t kSwizzleYBits = 0b011010000;
 
 uint32_t div_ceil_shift(uint32_t value, uint32_t shift)
 {
@@ -114,9 +93,9 @@ uint64_t Surface::size() const
         return uint64_t(pitch) * height;
     }
     const uint32_t stride = width * bytes_per_pixel;
-    const uint32_t gobs_x = div_ceil_shift(stride, kGobWidthShift);
-    const uint32_t blocks_y = div_ceil_shift(height, kGobHeightShift + block_height_log2);
-    return (uint64_t(gobs_x) << (kGobShift + block_height_log2)) * blocks_y;
+    const uint32_t gobs_x = div_ceil_shift(stride, TEGRA_GOB_WIDTH_SHIFT);
+    const uint32_t blocks_y = div_ceil_shift(height, TEGRA_GOB_HEIGHT_SHIFT + block_height_log2);
+    return (uint64_t(gobs_x) << (TEGRA_GOB_SHIFT + block_height_log2)) * blocks_y;
 }
 
 uint64_t Surface::offset_bytes(uint32_t xb, uint32_t y) const
@@ -125,15 +104,9 @@ uint64_t Surface::offset_bytes(uint32_t xb, uint32_t y) const
         return uint64_t(y) * pitch + xb;
     }
     const uint32_t stride = width * bytes_per_pixel;
-    const uint32_t gobs_x = div_ceil_shift(stride, kGobWidthShift);
-    const uint64_t block_size = uint64_t(gobs_x) << (kGobShift + block_height_log2);
-    const uint32_t block_y = y >> (kGobHeightShift + block_height_log2);
-    const uint32_t gob_y = (y >> kGobHeightShift) & ((1u << block_height_log2) - 1);
-
-    return block_y * block_size +
-           (uint64_t(xb >> kGobWidthShift) << (kGobShift + block_height_log2)) +
-           (uint64_t(gob_y) << kGobShift) +
-           pdep(xb, kSwizzleXBits) + pdep(y, kSwizzleYBits);
+    const uint32_t gobs_x = div_ceil_shift(stride, TEGRA_GOB_WIDTH_SHIFT);
+    return tegra_block_linear_offset(xb, y, gobs_x, block_height_log2,
+                                     turing_color);
 }
 
 bool Surface::covers_all_bytes() const
@@ -155,9 +128,9 @@ void Surface::row_span(uint32_t xb_end, uint32_t y0, uint32_t y1, uint64_t &begi
         end = uint64_t(y1 - 1) * pitch + xb_end;
         return;
     }
-    const uint32_t gobs_x = div_ceil_shift(width * bytes_per_pixel, kGobWidthShift);
-    const uint64_t block_row = uint64_t(gobs_x) << (kGobShift + block_height_log2);
-    const uint32_t shift = kGobHeightShift + block_height_log2;
+    const uint32_t gobs_x = div_ceil_shift(width * bytes_per_pixel, TEGRA_GOB_WIDTH_SHIFT);
+    const uint64_t block_row = uint64_t(gobs_x) << (TEGRA_GOB_SHIFT + block_height_log2);
+    const uint32_t shift = TEGRA_GOB_HEIGHT_SHIFT + block_height_log2;
     begin = (y0 >> shift) * block_row;
     end = (((y1 - 1) >> shift) + 1) * block_row;
 }

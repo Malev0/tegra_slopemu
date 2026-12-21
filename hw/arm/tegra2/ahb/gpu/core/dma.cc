@@ -105,6 +105,7 @@ private:
             s.width = reg(tex + kTexWidth);
             s.height = reg(tex + kTexHeight);
             s.block_height_log2 = (reg(tex + kTexBlockSize) >> 4) & 0xf;
+            s.turing_color = channel_.ampere();
             side.x = reg(tex + kTexOrigin) & 0xffff;
             side.y = reg(tex + kTexOrigin) >> 16;
         }

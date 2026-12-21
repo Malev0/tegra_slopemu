@@ -31,7 +31,8 @@ enum : uint32_t {
  * One invocation per 32-bit word of the output, byte by byte, so that any
  * bytes per pixel, row length and layer size work. A GOB is 64 bytes by
  * 8 rows; within it, byte x of row y is at
- *   x[3:0] | y[0] << 4 | x[4] << 5 | y[2:1] << 6 | x[5] << 8.
+ *   Maxwell: x[3:0] | y[0] << 4 | x[4] << 5 | y[2:1] << 6 | x[5] << 8.
+ *   Turing:  x[3:0] | y[1:0] << 4 | x[4] << 6 | y[2] << 7 | x[5] << 8.
  */
 const char kSource[] = R"(#version 430
 layout(local_size_x = 64) in;
@@ -46,6 +47,7 @@ layout(location = 5) uniform uint bh;         /* block height, log2 of GOBs */
 layout(location = 6) uniform uint bytes;      /* output bytes */
 layout(location = 7) uniform uint raw_size;
 layout(location = 8) uniform uint layer_bytes; /* raw bytes per layer */
+layout(location = 9) uniform uint turing_color;
 
 uint raw_offset(uint x, uint y)
 {
@@ -53,8 +55,12 @@ uint raw_offset(uint x, uint y)
         return y * pitch + x;
     }
     uint shift = 9u + bh;
-    uint gob = (x & 15u) | ((y & 1u) << 4) | ((x & 16u) << 1) | ((y & 6u) << 5) |
-               ((x & 32u) << 3);
+    uint gob = (x & 15u) | ((x & 32u) << 3);
+    if (turing_color != 0u) {
+        gob |= ((y & 3u) << 4) | ((x & 16u) << 2) | ((y & 4u) << 5);
+    } else {
+        gob |= ((y & 1u) << 4) | ((x & 16u) << 1) | ((y & 6u) << 5);
+    }
     return (y >> (3u + bh)) * (gobs_x << shift) + ((x >> 6) << shift) +
            (((y >> 3) & ((1u << bh) - 1u)) << 9) + gob;
 }
@@ -71,9 +77,15 @@ void raw_position(uint off, out uint x, out uint y)
     uint rem = off % block_size;
     uint in_block = rem & ((1u << shift) - 1u);
     uint gob = in_block & 511u;
-    x = ((rem >> shift) << 6) | (gob & 15u) | ((gob >> 1) & 16u) | ((gob >> 3) & 32u);
-    y = ((off / block_size) << (3u + bh)) + ((in_block >> 9) << 3) +
-        (((gob >> 4) & 1u) | ((gob >> 5) & 6u));
+    x = ((rem >> shift) << 6) | (gob & 15u) | ((gob >> 3) & 32u);
+    y = ((off / block_size) << (3u + bh)) + ((in_block >> 9) << 3);
+    if (turing_color != 0u) {
+        x |= (gob >> 2) & 16u;
+        y |= ((gob >> 4) & 3u) | ((gob >> 5) & 4u);
+    } else {
+        x |= (gob >> 1) & 16u;
+        y |= ((gob >> 4) & 1u) | ((gob >> 5) & 6u);
+    }
 }
 
 uint byte_at(uint index, bool from_raw)
@@ -180,6 +192,7 @@ void Detiler::dispatch(const Surface &s, uint32_t mode, size_t bytes, size_t raw
     glProgramUniform1ui(program_, 6, bytes);
     glProgramUniform1ui(program_, 7, raw_size);
     glProgramUniform1ui(program_, 8, layer_bytes);
+    glProgramUniform1ui(program_, 9, s.turing_color);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, raw_);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, linear_);
 

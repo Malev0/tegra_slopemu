@@ -31,6 +31,7 @@ public:
     uint32_t id() const { return id_; }
     Core &core() { return core_; }
     GpuMemory &memory() { return memory_; }
+    bool ampere() const { return memory_.arch() == TEGRA_GPU_ARCH_GA10B; }
 
     /* Process GPFIFO entries [get, put). */
     void submit(uint64_t gpfifo_base, uint32_t entries, uint32_t get, uint32_t put);
@@ -81,7 +82,6 @@ private:
 
     Mme mme_;
     MmeTu104 mme_tu104_; /* Turing-and-later MME (GA10B channels) */
-    bool ampere() const { return memory_.arch() == TEGRA_GPU_ARCH_GA10B; }
     MmeTu104::MemReadFn mme_mem_read();
     MmeTu104::MemWriteFn mme_mem_write();
     uint32_t macro_method_ = 0; /* Macro being collected, 0 if none. */

@@ -2420,6 +2420,7 @@ static void create_t239_misc(VirtMachineState *vms, DeviceState *smmu)
             qlist_append_int(devs, nvdisplay_dma_devices[i]);
         }
         qdev_prop_set_array(dev, "dma-devices", devs);
+        qdev_prop_set_bit(dev, "panel-clockwise", true);
         object_property_set_link(OBJECT(dev), "smmu", OBJECT(smmu), &error_fatal);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, 0x13800000);
@@ -2435,8 +2436,12 @@ static void create_t239_misc(VirtMachineState *vms, DeviceState *smmu)
         for (i = 0; i < T239_HOST1X_NUM_VMS; i++) {
             sysbus_mmio_map(SYS_BUS_DEVICE(sync), i,
                             T239_HOST1X_SYNC_BASE + i * T239_HOST1X_SYNC_STRIDE);
-            sysbus_connect_irq(SYS_BUS_DEVICE(sync), i,
-                               qdev_get_gpio_in(vms->gic, T239_HOST1X_SYNC_SPI(i)));
+            for (unsigned line = 0; line < T239_HOST1X_IRQS_PER_VM; line++) {
+                unsigned index = i * T239_HOST1X_IRQS_PER_VM + line;
+
+                sysbus_connect_irq(SYS_BUS_DEVICE(sync), index,
+                                   qdev_get_gpio_in(vms->gic, T239_HOST1X_SYNC_SPI(i, line)));
+            }
         }
         sysbus_mmio_map(SYS_BUS_DEVICE(sync), T239_HOST1X_NUM_VMS, T239_HOST1X_SHIM_BASE);
     }

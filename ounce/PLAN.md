@@ -7,14 +7,14 @@ reimplementations (Ozone / Mesosphère / stratosphere, plus our own FS).
 
 ## Current priority
 
-Bring up the stock HOME menu using CPU rendering. Defer full Ampere GPU
-emulation, game rendering and GPU performance work until the menu is
-interactive and System Settings can be opened and closed reliably.
-Keep the memory mappings, synchronization and graphics commands needed by
-the firmware in scope. Stock HOME and Overlay now pass NVN device and queue
-initialization. Audio registers audctl and vi2 completes its initial NVKMS
-modeset. The first stock HOME frame is still pending. See "HOME startup"
-and "Snapshot and display handoff".
+Bring up an interactive stock HOME menu, then verify controller navigation and
+opening and closing System Settings. Use the existing Ampere-to-OpenGL path
+for the commands and shaders HOME needs. Defer general GPU emulation, game
+rendering and GPU performance work. Cold boots now animate the stock console
+and Joy-Con intro in 1920x1080, and a snapshot restores and resumes it. The
+intro loops while it waits for controller attachment. The picture is clean
+and in color since the Turing block-linear layout went in. See the latest
+display bring-up and next steps below.
 
 ## Pieces and where they live
 
@@ -838,27 +838,85 @@ Use only trusted inputs because the emulator enables native semihosting.
   or another sysmodule). The kernel IPC trace (vi2 both directions) is
   in `home-vi2trace.snap`'s kernel.
 
+### HOME release queue and GSP interrupt routing
+
+- A cold run reaches Overlay in 17 to 18 seconds with OpenGL enabled and a
+  targeted trace reaches the first real wait on syncpoint 197 at about 25
+  seconds. HOME's render counter is allocated dynamically (167 or 168 in
+  these runs) and stops at 4. Syncpoints 197 and 198 remain zero.
+- The stalled snapshot gives the same result. Advancing 198 alone leaves the
+  render counter at 4. Advancing 197 once delivers an adraw layer notification
+  and lets HOME reach 5. adraw is active before both injections and vi2 still
+  receives frame events. That single release reproduces the queue stall on the
+  following frame.
+- vi2 accepts four HOME display commits in the cold trace. Both display
+  objects have queued release items whose +0x78 byte stays set, and the
+  callback at vi2+0xe27c0 which clears the byte is never reached. The
+  IGrvisorSession countdown at vi2+0x111bd0 is also never called in that run.
+  The active display job or callback still holding the release reference
+  needs to be identified.
+- vi2 programs VM5 register 0x6654 to 1, then arms syncpoint 4. This is
+  the per-syncpoint interrupt destination at 0x6644 + 4 * 4. Each VM now
+  routes its pending syncpoints to the programmed GIC lines. The display
+  raster-generator semaphore at IOVA 0xe2c90000 produces syncpoint 4.
+  The separate GSP scheduling pair is 193 -> 176.
+  [Linux host1x interrupt routing](https://raw.githubusercontent.com/torvalds/linux/master/drivers/gpu/host1x/hw/intr_hw.c)
+- Routing exposed a second problem. The four other firmware clients wrote
+  0x40000000 to the globally modelled threshold for syncpoint 4 after vi2
+  armed threshold 1. The first raster-generator release then missed vi2's
+  interrupt. Thresholds now belong to each VM, with counters shared.
+  The synthetic test writes both thresholds, routes syncpoint 4 to IRQ 393,
+  reroutes to IRQ 392, and acknowledges it. An older snapshot still loads,
+  using its saved global threshold as the initial threshold in each VM.
+- With both fixes, vi2's active display job drops the pending release
+  reference at vi2+0xe5688, calls the completion at vi2+0xe27c0 and
+  releases 197/198. A cold run reached HOME render 439, then restored at
+  440 and reached 542 without manual fence increments. The intro kept
+  animating and looped on the controller attachment prompt.
+- HOME's scanout consumes the 1920x1080 Ampere render target with window
+  scan direction 5 (column order, reverse X) and a 1080x1920 panel viewport.
+  NVDisplay now applies the window scan direction and presents the portrait
+  panel in its physical landscape orientation. The updated cold boot
+  reached render 256, restored a pixel-identical 1920x1080 frame and then
+  resumed to 355. The same striped edges are visible in the raw detiled
+  1920x1080 input before the window transform. Its alpha was fully opaque
+  and all three color channels were equal in the captured intro frame.
+- `tools/waitfor.py` closes each QMP connection between polls so a fence wait
+  can run alongside screenshots, counter reads and other monitor commands.
+
+- The stripes were a wrong GOB layout. Turing and later color surfaces keep
+  four rows of 16 bytes together (x bits 0x14f, y bits 0xb0) where Maxwell
+  keeps two (0x12f, 0xd0). `Surface::turing_color` selects it for GA10B
+  channels (render targets, textures, copies, inline uploads, the GL
+  detiler) and NVDisplay's scanout always uses it. The attachment
+  animation is now pixel clean, and its gray is the artwork: the blue
+  attachment marks have the right color.
+- ui/sdl3.c: a device can replace the console surface on a vCPU thread.
+  Texture uploads, texture rebuilds and window resizes now happen in the
+  SDL main-thread frame function. The window hung before this when the guest
+  switched to its first landscape surface.
+- Two virtual Joy-Con 2 controllers attached through `hid:dbg` (HDLS work
+  buffer, firmware 23.0.1 structures) take the setup screen past the
+  attachment animation to the startup logo.
+
 ## Next steps, in order
 
-1. Capture a thread and handle dump with the raster fix enabled. A
-   capture before the fix put HOME's main thread in
-   WaitProcessWideKeyAtomic. Match its waiting job to the worker and
-   the guest's current channel and fence. Determine the actual producer
-   of the pending completion and compare it with the fresh and restored
-   behavior. Check whether 197/198 are involved before adding a signal.
-2. Capture the first VIC job, including any host1x channel DMA, class
-   methods, stream ID and completion syncpoint. The VIC register model
-   currently completes Falcon boot. Use the existing host1x parsing
-   code and SeriyOunce's VIC implementation where they match the
-   observed job format. Validate the matching composition and release
-   with a synthetic job before trying the guest again.
-3. Follow HOME's actual GPU submissions into the first stock frame.
-   Implement the Ampere command and shader subset used by HOME. Compute
-   QMD v3 already releases completion semaphores and chat registers
-   its services. Shader execution is still pending.
-4. Verify steady presentation and controller input. Move focus, open
-   System Settings, and return to HOME. Keep CPU rendering as the
-   current milestone and defer full GPU/game rendering.
+1. Keep the virtual controllers as a boot_ounce build option with a host
+   tool that presses buttons, moves sticks and touches the screen. Emulating
+   the Joy-Con 2 rail (I2C exchange, then USB) can come later.
+   [Nintendo first-time setup](https://en-americas-support.nintendo.com/app/answers/detail/a_id/68482/~/nintendo-switch%C2%A02-first-time-setup)
+   [Connector patent summary](https://ninpatentswatch.com/2026/07/20/switch-2-magnetic-connector-communications-and-terminals-detailed/)
+2. Follow the first-time setup from the startup logo to the HOME menu and
+   fix what blocks it. Translate the remaining compute programs (LDGSTS
+   0xfae, HMMA 0x23c) if a visible feature needs them.
+3. Verify GPU acquire timing while HOME reuses buffers. The GPU currently
+   continues past an unsatisfied acquire. Preserve progress through the
+   display and GSP callbacks while a GPU channel waits on a release fence.
+4. Verify controller navigation, opening and closing System Settings, and
+   cold and restored boots through the stock menu. Remove fixed process load
+   addresses and verbose traces from the normal boot profile once verified.
+5. With HOME interactive, check audio output, the album and the other local
+   applets, and System Settings. eShop and News are out of scope.
 
 ### Historical audio notes
 

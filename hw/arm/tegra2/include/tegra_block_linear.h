@@ -30,16 +30,21 @@ static inline uint32_t tegra_gob_pdep(uint32_t value, uint32_t mask)
 
 /* Byte offset of byte column @xb, row @y in a block linear surface. */
 static inline uint64_t tegra_block_linear_offset(uint32_t xb, uint32_t y, uint32_t gobs_x,
-                                    uint32_t block_height_log2)
+                                    uint32_t block_height_log2, bool turing_color)
 {
     uint64_t block_size = (uint64_t)gobs_x << (TEGRA_GOB_SHIFT + block_height_log2);
     uint32_t block_y = y >> (TEGRA_GOB_HEIGHT_SHIFT + block_height_log2);
     uint32_t gob_y = (y >> TEGRA_GOB_HEIGHT_SHIFT) & ((1u << block_height_log2) - 1);
 
+    /* Turing color sectors group four rows before the next 16-byte
+     * column. Maxwell groups two rows. See Mesa NIL's GOB sector tables. */
+    uint32_t x_mask = turing_color ? 0x14f : 0x12f;
+    uint32_t y_mask = turing_color ? 0xb0 : 0xd0;
+
     return block_y * block_size +
            ((uint64_t)(xb >> TEGRA_GOB_WIDTH_SHIFT) << (TEGRA_GOB_SHIFT + block_height_log2)) +
            ((uint64_t)gob_y << TEGRA_GOB_SHIFT) +
-           tegra_gob_pdep(xb, 0x12f) + tegra_gob_pdep(y, 0xd0);
+           tegra_gob_pdep(xb, x_mask) + tegra_gob_pdep(y, y_mask);
 }
 
 #endif

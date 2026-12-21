@@ -455,7 +455,8 @@ private:
                 continue;
             }
             const Surface surface = make_surface(reg64(base + kRtAddressHigh), reg(base + kRtWidth),
-                                                 reg(base + kRtHeight), reg(base + kRtTileMode), bpp);
+                                                 reg(base + kRtHeight), reg(base + kRtTileMode), bpp,
+                                                 channel_.ampere());
             RenderTargetData &t = in.targets[i];
             t.id = targets.acquire(memory, surface, format);
             t.height = surface.height;
@@ -733,6 +734,7 @@ private:
 
         Surface s;
         s.address = t.tic.address();
+        s.turing_color = channel_.ampere();
         s.bytes_per_pixel = format->block_bytes;
         s.width = (t.tic.width() + format->block_width - 1) / format->block_width;
         s.height = (t.tic.height() + format->block_height - 1) / format->block_height;
@@ -902,7 +904,7 @@ private:
 
         const Surface surface = make_surface(reg64(base + kRtAddressHigh), reg(base + kRtWidth),
                                              reg(base + kRtHeight), reg(base + kRtTileMode),
-                                             packed->bytes_per_pixel);
+                                             packed->bytes_per_pixel, channel_.ampere());
         channel_.trace("3d: clear rt%u at 0x%llx %ux%u format 0x%x tile 0x%x rect %u,%u-%u,%u",
                        rt, (unsigned long long)surface.address, surface.width, surface.height,
                        format, reg(base + kRtTileMode), area.x0, area.y0, area.x1, area.y1);
@@ -990,7 +992,8 @@ private:
     }
 
     static Surface make_surface(uint64_t address, uint32_t width, uint32_t height,
-                                uint32_t tile_mode, uint32_t bpp)
+                                uint32_t tile_mode, uint32_t bpp,
+                                bool turing_color = false)
     {
         Surface s;
         s.address = address;
@@ -1004,6 +1007,7 @@ private:
         } else {
             s.width = width;
             s.block_height_log2 = (tile_mode >> 4) & 0xf;
+            s.turing_color = turing_color;
         }
         return s;
     }

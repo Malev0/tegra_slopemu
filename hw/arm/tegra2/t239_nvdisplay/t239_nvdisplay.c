@@ -223,6 +223,7 @@ typedef struct NvDisplayImage {
     uint32_t input_point;
     uint32_t input_size;
     uint32_t output_size;
+    uint32_t scan_direction;
     uint32_t semaphore_handle;
     uint32_t semaphore_ctl;
     uint32_t semaphore_payload_lo;
@@ -275,6 +276,7 @@ struct T239NvDisplayState {
     unsigned trace_reads;     /* log every read for a while after a core PUT */
     unsigned ctxdma_logs;
     QemuConsole *console;
+    bool panel_clockwise;
     NvDisplayWindow windows[T239_NUM_WINDOWS];
     uint32_t pending_viewport;
     uint32_t viewport;
@@ -353,6 +355,10 @@ struct T239NvDisplayState {
 #define NVC67E_SET_PLANAR_STORAGE       0x0230
 #define NVC67E_SET_CONTEXT_DMA_ISO      0x0240
 #define NVC67E_SET_OFFSET               0x0260
+#define NVC67E_SET_SCAN_DIRECTION      0x033c
+#define SCAN_FROM_RIGHT                 (1u << 0)
+#define SCAN_FROM_BOTTOM                (1u << 1)
+#define SCAN_COLUMNS                    (1u << 2)
 #define NVC67E_SET_POINT_IN             0x0290
 #define NVC67E_SET_SIZE_IN              0x0298
 #define NVC67E_SET_SIZE_OUT             0x02a4
@@ -832,19 +838,34 @@ static uint32_t blend_pixel(uint32_t src, uint32_t dst, const NvDisplayBlend *b)
     return result;
 }
 
-static void compose_window(DisplaySurface *surface, const NvDisplayWindow *w)
+static void compose_window(DisplaySurface *surface, const NvDisplayWindow *w,
+                           int width, int height, bool panel_clockwise)
 {
     int x = (int16_t)(w->position & 0xffff);
     int y = (int16_t)(w->position >> 16);
     int left = MAX(0, x);
     int top = MAX(0, y);
-    int right = MIN(surface_width(surface), x + (int)w->width);
-    int bottom = MIN(surface_height(surface), y + (int)w->height);
+    int right = MIN(width, x + (int)w->width);
+    int bottom = MIN(height, y + (int)w->height);
     bool copy = (w->blend.control & COMPOSITION_BYPASS) ||
                 (w->blend.alpha == default_blend.alpha &&
                  w->blend.factors == default_blend.factors);
 
     if (right <= left || bottom <= top) {
+        return;
+    }
+    if (panel_clockwise) {
+        for (int col = left; col < right; col++) {
+            uint32_t *dst = (uint32_t *)(surface_data(surface) +
+                                        col * surface_stride(surface)) +
+                            height - bottom;
+
+            for (int row = bottom - 1; row >= top; row--, dst++) {
+                uint32_t src = w->pixels[(row - y) * w->width + col - x];
+
+                *dst = copy ? src : blend_pixel(src, *dst, &w->blend);
+            }
+        }
         return;
     }
     for (int row = top; row < bottom; row++) {
@@ -869,7 +890,8 @@ static void compose_scanout(T239NvDisplayState *s)
     int width = 0;
     int height = 0;
     DisplaySurface *surface;
-    bool replace;
+    bool replace, panel_clockwise;
+    int out_width, out_height;
 
     /* Only the first head currently drives the QEMU console. */
     for (unsigned i = 0; i < T239_NUM_WINDOWS; i++) {
@@ -913,15 +935,20 @@ static void compose_scanout(T239NvDisplayState *s)
         return;
     }
 
+    /* The built-in panel is portrait in scanout coordinates and mounted
+     * in landscape. External landscape modes already use console axes. */
+    panel_clockwise = s->panel_clockwise && height > width;
+    out_width = panel_clockwise ? height : width;
+    out_height = panel_clockwise ? width : height;
     surface = qemu_console_surface(s->console);
-    replace = !s->scanout_visible || surface_width(surface) != width ||
-              surface_height(surface) != height;
+    replace = !s->scanout_visible || surface_width(surface) != out_width ||
+              surface_height(surface) != out_height;
     if (replace) {
-        surface = qemu_create_displaysurface(width, height);
+        surface = qemu_create_displaysurface(out_width, out_height);
     }
-    memset(surface_data(surface), 0, (size_t)surface_stride(surface) * height);
+    memset(surface_data(surface), 0, (size_t)surface_stride(surface) * out_height);
     for (unsigned i = 0; i < count; i++) {
-        compose_window(surface, layers[i]);
+        compose_window(surface, layers[i], width, height, panel_clockwise);
     }
     if (replace) {
         dpy_gfx_replace_surface(s->console, surface);
@@ -988,7 +1015,7 @@ static bool read_window(T239NvDisplayState *s, const NvDisplayImage *image,
             uint8_t *dst = s->scanout_buffer + (y + row) * row_bytes;
             for (uint32_t x = 0; x < row_bytes; x += 16) {
                 uint64_t src = tegra_block_linear_offset(x, row, gobs,
-                                                         image->block_height);
+                                                         image->block_height, true);
                 memcpy(dst + x, stripe + src, MIN(16, row_bytes - x));
             }
         }
@@ -1093,6 +1120,9 @@ static void window_update(T239NvDisplayState *s, NvDisplayWindow *w,
     size_t row_bytes;
     bool swap_rb;
     bool opaque;
+    bool columns = image->scan_direction & SCAN_COLUMNS;
+    bool from_right = image->scan_direction & SCAN_FROM_RIGHT;
+    bool from_bottom = image->scan_direction & SCAN_FROM_BOTTOM;
     size_t pixels;
 
     if (nvdisp_trace_windows() && !refresh) {
@@ -1137,8 +1167,10 @@ static void window_update(T239NvDisplayState *s, NvDisplayWindow *w,
 
     src_w = image->input_size ? image->input_size & 0xffff : width - src_x;
     src_h = image->input_size ? image->input_size >> 16 : height - src_y;
-    dst_w = image->output_size ? image->output_size & 0xffff : src_w;
-    dst_h = image->output_size ? image->output_size >> 16 : src_h;
+    dst_w = image->output_size ? image->output_size & 0xffff :
+            columns ? src_h : src_w;
+    dst_h = image->output_size ? image->output_size >> 16 :
+            columns ? src_w : src_h;
     if (!src_w || !src_h || src_w > width - src_x || src_h > height - src_y ||
         !dst_w || !dst_h || dst_w > NVDISP_MAX_DIMENSION ||
         dst_h > NVDISP_MAX_DIMENSION) {
@@ -1164,13 +1196,19 @@ static void window_update(T239NvDisplayState *s, NvDisplayWindow *w,
     }
     /* Nearest-neighbor sampling until the NVDisplay filter is modelled. */
     for (uint32_t y = 0; y < dst_h; y++) {
-        uint32_t sy = src_y + y * src_h / dst_h;
-        const uint8_t *src = s->scanout_buffer + sy * row_bytes;
+        uint32_t line = y * (columns ? src_w : src_h) / dst_h;
         uint32_t *dst = w->pixels + y * dst_w;
 
         for (uint32_t x = 0; x < dst_w; x++) {
-            uint32_t sx = src_x + x * src_w / dst_w;
-            uint32_t pixel = ldl_le_p(src + sx * sizeof(uint32_t));
+            uint32_t sample = x * (columns ? src_h : src_w) / dst_w;
+            uint32_t sx = columns ? line : sample;
+            uint32_t sy = columns ? sample : line;
+            uint32_t pixel;
+
+            sx = src_x + (from_right ? src_w - 1 - sx : sx);
+            sy = src_y + (from_bottom ? src_h - 1 - sy : sy);
+            pixel = ldl_le_p(s->scanout_buffer + sy * row_bytes +
+                             sx * sizeof(uint32_t));
 
             if (swap_rb) {
                 pixel = ((pixel & 0xff) << 16) | (pixel & 0xff00ff00) |
@@ -1279,6 +1317,10 @@ static void window_method(T239NvDisplayState *s, NvDisplayWindow *w,
         break;
     case NVC67E_SET_OFFSET:
         image->offset = data;
+        break;
+    case NVC67E_SET_SCAN_DIRECTION:
+        image->scan_direction = data & (SCAN_FROM_RIGHT | SCAN_FROM_BOTTOM |
+                                        SCAN_COLUMNS);
         break;
     case NVC67E_SET_POINT_IN:
         image->input_point = data;
@@ -1679,6 +1721,7 @@ static void t239_nvdisplay_finalize(Object *obj)
 static Property t239_nvdisplay_props[] = {
     DEFINE_PROP_ARRAY("init", T239NvDisplayState, num_init, init, qdev_prop_uint32, uint32_t),
     DEFINE_PROP_LINK("smmu", T239NvDisplayState, smmu, TYPE_DEVICE, DeviceState *),
+    DEFINE_PROP_BOOL("panel-clockwise", T239NvDisplayState, panel_clockwise, false),
     DEFINE_PROP_ARRAY("dma-devices", T239NvDisplayState, num_dma_devices, dma_devices,
                       qdev_prop_uint32, uint32_t),
     DEFINE_PROP_END_OF_LIST(),
@@ -1808,10 +1851,37 @@ static const VMStateDescription vmstate_t239_nvdisplay_blend = {
     },
 };
 
+static int t239_nvdisplay_image_pre_load(void *opaque)
+{
+    NvDisplayImage *image = opaque;
+
+    image->scan_direction = 0;
+    return 0;
+}
+
+static bool t239_nvdisplay_scan_direction_needed(void *opaque)
+{
+    NvDisplayImage *image = opaque;
+
+    return image->scan_direction != 0;
+}
+
+static const VMStateDescription vmstate_t239_nvdisplay_scan_direction = {
+    .name = "t239-nvdisplay-image/scan-direction",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = t239_nvdisplay_scan_direction_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(scan_direction, NvDisplayImage),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static const VMStateDescription vmstate_t239_nvdisplay_image = {
     .name = "t239-nvdisplay-image",
     .version_id = 1,
     .minimum_version_id = 1,
+    .pre_load = t239_nvdisplay_image_pre_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32(handle, NvDisplayImage),
         VMSTATE_UINT32(offset, NvDisplayImage),
@@ -1830,6 +1900,10 @@ static const VMStateDescription vmstate_t239_nvdisplay_image = {
         VMSTATE_UINT32(notifier_ctl, NvDisplayImage),
         VMSTATE_STRUCT(blend, NvDisplayImage, 1, vmstate_t239_nvdisplay_blend, NvDisplayBlend),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_t239_nvdisplay_scan_direction,
+        NULL
     },
 };
 

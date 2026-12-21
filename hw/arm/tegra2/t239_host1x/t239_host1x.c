@@ -6,7 +6,7 @@
  * the counter reaches it. On T239 the syncpoints are reached through VM
  * apertures at 0x13e40000 + n * 0x10000, mapped by:
  *
- *   n  base        client        interrupt (GIC)
+ *   n  base        client        first interrupt (GIC)
  *   0  0x13e40000  nvservices    352 (SPI 320)
  *   1  0x13e50000  gsv1          360 (SPI 328)
  *   2  0x13e60000  -             368 (SPI 336)
@@ -14,14 +14,15 @@
  *   4  0x13e80000  gsv4          384 (SPI 352)
  *   5  0x13e90000  vi2.autogen   392 (SPI 360)
  *
- * All apertures see the same counters and thresholds. Interrupt enables and
- * status are kept per VM, so each client takes only the interrupts it
- * enabled. The layout follows Linux's host1x08 (T234) VM registers, moved
+ * All apertures see the same counters. Thresholds, interrupt enables,
+ * status and routing are kept per VM. Each syncpoint interrupt is
+ * routed to one of eight lines in that VM. The layout follows Linux's host1x08 (T234) VM registers, moved
  * where the T239 firmware's accesses show it (thresholds at 0x9088 instead
  * of 0xa088, enable/disable at 0x6e8c/0x6ed0 instead of 0x770c/0x7790):
  *
  *   0x6400 + 4i  CPU_INCR: each set bit increments syncpoint 32 * i + bit
  *   0x6600 + 4i  THRESH_CPU0_INT_STATUS: pending bits, write 1 to clear
+ *   0x6644 + 4x  SYNCPT_INTR_DEST: interrupt line (0-7) for syncpoint x
  *   0x6e8c + 4i  THRESH_INT_ENABLE_CPU0: write 1 to enable
  *   0x6ed0 + 4i  THRESH_INT_DISABLE: write 1 to disable
  *   0x8080 + 4x  SYNCPT: counter value
@@ -52,6 +53,7 @@
 
 #define SYNC_CPU_INCR         0x6400
 #define SYNC_INT_STATUS       0x6600
+#define SYNC_INTR_DEST        0x6644
 #define SYNC_INT_ENABLE       0x6e8c
 #define SYNC_INT_DISABLE      0x6ed0
 #define SYNC_SYNCPT           0x8080
@@ -69,7 +71,7 @@ typedef struct T239Host1xSyncVm {
     uint32_t int_enable[NUM_WORDS];
     uint32_t int_status[NUM_WORDS];
     unsigned write_logs;
-    qemu_irq irq;
+    qemu_irq irq[T239_HOST1X_IRQS_PER_VM];
 } T239Host1xSyncVm;
 
 struct T239Host1xSyncState {
@@ -79,13 +81,13 @@ struct T239Host1xSyncState {
     unsigned shim_logs;
 
     uint32_t syncpt[NUM_SYNCPTS];
-    uint32_t thresh[NUM_SYNCPTS];
+    uint32_t legacy_thresh[NUM_SYNCPTS]; /* Shared thresholds in version 1. */
     T239Host1xSyncVm vm[T239_HOST1X_NUM_VMS];
 };
 
-static bool syncpt_reached(T239Host1xSyncState *s, unsigned id)
+static bool syncpt_reached(T239Host1xSyncVm *vm, unsigned id)
 {
-    return (int32_t)(s->syncpt[id] - s->thresh[id]) >= 0;
+    return (int32_t)(vm->s->syncpt[id] - vm->regs[SYNC_INT_THRESH / 4 + id]) >= 0;
 }
 
 /* The accessing CPU's link register, to place a guest access in its code. */
@@ -112,24 +114,29 @@ static void host1x_update(T239Host1xSyncState *s)
 {
     for (unsigned n = 0; n < T239_HOST1X_NUM_VMS; n++) {
         T239Host1xSyncVm *vm = &s->vm[n];
-        bool level = false;
+        unsigned levels = 0;
 
         for (unsigned w = 0; w < NUM_WORDS; w++) {
             uint32_t en = vm->int_enable[w];
 
             while (en) {
                 unsigned bit = ctz32(en);
+                unsigned id = w * 32 + bit;
 
                 en &= en - 1;
-                if (syncpt_reached(s, w * 32 + bit)) {
+                if (syncpt_reached(vm, id)) {
                     vm->int_status[w] |= 1u << bit;
                 }
-            }
-            if (vm->int_status[w] & vm->int_enable[w]) {
-                level = true;
+                if (vm->int_status[w] & (1u << bit)) {
+                    unsigned dest = vm->regs[SYNC_INTR_DEST / 4 + id];
+
+                    levels |= 1u << (dest & (T239_HOST1X_IRQS_PER_VM - 1));
+                }
             }
         }
-        qemu_set_irq(vm->irq, level);
+        for (unsigned line = 0; line < T239_HOST1X_IRQS_PER_VM; line++) {
+            qemu_set_irq(vm->irq[line], (levels >> line) & 1);
+        }
     }
 }
 
@@ -140,9 +147,6 @@ static uint64_t host1x_vm_read(void *opaque, hwaddr off, unsigned size)
 
     if (off >= SYNC_SYNCPT && off < SYNC_SYNCPT + 4 * NUM_SYNCPTS) {
         return s->syncpt[(off - SYNC_SYNCPT) / 4];
-    }
-    if (off >= SYNC_INT_THRESH && off < SYNC_INT_THRESH + 4 * NUM_SYNCPTS) {
-        return s->thresh[(off - SYNC_INT_THRESH) / 4];
     }
     if (off >= SYNC_INT_STATUS && off < SYNC_INT_STATUS + 4 * NUM_WORDS) {
         return vm->int_status[(off - SYNC_INT_STATUS) / 4];
@@ -169,7 +173,7 @@ static void host1x_vm_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
                      (unsigned)((off - SYNC_SYNCPT) / 4), (uint32_t)v, host1x_caller_lr());
         }
     } else if (off >= SYNC_INT_THRESH && off < SYNC_INT_THRESH + 4 * NUM_SYNCPTS) {
-        s->thresh[(off - SYNC_INT_THRESH) / 4] = v;
+        vm->regs[off / 4] = v;
         if (host1x_trace()) {
             unsigned id = (off - SYNC_INT_THRESH) / 4;
             qemu_log("t239-host1x-vm%u: thresh syncpt %u = %u (value %u) lr 0x%" PRIx64 "\n",
@@ -177,6 +181,13 @@ static void host1x_vm_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
         }
     } else if (off >= SYNC_INT_STATUS && off < SYNC_INT_STATUS + 4 * NUM_WORDS) {
         vm->int_status[(off - SYNC_INT_STATUS) / 4] &= ~(uint32_t)v;
+    } else if (off >= SYNC_INTR_DEST && off < SYNC_INTR_DEST + 4 * NUM_SYNCPTS) {
+        vm->regs[off / 4] = v;
+        if (host1x_trace()) {
+            qemu_log("t239-host1x-vm%u: route syncpt %u to line %u\n",
+                     vm->index, (unsigned)((off - SYNC_INTR_DEST) / 4),
+                     (unsigned)v & (T239_HOST1X_IRQS_PER_VM - 1));
+        }
     } else if (off >= SYNC_INT_ENABLE && off < SYNC_INT_ENABLE + 4 * NUM_WORDS) {
         vm->int_enable[(off - SYNC_INT_ENABLE) / 4] |= v;
         if (host1x_trace()) {
@@ -272,17 +283,30 @@ static void t239_host1x_sync_reset(DeviceState *dev)
     T239Host1xSyncState *s = T239_HOST1X_SYNC(dev);
 
     memset(s->syncpt, 0, sizeof(s->syncpt));
-    memset(s->thresh, 0, sizeof(s->thresh));
     for (unsigned n = 0; n < T239_HOST1X_NUM_VMS; n++) {
         memset(s->vm[n].regs, 0, APERTURE_SIZE);
         memset(s->vm[n].int_enable, 0, sizeof(s->vm[n].int_enable));
         memset(s->vm[n].int_status, 0, sizeof(s->vm[n].int_status));
     }
+    host1x_update(s);
+}
+
+static bool t239_host1x_has_legacy_thresholds(void *opaque, int version_id)
+{
+    return version_id == 1;
 }
 
 static int t239_host1x_sync_post_load(void *opaque, int version_id)
 {
-    host1x_update(opaque);
+    T239Host1xSyncState *s = opaque;
+
+    if (t239_host1x_has_legacy_thresholds(s, version_id)) {
+        for (unsigned n = 0; n < T239_HOST1X_NUM_VMS; n++) {
+            memcpy(s->vm[n].regs + SYNC_INT_THRESH / 4, s->legacy_thresh,
+                   sizeof(s->legacy_thresh));
+        }
+    }
+    host1x_update(s);
     return 0;
 }
 
@@ -300,12 +324,21 @@ static const VMStateDescription vmstate_t239_host1x_vm = {
 
 static const VMStateDescription vmstate_t239_host1x_sync = {
     .name = "t239-host1x-sync",
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .post_load = t239_host1x_sync_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(syncpt, T239Host1xSyncState, NUM_SYNCPTS),
-        VMSTATE_UINT32_ARRAY(thresh, T239Host1xSyncState, NUM_SYNCPTS),
+        {
+            .name = "thresh",
+            .field_exists = t239_host1x_has_legacy_thresholds,
+            .num = NUM_SYNCPTS,
+            .info = &vmstate_info_uint32,
+            .size = sizeof(uint32_t),
+            .flags = VMS_ARRAY,
+            .offset = vmstate_offset_array(T239Host1xSyncState, legacy_thresh,
+                                           uint32_t, NUM_SYNCPTS),
+        },
         VMSTATE_STRUCT_ARRAY(vm, T239Host1xSyncState, T239_HOST1X_NUM_VMS, 1,
                              vmstate_t239_host1x_vm, T239Host1xSyncVm),
         VMSTATE_END_OF_LIST()
@@ -326,7 +359,9 @@ static void t239_host1x_sync_realize(DeviceState *dev, Error **errp)
         snprintf(name, sizeof(name), "t239-host1x-vm%u", n);
         memory_region_init_io(&vm->iomem, OBJECT(dev), &host1x_vm_ops, vm, name, APERTURE_SIZE);
         sysbus_init_mmio(SYS_BUS_DEVICE(dev), &vm->iomem);
-        sysbus_init_irq(SYS_BUS_DEVICE(dev), &vm->irq);
+        for (unsigned line = 0; line < T239_HOST1X_IRQS_PER_VM; line++) {
+            sysbus_init_irq(SYS_BUS_DEVICE(dev), &vm->irq[line]);
+        }
     }
     memory_region_init_io(&s->shim, OBJECT(dev), &host1x_shim_ops, s, "t239-syncpt-shim",
                           T239_HOST1X_SHIM_SIZE);
@@ -370,7 +405,7 @@ static void host1x_set_debug_dump(Object *obj, Visitor *v, const char *name,
             uint32_t bit = 1u << (id % 32);
             if (s->vm[n].int_enable[id / 32] & bit) {
                 qemu_log("t239-host1x: vm%u waits syncpt %u: value %u thresh %u%s\n",
-                         n, id, s->syncpt[id], s->thresh[id],
+                         n, id, s->syncpt[id], s->vm[n].regs[SYNC_INT_THRESH / 4 + id],
                          (s->vm[n].int_status[id / 32] & bit) ? " (pending)" : "");
             }
         }

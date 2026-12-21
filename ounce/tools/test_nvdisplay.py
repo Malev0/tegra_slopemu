@@ -233,15 +233,51 @@ def run_display_test(repo, qemu, out):
                 submit("overlay", (0x240, 0), (0x200, 0))
                 check("nvdisplay-multi-disable", frame())
 
+                # Use an asymmetric gradient so reversed axes and column order
+                # cannot pass by moving a solid-color rectangle.
+                rgb_pixels = [(x * 7, y * 9, (x + y) * 3)
+                              for y in range(24) for x in range(32)]
+                put(phys + image, bytes(v for r, g, b in rgb_pixels for v in (b, g, r, 0)))
+                submit("base", (0x33C, 3), (0x200, 0))
+                check("nvdisplay-scan-reverse", bytes(v for rgb in reversed(rgb_pixels) for v in rgb))
+                submit("core", (0x204C, 32 << 16 | 24), (0x200, 0))
+                finish_modeset()
+                submit("base", (0x33C, 5), (0x2A4, 32 << 16 | 24), (0x200, 0))
+                check("nvdisplay-portrait-panel", bytes(v for rgb in rgb_pixels for v in rgb))
+
+                # Store the same gradient as Turing color sectors within 64x8 GOBs.
+                tiled = bytearray(32 * 24 * 4)
+                sector_order = ((0, 2, 8, 10), (1, 3, 9, 11),
+                                (4, 6, 12, 14), (5, 7, 13, 15))
+                for i, (r, g, b) in enumerate(rgb_pixels):
+                    y, x = divmod(i, 32)
+                    gob = (y // 8) * 2 + x // 16
+                    sector = sector_order[(y % 8) // 2][(x % 16) // 4]
+                    offset = 512 * gob + 32 * sector + (y % 2) * 16 + (x % 4) * 4
+                    tiled[offset:offset + 4] = bytes((b, g, r, 0))
+                put(phys + inst + 0x2000, struct.pack("<I", 3 | (1 << 20)))
+                put(phys + image, tiled)
+                submit("base", (0x228, 0), (0x200, 0))
+                check("nvdisplay-turing-sectors", bytes(v for rgb in rgb_pixels for v in rgb))
+
+                put(phys + inst + 0x2000, image_ctx)
+
+                put(phys + image, struct.pack("<I", 0x000000ff) * (32 * 24))
+                submit("core", (0x204C, 24 << 16 | 32), (0x200, 0))
+                finish_modeset()
+                submit("base", (0x33C, 0), (0x2A4, 0), (0x200, 0))
+                check("nvdisplay-scan-reset", frame())
+
                 submit("core", (0x200c, 76800), (0x2064, 24 << 16 | 32), (0x200, 0))
                 finish_modeset(expect_clock=True)
                 qmp("cont")
+                frame_events = 0x6C
                 wr(0x6364, 0xc7980000)
                 qt("clock_step 9999999")
                 assert read_reg(0x1800) == 0
                 assert read_reg(0x6364) == 0xc7980000
                 qt("clock_step 1")
-                assert read_reg(0x1800) == 4
+                assert read_reg(0x1800) == frame_events
                 assert read_reg(0x6364) == 0x47980000
                 assert read_reg(0x1ec0) == 0
                 assert_display_irq(False)
@@ -252,15 +288,23 @@ def run_display_test(repo, qemu, out):
                 assert read_reg(0x1ec0) == 1
                 assert_display_irq(True)
                 wr(0x1800, 0)
-                assert read_reg(0x1800) == 4
+                assert read_reg(0x1800) == frame_events
                 wr(0x1800, 4)
                 assert read_reg(0x1ec0) == 0
+                assert_display_irq(False)
+                non_vblank = frame_events & ~4
+                assert read_reg(0x1800) == non_vblank
+                wr(0x1cc0, non_vblank)
+                wr(0x1d80, non_vblank)
+                assert read_reg(0x1c00) == non_vblank
+                assert_display_irq(True)
+                wr(0x1800, non_vblank)
                 assert_display_irq(False)
                 qt("clock_step 10000000")
                 assert read_reg(0x1ec0) == 1
                 assert_display_irq(True)
 
-                wr(0x1800, 4)
+                wr(0x1800, frame_events)
                 submit("core", (0x200c, 0), (0x200, 0))
                 finish_modeset(expect_clock=True)
                 qt("clock_step 100000000")
@@ -323,6 +367,34 @@ def run_display_test(repo, qemu, out):
                 qt("clock_step 1000000")
                 assert int(qt(f"readl {completion:#x}"), 16) == 35
                 print("GSP scheduler completed both guest-mapped BAR2 syncpoint requests.")
+
+                # vi2 routes the GSP completion (syncpoint 4) to VM5 line 1.
+                vm3 = 0x13E70000
+                vm5 = 0x13E90000
+                gicd = 0x08000000
+                irq0 = 392
+                irq_word, irq_bit = divmod(irq0, 32)
+                pending = gicd + 0x200 + 4 * irq_word
+                qt(f"writel {gicd + 0x100 + 4 * irq_word:#x} {3 << irq_bit:#x}")
+                qt(f"writel {vm5 + 0x9098:#x} 1")
+                qt(f"writel {vm5 + 0x6E8C:#x} 0x10")
+                # Another VM can initialize the same syncpoint's threshold.
+                qt(f"writel {vm3 + 0x9098:#x} 99")
+                qt(f"writel {vm3 + 0x6E8C:#x} 0x10")
+                assert int(qt(f"readl {vm5 + 0x9098:#x}"), 16) == 1
+                assert not (int(qt(f"readl {pending:#x}"), 16) & (3 << irq_bit))
+                qt(f"writel {vm5 + 0x6654:#x} 1")
+                qt("writel 0x60040000 1")
+                assert int(qt(f"readl {vm5 + 0x6600:#x}"), 16) == 0x10
+                assert int(qt(f"readl {vm3 + 0x6600:#x}"), 16) == 0
+                assert (int(qt(f"readl {pending:#x}"), 16) >> irq_bit) & 3 == 2
+                qt(f"writel {vm5 + 0x6654:#x} 0")
+                assert (int(qt(f"readl {pending:#x}"), 16) >> irq_bit) & 3 == 1
+                qt(f"writel {vm5 + 0x9098:#x} 2")
+                qt(f"writel {vm5 + 0x6600:#x} 0x10")
+                assert int(qt(f"readl {vm5 + 0x6600:#x}"), 16) == 0
+                assert not (int(qt(f"readl {pending:#x}"), 16) & (3 << irq_bit))
+                print("Host1x routed and acknowledged the GSP completion interrupt.")
 
                 qmp("quit")
                 vm.wait(timeout=5)

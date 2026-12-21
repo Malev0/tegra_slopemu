@@ -296,7 +296,8 @@ static void fetch_surface(display_window *win, const WindowSource *src, uint8_t 
         for (uint32_t x = 0; x < src->linesize;) {
             uint64_t xb = (uint64_t)src->h_offset + x;
             uint32_t n = MIN(16 - (xb & 15), src->linesize - x);
-            uint64_t off = tegra_block_linear_offset(xb, src->v_offset + y, src->gobs_x, src->bh);
+            uint64_t off = tegra_block_linear_offset(xb, src->v_offset + y,
+                                                         src->gobs_x, src->bh, false);
 
             /* Bytes outside the surface (bad offsets or sizes) are black. */
             if (xb + n > src->stride || off + n > src->size) {

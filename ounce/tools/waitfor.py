@@ -24,12 +24,32 @@ LOG = os.path.join(HERE, '..', 'logs', 'mesosphere-virt.log')
 
 
 class Qmp:
-    def __init__(self):
+    def __init__(self, timeout):
         port = int(os.environ.get('QMP_PORT', '4444'))
-        self.s = socket.create_connection(('127.0.0.1', port), timeout=10)
-        self.f = self.s.makefile('rwb')
-        self._read()
-        self.cmd('qmp_capabilities')
+        self.s = socket.create_connection(('127.0.0.1', port), timeout=timeout)
+        try:
+            self.f = self.s.makefile('rwb')
+        except BaseException:
+            self.s.close()
+            raise
+        try:
+            self._read()
+            self.cmd('qmp_capabilities')
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        try:
+            self.f.close()
+        finally:
+            self.s.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
 
     def _read(self):
         while True:
@@ -73,47 +93,65 @@ def read_log(path):
 def wait_text(path, regex, count, cap, from_end, poll, qmp_resume):
     rx = re.compile(regex, re.MULTILINE)
     start = len(read_log(path)) if from_end else 0
-    t0 = time.time()
-    q = None
-    while time.time() - t0 < cap:
+    t0 = time.monotonic()
+    deadline = t0 + cap
+    while time.monotonic() < deadline:
         text = read_log(path)[start:]
         hits = rx.findall(text)
         if len(hits) >= count:
-            lines = [l for l in text.splitlines() if rx.search(l)]
+            lines = [line for line in text.splitlines() if rx.search(line)]
             last = lines[-1] if lines else str(hits[-1])
-            print('met after %.0fs: %s' % (time.time() - t0, last.strip()[:200]))
+            print('met after %.0fs: %s' % (time.monotonic() - t0, last.strip()[:200]))
             return 0
-        if qmp_resume:
+        remaining = deadline - time.monotonic()
+        if qmp_resume and remaining > 0:
             try:
-                q = q or Qmp()
-                q.resume_if_paused()
-            except Exception:
-                q = None
-        time.sleep(poll)
+                with Qmp(min(1, remaining)) as q:
+                    q.resume_if_paused()
+            except (OSError, RuntimeError):
+                pass
+        time.sleep(max(0, min(poll, deadline - time.monotonic())))
     print('cap %ds reached (%d/%d matches)' % (cap, len(rx.findall(read_log(path)[start:])), count))
     return 1
 
 
 def wait_sync(ids, vmin, stable, cap, poll):
-    q = Qmp()
-    t0 = time.time()
+    t0 = time.monotonic()
+    deadline = t0 + cap
     last = None
-    changed = time.time()
-    while time.time() - t0 < cap:
-        q.resume_if_paused()
-        vals = [q.syncpt(i) for i in ids]
-        if vals != last:
-            last, changed = vals, time.time()
-        if vmin is not None and all(v is not None and v >= vmin for v in vals):
-            break
-        if stable and time.time() - changed >= stable:
-            break
-        time.sleep(poll)
+    changed = t0
+    monitor_error = None
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            # QEMU accepts one QMP client on this socket. Leave room for
+            # snapshots, screenshots and interactive monitor commands.
+            with Qmp(min(1, remaining)) as q:
+                q.resume_if_paused()
+                vals = [q.syncpt(i) for i in ids]
+        except (OSError, RuntimeError) as exc:
+            monitor_error = exc
+            changed = time.monotonic()
+        else:
+            monitor_error = None
+            now = time.monotonic()
+            if vals != last:
+                last, changed = vals, now
+            if all(v is not None for v in vals):
+                if vmin is not None and all(v >= vmin for v in vals):
+                    break
+                if stable and now - changed >= stable:
+                    break
+            else:
+                changed = now
+        time.sleep(max(0, min(poll, deadline - time.monotonic())))
     else:
         print('cap %ds reached' % cap)
-        print(' '.join('%d=%#x' % (i, v or 0) for i, v in zip(ids, last or [])))
+        if monitor_error:
+            print('QMP: %s' % monitor_error)
+        print(' '.join('%d=%s' % (i, '?' if v is None else '%#x' % v)
+                       for i, v in zip(ids, last or [])))
         return 1
-    print('after %.0fs: ' % (time.time() - t0) + ' '.join('%d=%#x' % (i, v or 0) for i, v in zip(ids, last)))
+    print('after %.0fs: ' % (time.monotonic() - t0) + ' '.join('%d=%#x' % (i, v or 0) for i, v in zip(ids, last)))
     return 0
 
 
