@@ -6,6 +6,7 @@
   pad.py l+r --hold 1.5    press buttons together, for 1.5 seconds
   pad.py ls-down           push the left stick down (ls-/rs- left right up down)
   pad.py touch:960,540     tap the 1920x1080 screen
+  pad.py detach-right      take a Joy-Con off (attach-/detach- left right)
   pad.py wait:2            pause between actions
 
 Needs the virtual_input boot module. The keys match the QEMU window's; see
@@ -45,12 +46,22 @@ def events(action, down):
     return result
 
 
+def attach(port, action):
+    verb, side = action.split("-")
+    execute(port, "qom-set", {"path": "/machine/virtual-input", "property": side + "-attached",
+                              "value": verb == "attach"})
+
+
 def send(port, batch):
+    execute(port, "input-send-event", {"events": batch})
+
+
+def execute(port, name, arguments):
     # Connect per event: QMP serves one client at a time.
     with socket.create_connection(("127.0.0.1", port), timeout=10) as s, s.makefile("rw") as f:
         f.readline()
         for command in ({"execute": "qmp_capabilities"},
-                        {"execute": "input-send-event", "arguments": {"events": batch}}):
+                        {"execute": name, "arguments": arguments}):
             f.write(json.dumps(command) + "\n")
             f.flush()
             while True:
@@ -61,6 +72,9 @@ def send(port, batch):
                     break
 
 
+ATTACH = [f"{verb}-{side}" for verb in ("attach", "detach") for side in ("left", "right")]
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("actions", nargs="+")
@@ -69,11 +83,15 @@ def main():
     ap.add_argument("--port", type=int, default=4444)
     args = ap.parse_args()
     for action in args.actions:
-        if not action.startswith("wait:"):
+        if not action.startswith("wait:") and action not in ATTACH:
             events(action, True)  # reject typos before pressing anything
     for action in args.actions:
         if action.startswith("wait:"):
             time.sleep(float(action[5:]))
+            continue
+        if action in ATTACH:
+            attach(args.port, action)
+            time.sleep(args.gap)
             continue
         send(args.port, events(action, True))
         try:

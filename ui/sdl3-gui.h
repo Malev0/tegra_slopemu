@@ -31,6 +31,8 @@ typedef struct Sdl3GuiState {
     int rotate; /* effective view rotation, valid if has_rotate */
     bool has_rotate;
     bool rotate_auto; /* the rotation follows the guest */
+    bool has_joycons;
+    bool joycon_attached[2]; /* left, right; valid if has_joycons */
 } Sdl3GuiState;
 
 /* What the user asked for during a frame. */
@@ -41,6 +43,7 @@ typedef struct Sdl3GuiActions {
     bool reset;
     bool quit;
     bool toggle_fullscreen;
+    bool toggle_joycon[2]; /* attach or detach left, right */
     SDL_FRect screen; /* where the console is drawn, in window points; empty if not */
 } Sdl3GuiActions;
 

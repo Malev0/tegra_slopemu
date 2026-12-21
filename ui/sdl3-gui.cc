@@ -7,6 +7,7 @@
 
 #include "sdl3-gui.h"
 
+#include <string>
 #include <algorithm>
 #include <cmath>
 
@@ -42,6 +43,18 @@ void menu_bar(const Sdl3GuiState *state, Sdl3GuiActions *actions)
         ImGui::Separator();
         if (ImGui::MenuItem("Quit")) {
             actions->quit = true;
+        }
+        ImGui::EndMenu();
+    }
+    if (state->has_joycons && ImGui::BeginMenu("Joy-Cons")) {
+        static const char *const names[] = { "left", "right" };
+        static const char *const keys[] = { "F5", "F6" };
+        for (int i = 0; i < 2; i++) {
+            const bool attached = state->joycon_attached[i];
+            const std::string label = std::string(attached ? "Detach " : "Attach ") + names[i];
+            if (ImGui::MenuItem(label.c_str(), keys[i])) {
+                actions->toggle_joycon[i] = true;
+            }
         }
         ImGui::EndMenu();
     }

@@ -15,6 +15,8 @@
 #include "sysemu/runstate.h"
 #include "sysemu/runstate-action.h"
 #include "sysemu/sysemu.h"
+#include "qapi/error.h"
+#include "qom/object.h"
 #include "qapi/qmp/qdict.h"
 #include "qapi/qmp/qjson.h"
 #include "monitor/monitor-internal.h"
@@ -495,8 +497,12 @@ void sdl3_qmp_free(char *response)
     g_free(response);
 }
 
+/* Virtual controllers of the machine (see hw/arm/tegra2/t239_virtual_input). */
+static const char *const sdl3_joycon_props[] = { "left-attached", "right-attached" };
+
 static void sdl3_frame(void)
 {
+    Object *joycons = object_resolve_path("/machine/virtual-input", NULL);
     Sdl3GuiState state = {
         .consoles = sdl3_gui_consoles,
         .num_consoles = sdl3_num_consoles,
@@ -542,12 +548,26 @@ static void sdl3_frame(void)
         }
     }
 
+    if (joycons) {
+        state.has_joycons = true;
+        for (int i = 0; i < 2; i++) {
+            state.joycon_attached[i] =
+                object_property_get_bool(joycons, sdl3_joycon_props[i], &error_abort);
+        }
+    }
+
     sdl3_gui_frame(&state, &actions);
     sdl3_screen = actions.screen;
 
     sdl3_select(actions.select_console);
     if (actions.set_rotate > -2 && tegra_dc_set_rotation_override) {
         tegra_dc_set_rotation_override(actions.set_rotate);
+    }
+    for (int i = 0; i < 2; i++) {
+        if (joycons && actions.toggle_joycon[i]) {
+            object_property_set_bool(joycons, sdl3_joycon_props[i],
+                                     !state.joycon_attached[i], &error_abort);
+        }
     }
     if (actions.toggle_pause) {
         if (runstate_is_running()) {

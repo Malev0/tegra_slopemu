@@ -917,6 +917,12 @@ Use only trusted inputs because the emulator enables native semihosting.
   (`-ShowDisplay`) the left mouse button touches. Keys: arrows D-pad, Z or
   Enter A, X or Backspace B, C X, V Y, Q/E L/R, 1/3 ZL/ZR, WASD and IJKL
   sticks, =/- plus/minus, F1 or Home HOME, F2 capture.
+- A Joy-Con is taken off or put back with the window's Joy-Cons menu, F5
+  (left), F6 (right), or `pad.py detach-right`. A detached one is attached
+  to hid again as a Bluetooth controller. Setup's "Change Play Mode" needs
+  this and now completes.
+- The guest's writes go straight to nand/nand.img, so keep a copy of that
+  file with any snapshot that should be restorable later.
 - The missing selection cursor was SM80 BRX. The jump table's bound may be in
   an earlier block than the branch.
 

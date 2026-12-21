@@ -2892,7 +2892,10 @@ static void machvirt_init(MachineState *machine)
         sysbus_create_simple("t239-hda", 0x03510000, NULL);
         create_t239_pcie(vms);
         create_t239_misc(vms, t239_smmu);
-        sysbus_create_simple(TYPE_T239_VIRTUAL_INPUT, T239_VIRTUAL_INPUT_BASE, NULL);
+        DeviceState *input = qdev_new(TYPE_T239_VIRTUAL_INPUT);
+        object_property_add_child(OBJECT(vms), "virtual-input", OBJECT(input));
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(input), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(input), 0, T239_VIRTUAL_INPUT_BASE);
     }
 
     if (machine->nvdimms_state->is_enabled) {

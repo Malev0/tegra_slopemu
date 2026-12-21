@@ -14,11 +14,14 @@
  *   0x08-0x0c  left, right buttons (HidNpadButton bits; 18 HOME, 19 capture)
  *   0x10-0x1c  left x, left y, right x, right y, signed 16 bit range
  *   0x20-0x24  touch x, y, 0-0x7fff across the landscape screen
+ *   0x28       controllers on the console: bit 0 left, bit 1 right; a detached
+ *              one stays connected wirelessly (F5, F6 or left/right-attached)
  */
 
 #include "qemu/osdep.h"
 #include "hw/sysbus.h"
 #include "qemu/timer.h"
+#include "migration/vmstate.h"
 #include "ui/input.h"
 #include "t239_virtual_input.h"
 
@@ -72,8 +75,11 @@ static const struct {
     { Q_KEY_CODE_K, 3, -1 }, { Q_KEY_CODE_I, 3, 1 },
 };
 
-#define KEY_COUNT (ARRAY_SIZE(button_map) + ARRAY_SIZE(stick_map))
-#define KEY_TOUCH KEY_COUNT
+static const QKeyCode attach_keys[] = { Q_KEY_CODE_F5, Q_KEY_CODE_F6 };
+
+#define KEY_STICK  ARRAY_SIZE(button_map)
+#define KEY_ATTACH (KEY_STICK + ARRAY_SIZE(stick_map))
+#define KEY_TOUCH  (KEY_ATTACH + ARRAY_SIZE(attach_keys))
 
 typedef struct {
     bool down;
@@ -84,7 +90,8 @@ struct T239VirtualInputState {
     SysBusDevice parent_obj;
 
     MemoryRegion iomem;
-    KeyState keys[KEY_COUNT + 1];
+    KeyState keys[KEY_TOUCH + 1];
+    bool attached[2];
     int pointer[2];
     int touch[2];
 };
@@ -126,7 +133,7 @@ static uint32_t read_axis(T239VirtualInputState *s, unsigned axis)
 
     for (unsigned i = 0; i < ARRAY_SIZE(stick_map); i++) {
         if (stick_map[i].axis == axis &&
-            key_active(s, ARRAY_SIZE(button_map) + i)) {
+            key_active(s, KEY_STICK + i)) {
             value += stick_map[i].direction * 0x7fff;
         }
     }
@@ -150,6 +157,8 @@ static uint64_t virtual_input_read(void *opaque, hwaddr offset, unsigned size)
     case 0x20:
     case 0x24:
         return s->touch[(offset - 0x20) / 4];
+    case 0x28:
+        return s->attached[SIDE_LEFT] | s->attached[SIDE_RIGHT] << 1;
     default:
         return 0;
     }
@@ -184,7 +193,15 @@ static void virtual_input_event(DeviceState *dev, QemuConsole *src,
         }
         for (unsigned i = 0; i < ARRAY_SIZE(stick_map); i++) {
             if (stick_map[i].key == code) {
-                set_key(s, ARRAY_SIZE(button_map) + i, key->down);
+                set_key(s, KEY_STICK + i, key->down);
+            }
+        }
+        for (unsigned i = 0; i < ARRAY_SIZE(attach_keys); i++) {
+            if (attach_keys[i] == code) {
+                if (key->down && !s->keys[KEY_ATTACH + i].down) {
+                    s->attached[i] = !s->attached[i];
+                }
+                set_key(s, KEY_ATTACH + i, key->down);
             }
         }
         break;
@@ -248,13 +265,58 @@ static void virtual_input_realize(DeviceState *dev, Error **errp)
         qemu_input_handler_register(dev, &virtual_input_handler));
 }
 
+static bool get_attached(Object *obj, unsigned side)
+{
+    return T239_VIRTUAL_INPUT(obj)->attached[side];
+}
+
+static bool get_left(Object *obj, Error **errp)
+{
+    return get_attached(obj, SIDE_LEFT);
+}
+
+static bool get_right(Object *obj, Error **errp)
+{
+    return get_attached(obj, SIDE_RIGHT);
+}
+
+static void set_left(Object *obj, bool value, Error **errp)
+{
+    T239_VIRTUAL_INPUT(obj)->attached[SIDE_LEFT] = value;
+}
+
+static void set_right(Object *obj, bool value, Error **errp)
+{
+    T239_VIRTUAL_INPUT(obj)->attached[SIDE_RIGHT] = value;
+}
+
+static void virtual_input_init(Object *obj)
+{
+    T239VirtualInputState *s = T239_VIRTUAL_INPUT(obj);
+
+    s->attached[SIDE_LEFT] = s->attached[SIDE_RIGHT] = true;
+}
+
+/* The rest is live host input. */
+static const VMStateDescription virtual_input_vmstate = {
+    .name = TYPE_T239_VIRTUAL_INPUT,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL_ARRAY(attached, T239VirtualInputState, 2),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static void virtual_input_class_init(ObjectClass *klass, void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
-    /* Holds only host input state, so there is nothing to migrate. */
+    dc->vmsd = &virtual_input_vmstate;
     dc->realize = virtual_input_realize;
     dc->reset = virtual_input_reset;
+    object_class_property_add_bool(klass, "left-attached", get_left, set_left);
+    object_class_property_add_bool(klass, "right-attached", get_right, set_right);
 }
 
 static const TypeInfo virtual_input_types[] = {
@@ -262,6 +324,7 @@ static const TypeInfo virtual_input_types[] = {
         .name = TYPE_T239_VIRTUAL_INPUT,
         .parent = TYPE_SYS_BUS_DEVICE,
         .instance_size = sizeof(T239VirtualInputState),
+        .instance_init = virtual_input_init,
         .class_init = virtual_input_class_init,
     },
 };
