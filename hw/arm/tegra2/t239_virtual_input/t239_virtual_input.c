@@ -3,10 +3,11 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
- * This is not a T239 block. It reports the host keyboard as Joy-Con buttons
- * and the host pointer as one touch. The guest's boot_ounce module (built
- * with AMS_OUNCE_BOOT_VIRTUAL_INPUT) polls it and forwards the state to the
- * hid sysmodule until the Joy-Con rail and the touch panel are modelled.
+ * This is not a T239 block. It reports the host keyboard and gamepad as
+ * Joy-Con buttons and the host pointer as one touch. The guest's boot_ounce
+ * module (built with AMS_OUNCE_BOOT_VIRTUAL_INPUT) polls it and forwards the
+ * state to the hid sysmodule until the Joy-Con rail and the touch panel are
+ * modelled.
  *
  * Registers, 32 bits each, read only:
  *   0x00       "PAD1"
@@ -16,14 +17,24 @@
  *   0x20-0x24  touch x, y, 0-0x7fff across the landscape screen
  *   0x28       controllers on the console: bit 0 left, bit 1 right; a detached
  *              one stays connected wirelessly (F5, F6 or left/right-attached)
+ *
+ * The first host gamepad drives the controllers along with the keyboard
+ * (property gamepad=off to ignore it). Its face buttons map by position, so
+ * the east one is A; gamepad-layout=label follows the printed letters instead.
+ * View and Menu together also give HOME, which hosts often keep to themselves.
  */
 
 #include "qemu/osdep.h"
+#include <math.h>
 #include "hw/sysbus.h"
+#include "hw/qdev-properties.h"
+#include "qapi/error.h"
 #include "qemu/timer.h"
+#include "sysemu/runstate.h"
 #include "migration/vmstate.h"
 #include "ui/input.h"
 #include "t239_virtual_input.h"
+#include "t239_gamepad.h"
 
 #define VIRTUAL_INPUT_MAGIC 0x31444150
 /* Short presses stay visible this long, so that slow guest frames see them. */
@@ -31,6 +42,13 @@
 /* The guest forwards changes to HID every 16 ms. Keep releases visible too. */
 #define VIRTUAL_INPUT_RELEASE_NS (32 * SCALE_MS)
 #define VIRTUAL_INPUT_MAX_PENDING 16
+/* How often to read the host pad, and to look for one when there is none. */
+#define PAD_POLL_MS 8
+#define PAD_SCAN_MS 1000
+#define PAD_STICK_DEADZONE (0x7fff * 15 / 100)
+#define PAD_TRIGGER_THRESHOLD (0x7fff / 4)
+/* HidNpadButton bits that belong to the left controller. */
+#define PAD_LEFT_BITS 0x8f950u
 
 OBJECT_DECLARE_SIMPLE_TYPE(T239VirtualInputState, T239_VIRTUAL_INPUT)
 
@@ -78,6 +96,19 @@ static const struct {
     { Q_KEY_CODE_K, 3, -1 }, { Q_KEY_CODE_I, 3, 1 },
 };
 
+/* HidNpadButton bit of each host button below the face buttons. */
+static const uint8_t pad_map[T239_PAD_BUTTONS] = {
+    [T239_PAD_BACK] = 11,           [T239_PAD_START] = 10,
+    [T239_PAD_GUIDE] = 18,          [T239_PAD_SHARE] = 19,
+    [T239_PAD_LEFT_STICK] = 4,      [T239_PAD_RIGHT_STICK] = 5,
+    [T239_PAD_LEFT_SHOULDER] = 6,   [T239_PAD_RIGHT_SHOULDER] = 7,
+    [T239_PAD_LEFT] = 12,           [T239_PAD_UP] = 13,
+    [T239_PAD_RIGHT] = 14,          [T239_PAD_DOWN] = 15,
+};
+
+/* A, B, X, Y for the south, east, west and north buttons of a pad. */
+static const uint8_t pad_face_by_position[] = { 1, 0, 3, 2 };
+
 static const QKeyCode attach_keys[] = { Q_KEY_CODE_F5, Q_KEY_CODE_F6 };
 
 #define KEY_STICK  ARRAY_SIZE(button_map)
@@ -105,6 +136,15 @@ struct T239VirtualInputState {
     bool attached[2];
     int pointer[2];
     int touch[2];
+
+    /* Live host pad state, not migrated. */
+    bool gamepad;
+    char *gamepad_layout;
+    bool layout_by_label;
+    QEMUTimer *pad_timer;
+    uint32_t pad_buttons;
+    int pad_axes[4];
+    bool pad_home_chord;
 };
 
 static void set_key(T239VirtualInputState *s, unsigned index, bool down)
@@ -126,6 +166,19 @@ static bool key_active(T239VirtualInputState *s, unsigned index)
                          now - key->pressed_at < VIRTUAL_INPUT_MIN_NS);
 }
 
+static void hold_button(ButtonState *button, bool down)
+{
+    if (down) {
+        /* Alternate bindings for a held button are the same press. */
+        if (button->held_keys++ == 0 &&
+            button->pending < VIRTUAL_INPUT_MAX_PENDING) {
+            button->pending++;
+        }
+    } else {
+        button->held_keys--;
+    }
+}
+
 static void set_button_key(T239VirtualInputState *s, unsigned index, bool down)
 {
     const ButtonMap *map = &button_map[index];
@@ -136,15 +189,7 @@ static void set_button_key(T239VirtualInputState *s, unsigned index, bool down)
         return;
     }
     key->down = down;
-    if (down) {
-        /* Alternate bindings for a held button are the same press. */
-        if (button->held_keys++ == 0 &&
-            button->pending < VIRTUAL_INPUT_MAX_PENDING) {
-            button->pending++;
-        }
-    } else {
-        button->held_keys--;
-    }
+    hold_button(button, down);
 }
 
 static bool poll_button(ButtonState *button, int64_t now)
@@ -182,10 +227,108 @@ static uint32_t read_buttons(T239VirtualInputState *s, unsigned side)
     return value;
 }
 
+/* The HidNpadButton bits that a host pad holds down. */
+static uint32_t pad_to_buttons(T239VirtualInputState *s,
+                               const T239PadState *pad)
+{
+    bool back = pad->buttons & (1u << T239_PAD_BACK);
+    bool start = pad->buttons & (1u << T239_PAD_START);
+    uint32_t value = 0;
+
+    for (unsigned i = 0; i < T239_PAD_BUTTONS; i++) {
+        if (!(pad->buttons & (1u << i))) {
+            continue;
+        }
+        if (i <= T239_PAD_NORTH) {
+            /* The labels are numbered like the A, B, X, Y bits. */
+            value |= 1u << (s->layout_by_label ? pad->face_labels[i]
+                                               : pad_face_by_position[i]);
+        } else {
+            value |= 1u << pad_map[i];
+        }
+    }
+    if (pad->axes[T239_PAD_LT] > PAD_TRIGGER_THRESHOLD) {
+        value |= 1u << 8;
+    }
+    if (pad->axes[T239_PAD_RT] > PAD_TRIGGER_THRESHOLD) {
+        value |= 1u << 9;
+    }
+
+    /* Neither minus nor plus returns until both are let go. */
+    if (back && start) {
+        s->pad_home_chord = true;
+        value |= 1u << 18;
+    } else if (!back && !start) {
+        s->pad_home_chord = false;
+    }
+    if (s->pad_home_chord) {
+        value &= ~(1u << 10 | 1u << 11);
+    }
+    return value;
+}
+
+/* Radial dead zone, then the full range again. The console's +y is up. */
+static void pad_to_stick(int x, int y, int *out)
+{
+    double r = hypot(x, y);
+    double scale = 0;
+
+    if (r > PAD_STICK_DEADZONE) {
+        scale = MIN((r - PAD_STICK_DEADZONE) / (0x7fff - PAD_STICK_DEADZONE),
+                    1.0) * 0x7fff / r;
+    }
+    out[0] = lrint(x * scale);
+    out[1] = lrint(-y * scale);
+}
+
+/* Called with the BQL held, from a timer or a property setter. */
+static void apply_pad(T239VirtualInputState *s, const T239PadState *pad)
+{
+    uint32_t buttons = pad_to_buttons(s, pad);
+    uint32_t changed = buttons ^ s->pad_buttons;
+
+    for (unsigned bit = 0; changed >> bit; bit++) {
+        if (changed & (1u << bit)) {
+            unsigned side = PAD_LEFT_BITS & (1u << bit) ? SIDE_LEFT
+                                                        : SIDE_RIGHT;
+
+            hold_button(&s->buttons[side][bit], buttons & (1u << bit));
+        }
+    }
+    s->pad_buttons = buttons;
+    pad_to_stick(pad->axes[T239_PAD_LX], pad->axes[T239_PAD_LY],
+                 &s->pad_axes[0]);
+    pad_to_stick(pad->axes[T239_PAD_RX], pad->axes[T239_PAD_RY],
+                 &s->pad_axes[2]);
+}
+
+#ifdef CONFIG_SDL3
+static void poll_pad(void *opaque)
+{
+    T239VirtualInputState *s = opaque;
+    T239PadState pad;
+    bool connected = t239_gamepad_poll(&pad);
+
+    /*
+     * The state is empty without a pad, which releases everything. A paused
+     * guest gets no input, as with the keyboard.
+     */
+    if (runstate_is_running()) {
+        apply_pad(s, &pad);
+    }
+    timer_mod(s->pad_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) +
+                            (connected ? PAD_POLL_MS : PAD_SCAN_MS));
+}
+#endif
+
 static uint32_t read_axis(T239VirtualInputState *s, unsigned axis)
 {
     int value = 0;
 
+    /* A pad stick outside its dead zone wins over the keys. */
+    if (s->pad_axes[axis & ~1] || s->pad_axes[axis | 1]) {
+        return s->pad_axes[axis];
+    }
     for (unsigned i = 0; i < ARRAY_SIZE(stick_map); i++) {
         if (stick_map[i].axis == axis &&
             key_active(s, KEY_STICK + i)) {
@@ -308,17 +451,35 @@ static void virtual_input_reset(DeviceState *dev)
 
     memset(s->keys, 0, sizeof(s->keys));
     memset(s->buttons, 0, sizeof(s->buttons));
+    /* The next poll presses whatever the pad still holds. */
+    s->pad_buttons = 0;
+    memset(s->pad_axes, 0, sizeof(s->pad_axes));
+    s->pad_home_chord = false;
 }
 
 static void virtual_input_realize(DeviceState *dev, Error **errp)
 {
     T239VirtualInputState *s = T239_VIRTUAL_INPUT(dev);
 
+    if (s->gamepad_layout && !strcmp(s->gamepad_layout, "label")) {
+        s->layout_by_label = true;
+    } else if (s->gamepad_layout && strcmp(s->gamepad_layout, "position")) {
+        error_setg(errp, "gamepad-layout must be 'position' or 'label'");
+        return;
+    }
+
     memory_region_init_io(&s->iomem, OBJECT(dev), &virtual_input_ops, s,
                           TYPE_T239_VIRTUAL_INPUT, 0x1000);
     sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem);
     qemu_input_handler_activate(
         qemu_input_handler_register(dev, &virtual_input_handler));
+#ifdef CONFIG_SDL3
+    if (s->gamepad) {
+        /* Start from the main loop, after any display has set up SDL. */
+        s->pad_timer = timer_new_ms(QEMU_CLOCK_REALTIME, poll_pad, s);
+        timer_mod(s->pad_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME));
+    }
+#endif
 }
 
 static bool get_attached(Object *obj, unsigned side)
@@ -346,6 +507,37 @@ static void set_right(Object *obj, bool value, Error **errp)
     T239_VIRTUAL_INPUT(obj)->attached[SIDE_RIGHT] = value;
 }
 
+/*
+ * For tests: act as a host pad holding "buttons lx ly rx ry lt rt" (buttons in
+ * hex, everything numbered as in SDL3, Xbox labels), or none for "".
+ */
+static void set_pad_state(Object *obj, const char *value, Error **errp)
+{
+    T239VirtualInputState *s = T239_VIRTUAL_INPUT(obj);
+    T239PadState pad = {
+        .face_labels = { T239_PAD_LABEL_A, T239_PAD_LABEL_B,
+                         T239_PAD_LABEL_X, T239_PAD_LABEL_Y },
+    };
+    int16_t *a = pad.axes;
+
+    if (s->gamepad) {
+        error_setg(errp, "x-gamepad-state needs gamepad=off");
+    } else if (*value &&
+               sscanf(value, "%x %hd %hd %hd %hd %hd %hd", &pad.buttons,
+                      &a[0], &a[1], &a[2], &a[3], &a[4], &a[5]) != 7) {
+        error_setg(errp, "expected 'buttons lx ly rx ry lt rt'");
+    } else {
+        apply_pad(s, &pad);
+    }
+}
+
+static Property virtual_input_properties[] = {
+    DEFINE_PROP_BOOL("gamepad", T239VirtualInputState, gamepad, true),
+    DEFINE_PROP_STRING("gamepad-layout", T239VirtualInputState,
+                       gamepad_layout),
+    DEFINE_PROP_END_OF_LIST(),
+};
+
 static void virtual_input_init(Object *obj)
 {
     T239VirtualInputState *s = T239_VIRTUAL_INPUT(obj);
@@ -371,6 +563,9 @@ static void virtual_input_class_init(ObjectClass *klass, void *data)
     dc->vmsd = &virtual_input_vmstate;
     dc->realize = virtual_input_realize;
     dc->reset = virtual_input_reset;
+    device_class_set_props(dc, virtual_input_properties);
+    object_class_property_add_str(klass, "x-gamepad-state", NULL,
+                                  set_pad_state);
     object_class_property_add_bool(klass, "left-attached", get_left, set_left);
     object_class_property_add_bool(klass, "right-attached", get_right, set_right);
 }

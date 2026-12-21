@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Check that the T239 virtual controllers deliver short keyboard taps."""
+"""Check the T239 virtual controllers' keyboard taps and gamepad mapping."""
 
 import argparse
 import json
@@ -8,7 +8,9 @@ import socket
 import subprocess
 from pathlib import Path
 
+LEFT_BUTTONS = 0x1fff0008
 RIGHT_BUTTONS = 0x1fff000c
+STICKS = 0x1fff0010
 MS = 1_000_000
 
 
@@ -53,7 +55,131 @@ def test_presses(qmp, qt):
     check(0, "no tap from auto-repeat or overlapping keys")
 
 
-def run(repo, qemu):
+# Host pad buttons, numbered as in SDL3.
+SOUTH, EAST, WEST, NORTH, BACK, GUIDE, START, LSTICK, RSTICK = range(9)
+LB, RB, UP, DOWN, LEFT, RIGHT, SHARE = range(9, 16)
+
+
+def pad_helpers(qmp, qt):
+    def pad(*buttons, lx=0, ly=0, rx=0, ry=0, lt=0, rt=0, connected=True):
+        mask = sum(1 << b for b in buttons)
+        state = f"{mask:x} {lx} {ly} {rx} {ry} {lt} {rt}" if connected else ""
+        qmp("qom-set", path="/machine/virtual-input",
+            property="x-gamepad-state", value=state)
+
+    def read(address):
+        return int(qt(f"readl {address:#x}"), 16)
+
+    def buttons():
+        return read(LEFT_BUTTONS), read(RIGHT_BUTTONS)
+
+    def sticks():
+        values = (read(STICKS + 4 * i) & 0xffffffff for i in range(4))
+        return tuple(v - (v >> 31 << 32) for v in values)
+
+    def advance(ms):
+        qt(f"clock_step {ms * MS}")
+
+    return pad, buttons, sticks, advance
+
+
+def test_pad(qmp, qt):
+    pad, buttons, sticks, advance = pad_helpers(qmp, qt)
+
+    def check(bits, label, *held, **axes):
+        advance(40)
+        pad(*held, **axes)
+        expected = (sum(1 << b for b in bits if b in LEFT_BITS),
+                    sum(1 << b for b in bits if b not in LEFT_BITS))
+        actual = buttons()
+        assert actual == expected, f"{label}: expected {expected}, got {actual}"
+        pad(connected=False)
+        advance(150)
+        assert buttons() == (0, 0), f"{label}: not released"
+
+    LEFT_BITS = {4, 6, 8, 11, 12, 13, 14, 15, 19}
+    for host, bit in ((EAST, 0), (SOUTH, 1), (NORTH, 2), (WEST, 3),
+                      (LSTICK, 4), (RSTICK, 5), (LB, 6), (RB, 7), (START, 10),
+                      (BACK, 11), (LEFT, 12), (UP, 13), (RIGHT, 14), (DOWN, 15),
+                      (GUIDE, 18), (SHARE, 19)):
+        check([bit], f"host button {host}", host)
+    check([], "triggers below the threshold", lt=8000, rt=8000)
+    check([8, 9], "triggers", lt=9000, rt=32767)
+    check([18], "View and Menu give HOME", BACK, START)
+
+    advance(40)
+    pad(BACK, START)
+    assert buttons() == (0, 1 << 18)
+    pad(START)
+    advance(150)
+    assert buttons() == (0, 0), "letting go of View first must not give plus"
+    pad()
+    check([10], "plus after the chord", START)
+
+    # A tap between two guest polls still arrives.
+    advance(40)
+    pad(EAST)
+    pad()
+    advance(250)
+    assert buttons() == (0, 1), "short pad tap"
+    advance(150)
+    assert buttons() == (0, 0)
+
+    # A button stays held while either the key or the pad holds it.
+    def key(down):
+        qmp("input-send-event", events=[
+            {"type": "key", "data": {"key": {"type": "qcode", "data": "z"},
+                                    "down": down}}])
+
+    advance(40)
+    key(True)
+    pad(EAST)
+    assert buttons() == (0, 1)
+    key(False)
+    advance(150)
+    assert buttons() == (0, 1), "pad still holds A"
+    key(True)
+    pad(connected=False)
+    advance(150)
+    assert buttons() == (0, 1), "key still holds A after unplugging"
+    key(False)
+    assert buttons() == (0, 0)
+
+    pad(lx=32767, ly=-32767, rx=3000, ry=-3000)
+    lx, ly, rx, ry = sticks()
+    assert lx == ly and 23000 < lx < 23300, f"diagonal up right: {lx}, {ly}"
+    assert (rx, ry) == (0, 0), "inside the dead zone"
+    pad(lx=-32768, ry=32767)
+    assert sticks() == (-32767, 0, 0, -32767), sticks()
+    pad(lx=19660)
+    assert 17300 < sticks()[0] < 17350, sticks()
+
+    qmp("input-send-event", events=[
+        {"type": "key", "data": {"key": {"type": "qcode", "data": "d"},
+                                "down": True}}])
+    pad(lx=1000)
+    assert sticks()[:2] == (32767, 0), "a resting stick leaves the keys alone"
+    pad(ly=32767)
+    assert sticks()[:2] == (0, -32767), "a deflected stick wins"
+    pad(connected=False)
+    assert sticks() == (32767, 0, 0, 0), "unplugged"
+
+
+def test_label_layout(qmp, qt):
+    pad, buttons, _, advance = pad_helpers(qmp, qt)
+
+    for host, bit in ((SOUTH, 0), (EAST, 1), (WEST, 2), (NORTH, 3)):
+        advance(40)
+        pad(host)
+        assert buttons() == (0, 1 << bit), f"label of host button {host}"
+        pad()
+        advance(150)
+        assert buttons() == (0, 0)
+
+
+def run(repo, qemu, test, *properties):
+    globals_ = [arg for prop in ("gamepad=off",) + properties
+                for arg in ("-global", "t239-virtual-input." + prop)]
     env = os.environ.copy()
     flags = 0
     if os.name == "nt":
@@ -69,7 +195,7 @@ def run(repo, qemu):
         "-accel", "qtest", "-cpu", "max", "-smp", "4", "-m", "4G",
         "-nodefaults", "-display", "none", "-L", str(repo / "pc-bios"),
         "-qtest", f"tcp:127.0.0.1:{port},server=on,wait=off",
-        "-qtest-log", "none", "-qmp", "stdio",
+        "-qtest-log", "none", "-qmp", "stdio", *globals_,
     ], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env,
        creationflags=flags) as vm:
         def qmp(command, **arguments):
@@ -95,7 +221,7 @@ def run(repo, qemu):
                         assert line.startswith("OK"), f"{command} -> {line}"
                         return line[2:].strip()
 
-                    test_presses(qmp, qt)
+                    test(qmp, qt)
             qmp("quit")
             vm.wait(timeout=10)
         finally:
@@ -109,5 +235,8 @@ if __name__ == "__main__":
     binary = "qemu-system-aarch64.exe" if os.name == "nt" else "qemu-system-aarch64"
     parser.add_argument("--qemu", type=Path, default=repo / "build" / binary)
     args = parser.parse_args()
-    run(repo, args.qemu.resolve())
-    print("Virtual controller button taps and holds passed")
+    qemu = args.qemu.resolve()
+    run(repo, qemu, test_presses)
+    run(repo, qemu, test_pad)
+    run(repo, qemu, test_label_layout, "gamepad-layout=label")
+    print("Virtual controller button taps, holds and gamepad mapping passed")

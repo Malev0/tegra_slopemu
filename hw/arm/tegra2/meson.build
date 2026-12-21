@@ -151,6 +151,8 @@ arm_ss.add(files(
   'ahb/host1x/modules/host1x/host1x.c',
   'ahb/host1x/modules/host1x/host1x_module.c',
 ), tegra2_dep)
+# Host gamepad of the virtual controllers.
+arm_ss.add(when: sdl3, if_true: files('t239_virtual_input/t239_gamepad.c'))
 
 # yuzu's Maxwell shader recompiler (frontend, IR passes and GLSL backend), vendored without
 # external dependencies. See ahb/gpu/third_party/yuzu/README.md.
