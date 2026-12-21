@@ -307,7 +307,7 @@ class TestInfoInstall(Base):
                     self.assertFalse(e["attr"] & ni.ATTR_DIR)
             pend = fat.resolve("/Contents/pending")[0]
             names = [e["name"] for e in fat.listdir(pend)]
-            self.assertEqual(names, ["0100000000001000_65536.json"])
+            self.assertEqual(names, ["nca", "0100000000001000_65536.json"])
             m = json.loads(b"".join(fat.iter_content(fat.lookup(pend, names[0]))))
             self.assertEqual(m["title_id"], "0100000000001000")
             self.assertEqual(m["version"], 65536)
