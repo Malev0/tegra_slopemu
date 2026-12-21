@@ -613,7 +613,7 @@ const ComputePipeline *ShaderCache::get_compute(GpuMemory &memory, uint64_t prog
     }
     dump_code(key, 6, entry.code);
 
-    auto pipeline = std::make_unique<ComputePipeline>();
+    auto pipeline = std::make_shared<ComputePipeline>();
     try {
         ComputeEnvironment env(memory, cbufs, entry.code, program, workgroup, shared_memory_size,
                                local_memory_size, entry.cbuf_values);
@@ -679,7 +679,7 @@ bool ShaderCache::translate(const Entry &entry, Variant &variant, GpuMemory &mem
         return false;
     }
 
-    auto pipeline = std::make_unique<GraphicsPipeline>();
+    auto pipeline = std::make_shared<GraphicsPipeline>();
     try {
         std::array<Shader::IR::Program, kNumPrograms> programs;
         for (uint32_t i = kProgramVertexB; i < kNumPrograms; i++) {

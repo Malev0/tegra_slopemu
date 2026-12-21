@@ -64,6 +64,7 @@ void Thread::stop()
         stopping_ = true;
     }
     cond_.notify_all();
+    space_cond_.notify_all();
     if (thread_.joinable()) {
         thread_.join();
     }
@@ -121,6 +122,30 @@ void Thread::main(const std::string &drm_device)
     }
     /* The context must be destroyed while it is still current here. */
     context_.reset();
+}
+
+void Thread::post(std::function<void()> job, size_t bytes)
+{
+    constexpr size_t kMaxJobs = 512;
+    constexpr size_t kMaxBytes = 256u << 20;
+    {
+        std::unique_lock lock(mutex_);
+        space_cond_.wait(lock, [&] {
+            return stopping_ || (jobs_.size() < kMaxJobs &&
+                                 (queued_bytes_ == 0 || queued_bytes_ + bytes <= kMaxBytes));
+        });
+        if (stopping_) {
+            return;
+        }
+        queued_bytes_ += bytes;
+        jobs_.push_back([this, bytes, job = std::move(job)] {
+            job();
+            std::lock_guard lock(mutex_);
+            queued_bytes_ -= bytes;
+            space_cond_.notify_all();
+        });
+    }
+    cond_.notify_all();
 }
 
 void Thread::run(std::function<void()> job)

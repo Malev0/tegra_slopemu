@@ -9,6 +9,7 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 #include "draw.h"
@@ -89,6 +90,8 @@ struct StorageBufferData {
 /* Everything a draw reads from guest memory, gathered by the caller. */
 struct DrawInput {
     const GraphicsPipeline *pipeline = nullptr;
+    /* Keeps @pipeline alive while the draw is queued. */
+    std::shared_ptr<const GraphicsPipeline> pipeline_owner;
     EngineRegs regs{};
     DrawCall call;
     /* Indices from the first one drawn, in call.index_format. */
@@ -106,6 +109,7 @@ struct DrawInput {
 /* Everything a compute dispatch reads from guest memory, gathered by the caller. */
 struct ComputeInput {
     const ComputePipeline *pipeline = nullptr;
+    std::shared_ptr<const ComputePipeline> pipeline_owner;
     std::array<uint32_t, 3> grid{};
     /* kUniformBufferSize bytes each, in binding order. */
     std::vector<std::vector<uint8_t>> uniform_buffers;
@@ -144,6 +148,8 @@ public:
     virtual bool read_target(uint64_t id, const Surface &surface, std::vector<uint8_t> &raw) = 0;
     virtual void clear_target(uint64_t id, const TargetClear &clear) = 0;
     virtual bool clear_depth_target(const DepthClear &clear) { return false; }
+    /* Whether clear_depth_target() can succeed, so callers need not ask. */
+    virtual bool supports_depth_clear() const { return false; }
     virtual void drop_target(uint64_t id) = 0;
 
     /* Whether texture @key is cached as of @seq, so its data need not be read. */

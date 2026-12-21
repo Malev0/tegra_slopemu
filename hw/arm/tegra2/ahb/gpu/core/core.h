@@ -11,6 +11,7 @@
 #include <cstdarg>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -51,6 +52,14 @@ public:
     bool draw(DrawInput &input);
     /* Run a compute dispatch on the renderer's thread; false if it did not run. */
     bool dispatch(ComputeInput &input);
+    /*
+     * Whether draws and dispatches that write no guest memory can be queued
+     * to the renderer's thread (T239_GPU_SYNC_GL=1 turns it off).
+     */
+    bool async_gl() const { return async_gl_; }
+    /* Queue a draw/dispatch that owns everything it reads; it writes no memory. */
+    void draw_queued(DrawInput &&input);
+    void dispatch_queued(ComputeInput &&input);
     bool has_texture(uint64_t key, uint64_t seq) const
     {
         return renderer_ && renderer_->has_texture(key, seq);
@@ -63,8 +72,9 @@ public:
     {
         return renderer_ && renderer_->supports_target(format);
     }
+    /* @raw, if not nullptr, may be moved from. */
     void upload_target(uint64_t id, uint32_t format, const Surface &surface,
-                       const std::vector<uint8_t> *raw);
+                       std::vector<uint8_t> *raw);
     bool read_target(uint64_t id, const Surface &surface, std::vector<uint8_t> &raw);
     void clear_target(uint64_t id, const TargetClear &clear);
     bool clear_depth_target(const DepthClear &clear);
@@ -96,6 +106,8 @@ public:
 
 private:
     void print_stats();
+    /* Wait until the renderer's thread has run everything queued. */
+    void finish_gl();
 #ifdef TEGRA_GPU_HAVE_GL
     /* Run on the GL thread and wait. */
     template <typename F> void gl_sync(F &&job)
@@ -112,7 +124,9 @@ private:
     uint64_t stats_prev_[5] = {};
     bool trace_ = false;
     std::unordered_map<uint32_t, std::unique_ptr<Channel>> channels_;
+    std::mutex log_mutex_; /* the renderer's thread logs too */
     std::unordered_set<std::string> logged_;
+    bool async_gl_ = false;
     ShaderCache shaders_;
     RenderTargetCache targets_;
 #ifdef TEGRA_GPU_HAVE_GL

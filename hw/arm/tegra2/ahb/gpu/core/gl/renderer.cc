@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -365,8 +366,11 @@ public:
         for (auto &[id, program] : programs_) {
             glDeleteProgram(program);
         }
-        for (auto &[key, cached] : textures_) {
-            glDeleteTextures(1, &cached.texture);
+        {
+            std::lock_guard lock(texture_mutex_);
+            for (auto &[key, cached] : textures_) {
+                glDeleteTextures(1, &cached.texture);
+            }
         }
         for (auto &[key, sampler] : samplers_) {
             glDeleteSamplers(1, &sampler);
@@ -385,6 +389,12 @@ public:
 
     bool draw(DrawInput &in) override
     {
+        /* Release the pins has_texture() took for this draw, whatever happens. */
+        struct Unpin {
+            GlRenderer &r;
+            const DrawInput &in;
+            ~Unpin() { r.unpin_textures(in); }
+        } unpin{ *this, in };
         const GLenum mode = primitive_mode(in.call.topology);
         if (mode == GL_NONE) {
             core_.log_once("gpu: gl: unimplemented: topology %u", uint32_t(in.call.topology));
@@ -502,10 +512,33 @@ public:
         return true;
     }
 
+    /*
+     * Called on the thread that queues draws while this one runs earlier
+     * ones. A texture reported present is pinned until the draw that relies
+     * on it has run, so that eviction by a draw queued before it keeps it.
+     */
     bool has_texture(uint64_t key, uint64_t seq) const override
     {
+        std::lock_guard lock(texture_mutex_);
         auto it = textures_.find(key);
-        return it != textures_.end() && it->second.seq >= seq;
+        if (it == textures_.end() || it->second.seq < seq) {
+            return false;
+        }
+        pins_[key]++;
+        return true;
+    }
+
+    void unpin_textures(const DrawInput &in)
+    {
+        std::lock_guard lock(texture_mutex_);
+        for (const TextureData &t : in.textures) {
+            if (t.key && t.data.empty()) {
+                auto it = pins_.find(t.key);
+                if (it != pins_.end() && --it->second == 0) {
+                    pins_.erase(it);
+                }
+            }
+        }
     }
 
     bool supports_target(uint32_t format) const override
@@ -901,11 +934,13 @@ private:
                 auto it = textures_.find(t.key);
                 if (!t.data.empty()) {
                     /* New, or newer contents. */
+                    const GLuint created = create_texture(t);
+                    std::lock_guard lock(texture_mutex_);
                     if (it == textures_.end()) {
                         it = textures_.emplace(t.key, CachedTexture{}).first;
                     }
                     glDeleteTextures(1, &it->second.texture);
-                    it->second = { create_texture(t), t.seq };
+                    it->second = { created, t.seq };
                 }
                 tex = it != textures_.end() ? it->second.texture : 0;
             }
@@ -982,12 +1017,21 @@ private:
     void evict_textures(const DrawInput &in)
     {
         constexpr size_t kMaxTextures = 1024;
+        std::lock_guard lock(texture_mutex_);
         if (textures_.size() <= kMaxTextures) {
             return;
         }
         std::unordered_map<uint64_t, CachedTexture> keep;
         for (const TextureData &t : in.textures) {
             auto it = textures_.find(t.key);
+            if (it != textures_.end()) {
+                keep.insert(*it);
+                textures_.erase(it);
+            }
+        }
+        /* Textures that queued draws rely on must stay. */
+        for (const auto &[key, count] : pins_) {
+            auto it = textures_.find(key);
             if (it != textures_.end()) {
                 keep.insert(*it);
                 textures_.erase(it);
@@ -1069,6 +1113,8 @@ private:
     std::vector<GLuint> ubos_;
     std::vector<GLuint> ssbos_;
     std::unordered_map<uint64_t, GLuint> programs_;
+    mutable std::mutex texture_mutex_; /* textures_ and pins_ against has_texture() */
+    mutable std::unordered_map<uint64_t, uint32_t> pins_;
     std::unordered_map<uint64_t, CachedTexture> textures_;
     std::unordered_map<uint64_t, GLuint> samplers_;
 };

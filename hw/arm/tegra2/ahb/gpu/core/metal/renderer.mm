@@ -598,6 +598,8 @@ public:
         }
     }
 
+    bool supports_depth_clear() const override { return true; }
+
     bool clear_depth_target(const DepthClear &c) override
     {
         @autoreleasepool {

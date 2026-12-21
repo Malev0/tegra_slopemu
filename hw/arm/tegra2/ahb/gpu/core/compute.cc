@@ -461,6 +461,7 @@ private:
 
         ComputeInput in;
         in.pipeline = pipeline;
+        in.pipeline_owner = pipeline->shared_from_this();
         in.grid = { qmd.raster_width(), qmd.raster_height(), qmd.raster_depth() };
         for (const auto &desc : info.constant_buffer_descriptors) {
             for (uint32_t k = 0; k < desc.count; k++) {
@@ -478,6 +479,13 @@ private:
                 gather_storage_buffer(in, cbufs, desc.cbuf_index, desc.cbuf_offset + 16 * k,
                                       desc.is_written);
             }
+        }
+        if (core.async_gl() &&
+            std::none_of(in.storage_buffers.begin(), in.storage_buffers.end(),
+                         [](const StorageBufferData &b) { return b.written; })) {
+            core.dispatch_queued(std::move(in));
+            channel_.log_once("compute: ran program 0x%" PRIx64, program);
+            return;
         }
         if (!core.dispatch(in)) {
             return;

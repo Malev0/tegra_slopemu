@@ -32,8 +32,13 @@ public:
     /* Returns nullptr and sets @error if no context can be created. */
     static std::unique_ptr<Thread> create(const std::string &drm_device, std::string &error);
 
-    /* Run @job on the GL thread and wait for it to finish. */
+    /* Run @job on the GL thread and wait for it to finish (and all queued before it). */
     void run(std::function<void()> job);
+    /*
+     * Queue @job and return. @bytes is the memory it owns, for back-pressure:
+     * blocks while too much is queued. Jobs run in order, also with run().
+     */
+    void post(std::function<void()> job, size_t bytes = 0);
     /* Finish the current job, drop the rest and end the thread; run() does nothing after. */
     void stop();
 
@@ -46,6 +51,8 @@ private:
     std::thread thread_;
     std::mutex mutex_;
     std::condition_variable cond_;
+    std::condition_variable space_cond_;
+    size_t queued_bytes_ = 0;
     std::deque<std::function<void()>> jobs_;
     bool started_ = false;
     bool quit_ = false;

@@ -442,6 +442,7 @@ private:
         GpuMemory &memory = channel_.memory();
         DrawInput in;
         in.pipeline = &pipeline;
+        in.pipeline_owner = pipeline.shared_from_this();
         in.regs = regs();
         in.call = call;
 
@@ -497,6 +498,23 @@ private:
         }
 
         debug_dump_draw(in);
+        const bool writes_memory =
+            std::any_of(in.storage_buffers.begin(), in.storage_buffers.end(),
+                        [](const StorageBufferData &b) { return b.written; });
+        if (core.async_gl() && !writes_memory) {
+            /*
+             * Nothing but the targets changes: queue it. Whether it draws is
+             * not known; marking the targets dirty only costs a write-back.
+             */
+            const auto targets_used = in.targets;
+            core.draw_queued(std::move(in));
+            for (const RenderTargetData &t : targets_used) {
+                if (t.id) {
+                    targets.mark_dirty(t.id);
+                }
+            }
+            return;
+        }
         if (!core.draw(in)) {
             return;
         }

@@ -55,12 +55,17 @@ void Core::submit(const TegraGpuChannelDesc &desc, uint32_t get, uint32_t put)
     if (renderer_) {
 #ifdef TEGRA_GPU_HAVE_GL
         if (gl_) {
-            gl_sync([this] {
+            auto job = [this] {
                 renderer_->flush();
                 if (renderer_->capturing()) {
                     renderer_->end_capture();
                 }
-            });
+            };
+            if (async_gl_) {
+                gl_->post(job);
+            } else {
+                gl_sync(job);
+            }
             return;
         }
 #endif
@@ -131,6 +136,7 @@ bool Core::load(SnapReader &r)
         return false;
     }
     /* Memory was replaced: whatever the renderer holds is stale. */
+    finish_gl(); /* queued draws use the shaders cleared below */
     targets_.reset();
     channels_ = std::move(loaded);
     for (auto &[id, channel] : channels_) {
@@ -144,6 +150,8 @@ bool Core::init_gl(const std::string &drm_device)
 {
     const char *stats = std::getenv("T239_GPU_STATS");
     stats_enabled_ = stats && *stats && *stats != '0';
+    const char *sync = std::getenv("T239_GPU_SYNC_GL");
+    async_gl_ = !(sync && *sync && *sync != '0');
 #ifdef TEGRA_GPU_HAVE_METAL
     (void)drm_device;
     std::string metal_error;
@@ -201,6 +209,70 @@ bool Core::draw(DrawInput &input)
     return renderer_->draw(input);
 }
 
+void Core::finish_gl()
+{
+#ifdef TEGRA_GPU_HAVE_GL
+    if (gl_) {
+        gl_sync([] {});
+    }
+#endif
+}
+
+static size_t input_bytes(const DrawInput &in)
+{
+    size_t n = in.indices.size();
+    for (const auto &s : in.streams) {
+        n += s.data.size();
+    }
+    for (const auto &u : in.uniform_buffers) {
+        n += u.size();
+    }
+    for (const auto &t : in.textures) {
+        n += t.data.size();
+    }
+    for (const auto &b : in.storage_buffers) {
+        n += b.data.size();
+    }
+    return n;
+}
+
+void Core::draw_queued(DrawInput &&input)
+{
+    stats_.draws++;
+#ifdef TEGRA_GPU_HAVE_GL
+    if (gl_ && renderer_) {
+        const size_t bytes = input_bytes(input);
+        auto owned = std::make_shared<DrawInput>(std::move(input));
+        gl_->post([this, owned] { renderer_->draw(*owned); }, bytes);
+        return;
+    }
+#endif
+    if (renderer_) {
+        renderer_->draw(input);
+    }
+}
+
+void Core::dispatch_queued(ComputeInput &&input)
+{
+#ifdef TEGRA_GPU_HAVE_GL
+    if (gl_ && renderer_) {
+        size_t bytes = 0;
+        for (const auto &u : input.uniform_buffers) {
+            bytes += u.size();
+        }
+        for (const auto &b : input.storage_buffers) {
+            bytes += b.data.size();
+        }
+        auto owned = std::make_shared<ComputeInput>(std::move(input));
+        gl_->post([this, owned] { renderer_->dispatch(*owned); }, bytes);
+        return;
+    }
+#endif
+    if (renderer_) {
+        renderer_->dispatch(input);
+    }
+}
+
 bool Core::dispatch(ComputeInput &input)
 {
     if (!renderer_) {
@@ -218,7 +290,7 @@ bool Core::dispatch(ComputeInput &input)
 
 /* Without a renderer there are no targets: supports_target() is false. */
 void Core::upload_target(uint64_t id, uint32_t format, const Surface &surface,
-                         const std::vector<uint8_t> *raw)
+                         std::vector<uint8_t> *raw)
 {
     if (!renderer_) {
         return;
@@ -228,7 +300,15 @@ void Core::upload_target(uint64_t id, uint32_t format, const Surface &surface,
     }
 #ifdef TEGRA_GPU_HAVE_GL
     if (gl_) {
-        gl_sync([&] { renderer_->upload_target(id, format, surface, raw); });
+        if (async_gl_) {
+            auto data = raw ? std::make_shared<std::vector<uint8_t>>(std::move(*raw)) : nullptr;
+            const size_t bytes = data ? data->size() : 0;
+            gl_->post([this, id, format, surface, data] {
+                renderer_->upload_target(id, format, surface, data.get());
+            }, bytes);
+        } else {
+            gl_sync([&] { renderer_->upload_target(id, format, surface, raw); });
+        }
         return;
     }
 #endif
@@ -260,7 +340,11 @@ void Core::clear_target(uint64_t id, const TargetClear &clear)
     }
 #ifdef TEGRA_GPU_HAVE_GL
     if (gl_) {
-        gl_sync([&] { renderer_->clear_target(id, clear); });
+        if (async_gl_) {
+            gl_->post([this, id, clear] { renderer_->clear_target(id, clear); });
+        } else {
+            gl_sync([&] { renderer_->clear_target(id, clear); });
+        }
         return;
     }
 #endif
@@ -274,6 +358,9 @@ bool Core::clear_depth_target(const DepthClear &clear)
     }
 #ifdef TEGRA_GPU_HAVE_GL
     if (gl_) {
+        if (!renderer_->supports_depth_clear()) {
+            return false;
+        }
         bool ok = false;
         gl_sync([&] { ok = renderer_->clear_depth_target(clear); });
         return ok;
@@ -289,7 +376,11 @@ void Core::drop_target(uint64_t id)
     }
 #ifdef TEGRA_GPU_HAVE_GL
     if (gl_) {
-        gl_sync([&] { renderer_->drop_target(id); });
+        if (async_gl_) {
+            gl_->post([this, id] { renderer_->drop_target(id); });
+        } else {
+            gl_sync([&] { renderer_->drop_target(id); });
+        }
         return;
     }
 #endif
@@ -324,6 +415,7 @@ void Core::log_once(const char *fmt, ...)
     va_start(ap, fmt);
     vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
+    std::lock_guard lock(log_mutex_);
     if (logged_.insert(buf).second) {
         host_.log(host_.opaque, buf);
     }

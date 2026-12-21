@@ -30,7 +30,7 @@ class GpuMemory;
 /* Host stages: vertex, tessellation control/evaluation, geometry, fragment. */
 constexpr uint32_t kNumHostStages = 5;
 
-struct GraphicsPipeline {
+struct GraphicsPipeline : std::enable_shared_from_this<GraphicsPipeline> {
     uint64_t id = 0; /* a hash of the GLSL/MSL: equal ids, equal programs */
     std::array<bool, kNumHostStages> present{};
     std::array<std::string, kNumHostStages> glsl;
@@ -40,7 +40,7 @@ struct GraphicsPipeline {
 };
 
 /* A translated SM 8.x compute program. */
-struct ComputePipeline {
+struct ComputePipeline : std::enable_shared_from_this<ComputePipeline> {
     uint64_t id = 0; /* a hash of the GLSL */
     std::string glsl;
     Shader::Info info;
@@ -90,7 +90,7 @@ private:
     };
     struct Variant {
         Dependencies deps;
-        std::unique_ptr<GraphicsPipeline> pipeline; /* nullptr if translation failed */
+        std::shared_ptr<GraphicsPipeline> pipeline; /* nullptr if translation failed; shared with queued draws */
     };
     /*
      * The same code translates differently depending on what it read, e.g.
@@ -119,7 +119,7 @@ private:
     struct ComputeEntry {
         std::vector<uint64_t> code;
         std::vector<std::pair<uint64_t, uint32_t>> cbuf_values; /* index/offset, value */
-        std::unique_ptr<ComputePipeline> pipeline; /* nullptr if translation failed */
+        std::shared_ptr<ComputePipeline> pipeline; /* nullptr if translation failed; shared with queued dispatches */
         bool translated = false;
     };
     std::unordered_map<uint64_t, ComputeEntry> compute_cache_;
