@@ -34,6 +34,7 @@
 #include "tegra_block_linear.h"
 #include "t239_vic.h"
 #include "gpu_flush.h"
+#include "t239_perf.h"
 
 #define VIC_EXECUTE           0x300
 #define VIC_CONFIG_OFFSET     0x708
@@ -206,6 +207,9 @@ void t239_vic_method(T239VicState *s, AddressSpace *as, uint32_t method, uint32_
     }
     s->regs[method / 4] = v;
     if (method == VIC_EXECUTE) {
+        int64_t begin = t239_perf_begin();
+
         vic_execute(s, as);
+        t239_perf_end(T239_PERF_VIC, begin);
     }
 }

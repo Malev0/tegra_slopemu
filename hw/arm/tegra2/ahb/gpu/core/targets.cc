@@ -8,6 +8,7 @@
 #include "targets.h"
 
 #include "core.h"
+#include "../../../include/t239_perf.h"
 
 #include <cstdlib>
 
@@ -117,6 +118,7 @@ void RenderTargetCache::write_back(Entry &e)
     core_.stats().flushes++;
     SurfaceWindow window;
     const Surface &s = e.surface;
+    const int64_t begin = t239_perf_begin();
     /*
      * Our own view: this may run on a thread other than the one that uses
      * e.memory (its translation cache is not shared), and without observer
@@ -130,6 +132,7 @@ void RenderTargetCache::write_back(Entry &e)
         window.store(memory);
         /* Our own write: memory now matches. */
         memory.write_seq(e.begin, e.end - e.begin, e.seq);
+    t239_perf_end(T239_PERF_READBACK, begin);
     } else {
         core_.log_once("gpu: cannot write render target at 0x%llx",
                        (unsigned long long)s.address);

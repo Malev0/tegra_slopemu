@@ -987,6 +987,27 @@ USER:/Contents/registered, meta and tickets to USER:/Contents/pending for the
 guest). `console-dumper/` is read-only homebrew that records what the real
 console answers, to replace our guesses. Its output is private.
 
+### HOME at 60 fps (2026-12-21, night)
+
+HOME presents 57 to 59 frames a second without a display and about 50 with one;
+it was 7 to 8. No host thread was busy before: every window update read,
+converted and blended the surfaces while holding the big QEMU lock, so all guest
+CPUs waited, and this was repeated ten times a second without an update.
+
+- NVDisplay now only latches on an update. A picture is made when a display or
+  screendump asks for one, on a thread without the lock (`render_*` in
+  `t239_nvdisplay.c`), with the pixel loops split over four threads. The window
+  semaphore is therefore released at the latch and not after the read.
+- Render targets are read back through a mapped buffer in system memory. The CPU
+  read video memory before: 22 ms for a 1080p target, now under 5 ms.
+- `T239_PERF=<file>` writes once a second how long submissions, readbacks, the GL
+  thread, compute, VIC, scanout reads and blending take, and how many window
+  updates there were.
+- For a measurement with a display but no window, use `-ShowDisplay` with
+  `SDL_VIDEO_DRIVER=dummy`.
+- VIC blits still run under the lock. HOME does not use VIC; check it when an
+  applet or game does.
+
 ### Sleep and wake (2026-12-21, evening)
 
 The console sleeps about 30 seconds after the lock screen goes idle, wakes with
@@ -1022,8 +1043,8 @@ window; the keyboard and pad.py still work. Face buttons map by position (east i
 A). `-global t239-virtual-input.gamepad-layout=label` follows the letters and
 `gamepad=off` disables it. View and Menu together give HOME, as hosts often
 swallow Guide. The trigger threshold is 25% and the stick dead zone 15%.
-Tried with an Xbox Series X pad over Bluetooth: it works, but some presses are
-lost, probably at HOME's low frame rate.
+Tried with an Xbox Series X pad over Bluetooth: it works. Presses were lost while
+HOME ran at 8 fps; with pad.py none are lost at 60 fps.
 
 ### Titles
 
@@ -1037,9 +1058,8 @@ orphaned contents at boot, hence the staging in Contents/pending.
 
 1. Run the GameChat compute programs that choose between several pointers. They
    are skipped now, which is safe; GameChat itself is untested.
-2. Performance. First HOME: profile on an idle host, raise the frame rate, and
-   check whether controller presses are still lost. Then games, once a title with
-   a valid licence is available.
+2. Performance of games. HOME is at the panel's rate. Needed: a title that may
+   start (valid licence) or homebrew with a real 3D load, then `T239_PERF`.
 3. Boot-test the Ozone `stock-fidelity` branch and merge it with `titles`. Then
    replace guesses with the console dump's values: GetConfig failures
    (2026-0002), GetFsVariant 2, BIS partition sizes, FS stack usage and the clkrst

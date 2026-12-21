@@ -91,6 +91,7 @@
 #include "qemu/timer.h"
 #include "write_tracker.h"
 #include "sysemu/runstate.h"
+#include "t239_perf.h"
 #include "../ahb/gpu/core/gpu_core.h"
 #include "t239_gpu.h"
 #include "../t239_host1x/t239_host1x.h"
@@ -1184,7 +1185,10 @@ static void *t239_gpu_worker(void *opaque)
         s->worker_busy = true;
         qemu_mutex_unlock(&s->queue_lock);
 
+        int64_t begin = t239_perf_begin();
+
         tegra_gpu_core_submit(s->core, &submit->desc, submit->get, submit->put);
+        t239_perf_end(T239_PERF_SUBMIT, begin);
         /* USERD GP_GET is what nvgpu and NVN read back. */
         put_le = cpu_to_le32(submit->put);
         t239_host_phys_write(NULL, submit->userd + 0x88, &put_le, sizeof(put_le));

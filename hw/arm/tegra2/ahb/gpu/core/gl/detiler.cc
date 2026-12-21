@@ -12,6 +12,7 @@
 #include "detiler.h"
 
 #include <algorithm>
+#include <cstring>
 
 #include "../core.h"
 
@@ -163,6 +164,7 @@ Detiler::~Detiler()
 {
     glDeleteBuffers(1, &raw_);
     glDeleteBuffers(1, &linear_);
+    glDeleteBuffers(1, &staging_);
     glDeleteProgram(program_);
 }
 
@@ -232,7 +234,32 @@ void Detiler::to_raw(const Surface &s, std::vector<uint8_t> &raw)
     glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
     dispatch(s, kToRaw, raw.size(), raw.size(), raw.size());
     glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
-    glGetNamedBufferSubData(raw_, 0, raw.size(), raw.data());
+    read_buffer(raw_, raw.data(), raw.size());
+}
+
+/*
+ * Reading a buffer in video memory with the CPU is slow, so have the GPU copy
+ * it to a mapped one in system memory first.
+ */
+void Detiler::read_buffer(GLuint buffer, uint8_t *out, size_t size)
+{
+    if (size > staging_capacity_) {
+        const GLbitfield flags = GL_MAP_READ_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
+        glDeleteBuffers(1, &staging_);
+        glCreateBuffers(1, &staging_);
+        glNamedBufferStorage(staging_, size, nullptr, flags | GL_CLIENT_STORAGE_BIT);
+        staging_map_ = static_cast<const uint8_t *>(glMapNamedBufferRange(staging_, 0, size, flags));
+        staging_capacity_ = staging_map_ ? size : 0;
+    }
+    if (!staging_map_) {
+        glGetNamedBufferSubData(buffer, 0, size, out);
+        return;
+    }
+    glCopyNamedBufferSubData(buffer, staging_, 0, 0, size);
+    const GLsync fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    glClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000);
+    glDeleteSync(fence);
+    std::memcpy(out, staging_map_, size);
 }
 
 } // namespace tegra_gpu::gl

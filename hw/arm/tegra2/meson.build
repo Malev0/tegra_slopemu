@@ -43,6 +43,7 @@ arm_ss.add(files(
   'ahb/usb/usb.c',
   'ahb/usb/xusb.c',
   'ahb/gpu/gpu.c',
+  't239_perf.c',
 
   'apb/pinmuxaux/pinmuxaux.c',
   'apb/fuse/fuse.c',

@@ -6,6 +6,7 @@
  */
 
 #include "thread.h"
+#include "../../../../include/t239_perf.h"
 
 #include <cstdlib>
 #include <set>
@@ -118,7 +119,9 @@ void Thread::main(const std::string &drm_device)
             job = std::move(jobs_.front());
             jobs_.pop_front();
         }
+        const int64_t begin = t239_perf_begin();
         job();
+        t239_perf_end(T239_PERF_GL, begin);
     }
     /* The context must be destroyed while it is still current here. */
     context_.reset();

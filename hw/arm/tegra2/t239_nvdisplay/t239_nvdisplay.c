@@ -30,6 +30,7 @@
 #include "tegra_block_linear.h"
 #include "t239_nvdisplay.h"
 #include "gpu_flush.h"
+#include "t239_perf.h"
 #include "../t239_smmu/t239_smmu.h"
 
 /* Debug traces, all off by default; each env var is read once. */
@@ -235,6 +236,22 @@ typedef struct NvDisplayImage {
     NvDisplayBlend blend;
 } NvDisplayImage;
 
+/* A latched surface, resolved to where scanout reads it. */
+typedef struct NvDisplayScanout {
+    AddressSpace *as;
+    uint64_t addr;
+    uint64_t available;
+    uint32_t pitch;
+    uint32_t block_height;
+    uint32_t format;
+    uint32_t scan_direction;
+    uint32_t width, height;       /* of the surface */
+    uint32_t src_x, src_y;
+    uint32_t src_w, src_h;
+    uint32_t dst_w, dst_h;
+    bool tiled;
+} NvDisplayScanout;
+
 typedef struct NvDisplayWindow {
     NvDisplayImage pending;
     NvDisplayImage interlocked;
@@ -246,17 +263,60 @@ typedef struct NvDisplayWindow {
     uint8_t pending_owner;
     uint8_t owner;
     NvDisplayBlend blend;
-    uint32_t *pixels;
-    size_t pixel_capacity;
+    uint32_t *pixels;         /* migration: from old snapshots, unused */
     uint16_t presentations;
     uint32_t width;
     uint32_t height;
-    uint32_t pixels_bytes;    /* migration: size of pixels in use */
-    /* The image being scanned out, re-read periodically because the hardware
-     * fetches the surface every frame (not migrated: rebuilt from pending). */
-    NvDisplayImage shown;
-    AddressSpace *shown_as;
+    uint32_t pixels_bytes;    /* migration: size of pixels */
+    /* What is scanned out (not migrated: resolved again from pending). */
+    NvDisplayScanout scanout;
+    bool reload;
 } NvDisplayWindow;
+
+typedef struct NvDisplayLayer {
+    unsigned window;
+    NvDisplayScanout scanout;
+    uint32_t position;
+    NvDisplayBlend blend;
+} NvDisplayLayer;
+
+/*
+ * Pictures for the console are made on a thread, so that reading and blending
+ * surfaces does not hold up the guest, and only when a display asks for one.
+ */
+typedef struct NvDisplayRender {
+    QemuThread thread;
+    QemuMutex lock;
+    QemuCond cond;
+    bool quit;
+    bool queued;              /* a job is ready for the thread */
+    QEMUBH *done;
+    bool busy;                /* main loop: from queueing until done has run */
+
+    /* The job, owned by the thread while it is queued. */
+    NvDisplayLayer layers[T239_NUM_WINDOWS];
+    unsigned count;
+    int width, height;        /* in scanout coordinates */
+    bool panel_clockwise;
+    DisplaySurface *surface;  /* kept for the next picture */
+
+    /* The thread's own. */
+    GThreadPool *helpers;
+    QemuSemaphore helped;
+    const NvDisplayLayer *layer;
+    void (*work)(struct NvDisplayRender *render, uint32_t row0, uint32_t row1);
+    uint32_t rows;            /* for work() */
+
+    uint8_t *buffer;
+    size_t buffer_size;
+    uint32_t *offsets;
+    uint32_t offsets_capacity;
+    struct {
+        uint32_t *pixels;     /* last complete picture of a window */
+        size_t capacity;
+        uint32_t width, height;
+    } window[T239_NUM_WINDOWS];
+} NvDisplayRender;
 
 struct T239NvDisplayState {
     SysBusDevice parent_obj;
@@ -287,9 +347,9 @@ struct T239NvDisplayState {
     uint64_t frame_period_ns;
     QEMUTimer *vblank_timer;
     qemu_irq irq;
-    uint8_t *scanout_buffer;
-    size_t scanout_buffer_size;
+    NvDisplayRender render;
     bool scanout_visible;
+    bool scanout_dirty;                   /* latched since the last picture */
     unsigned update_logs;
     unsigned rg_sem_logs;
     unsigned compose_logs;                /* debug only, not migrated */
@@ -461,8 +521,6 @@ static bool resolve_ctxdma(T239NvDisplayState *s, AddressSpace *as, uint32_t han
 #define NVC67E_SET_COMPOSITION_FACTORS 0x02f4
 #define COMPOSITION_BYPASS             (1u << 16)
 
-static void compose_scanout(T239NvDisplayState *s);
-
 static void update_irq(T239NvDisplayState *s)
 {
     uint32_t *r = s->regs;
@@ -533,9 +591,7 @@ static void release_rg_semaphores(T239NvDisplayState *s, unsigned head)
     }
 }
 
-static void refresh_windows(T239NvDisplayState *s);
-
-/* Re-read the scanned-out surfaces every this many frames. */
+/* Read the scanned-out surfaces again after this many frames without a latch. */
 #define NVDISP_REFRESH_FRAMES 6
 
 static void vblank_tick(void *opaque)
@@ -553,10 +609,7 @@ static void vblank_tick(void *opaque)
     s->regs[FE_EVT_HEAD0 / 4] |= HEAD_FRAME_EVENTS;
     release_rg_semaphores(s, 0);
     update_irq(s);
-    if (++s->refresh_tick >= NVDISP_REFRESH_FRAMES) {
-        s->refresh_tick = 0;
-        refresh_windows(s);
-    }
+    s->refresh_tick++;
     timer_mod(s->vblank_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
               s->frame_period_ns);
 }
@@ -716,7 +769,7 @@ static void core_update_finish(T239NvDisplayState *s, AddressSpace *as,
         w->owner = w->pending_owner;
     }
     if (changed) {
-        compose_scanout(s);
+        s->scanout_dirty = true;
     }
 
     if (!(ctl & NOTIFIER_CONTROL_NOTIFY) ||
@@ -819,90 +872,184 @@ static unsigned blend_component(unsigned src, unsigned dst,
     return MIN(255, (src * src_factor + dst * dst_factor + 127) / 255);
 }
 
-static uint32_t blend_pixel(uint32_t src, uint32_t dst, const NvDisplayBlend *b)
+/* Turning pictures in small squares keeps both sides in the cache. */
+#define SQUARE 32
+
+typedef struct NvDisplayBlendFactors {
+    uint8_t src_color, dst_color, src_alpha, dst_alpha;
+} NvDisplayBlendFactors;
+
+static NvDisplayBlendFactors blend_factors(const NvDisplayBlend *b,
+                                           unsigned src_alpha, unsigned dst_alpha)
 {
     /* The color-key comparison is not modelled. */
-    unsigned shift = (b->control & 3) ? 4 : 0;
-    uint32_t factors = b->factors >> shift;
+    uint32_t factors = b->factors >> ((b->control & 3) ? 4 : 0);
     unsigned k1 = b->alpha & 0xff;
     unsigned k2 = (b->alpha >> 8) & 0xff;
-    unsigned src_alpha = src >> 24;
-    unsigned dst_alpha = dst >> 24;
-    unsigned sc = blend_factor(factors & 0xf, k1, k2, src_alpha, dst_alpha);
-    unsigned dc = blend_factor((factors >> 8) & 0xf, k1, k2, src_alpha, dst_alpha);
-    unsigned sa = blend_factor((factors >> 16) & 0xf, k1, k2, src_alpha, dst_alpha);
-    unsigned da = blend_factor((factors >> 24) & 0xf, k1, k2, src_alpha, dst_alpha);
-    uint32_t result = blend_component(src_alpha, dst_alpha, sa, da) << 24;
 
+    return (NvDisplayBlendFactors) {
+        .src_color = blend_factor(factors & 0xf, k1, k2, src_alpha, dst_alpha),
+        .dst_color = blend_factor((factors >> 8) & 0xf, k1, k2, src_alpha, dst_alpha),
+        .src_alpha = blend_factor((factors >> 16) & 0xf, k1, k2, src_alpha, dst_alpha),
+        .dst_alpha = blend_factor((factors >> 24) & 0xf, k1, k2, src_alpha, dst_alpha),
+    };
+}
+
+static bool blend_uses_dst_alpha(const NvDisplayBlend *b)
+{
+    uint32_t factors = b->factors >> ((b->control & 3) ? 4 : 0);
+
+    for (unsigned i = 0; i < 32; i += 8) {
+        unsigned selector = (factors >> i) & 0xf;
+
+        if (selector == 6 || selector == 8) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static inline uint32_t blend_pixel(uint32_t src, uint32_t dst, NvDisplayBlendFactors f)
+{
+    uint32_t result;
+
+    if (f.src_color == 255 && f.src_alpha == 255 && !f.dst_color && !f.dst_alpha) {
+        return src;
+    }
+    if (f.dst_color == 255 && f.dst_alpha == 255 &&
+        ((!f.src_color && !f.src_alpha) || !src)) {
+        return dst;
+    }
+    result = blend_component(src >> 24, dst >> 24, f.src_alpha, f.dst_alpha) << 24;
     for (unsigned i = 0; i < 24; i += 8) {
         result |= blend_component((src >> i) & 0xff, (dst >> i) & 0xff,
-                                  sc, dc) << i;
+                                  f.src_color, f.dst_color) << i;
     }
     return result;
 }
 
-static void compose_window(DisplaySurface *surface, const NvDisplayWindow *w,
-                           int width, int height, bool panel_clockwise)
+/* Rows of a picture that one thread works on; whole squares. */
+#define RENDER_THREADS 4
+
+static uint32_t render_band(const NvDisplayRender *render, unsigned n)
 {
+    return MIN(ROUND_UP(render->rows * n / RENDER_THREADS, SQUARE), render->rows);
+}
+
+static void render_helper(gpointer data, gpointer opaque)
+{
+    NvDisplayRender *render = opaque;
+    unsigned n = GPOINTER_TO_UINT(data);
+
+    render->work(render, render_band(render, n), render_band(render, n + 1));
+    qemu_sem_post(&render->helped);
+}
+
+/* Do @work on @rows rows with all threads. */
+static void render_split(NvDisplayRender *render, uint32_t rows,
+                         void (*work)(NvDisplayRender *, uint32_t, uint32_t))
+{
+    render->work = work;
+    render->rows = rows;
+    for (unsigned n = 1; n < RENDER_THREADS; n++) {
+        g_thread_pool_push(render->helpers, GUINT_TO_POINTER(n), NULL);
+    }
+    work(render, 0, render_band(render, 1));
+    for (unsigned n = 1; n < RENDER_THREADS; n++) {
+        qemu_sem_wait(&render->helped);
+    }
+}
+
+/* Blend the current layer, rows @first to @end in scanout coordinates. */
+static void compose_window(NvDisplayRender *render, uint32_t first, uint32_t end)
+{
+    const NvDisplayLayer *w = render->layer;
+    const uint32_t *pixels = render->window[w->window].pixels;
+    int win_width = render->window[w->window].width;
+    int win_height = render->window[w->window].height;
+    int width = render->width, height = render->height;
+    bool panel_clockwise = render->panel_clockwise;
+    DisplaySurface *surface = render->surface;
     int x = (int16_t)(w->position & 0xffff);
     int y = (int16_t)(w->position >> 16);
     int left = MAX(0, x);
-    int top = MAX(0, y);
-    int right = MIN(width, x + (int)w->width);
-    int bottom = MIN(height, y + (int)w->height);
+    int top = MAX((int)first, y);
+    int right = MIN(width, x + win_width);
+    int bottom = MIN((int)end, y + win_height);
     bool copy = (w->blend.control & COMPOSITION_BYPASS) ||
                 (w->blend.alpha == default_blend.alpha &&
                  w->blend.factors == default_blend.factors);
+    bool by_dst = !copy && blend_uses_dst_alpha(&w->blend);
+    uint8_t *data = surface_data(surface);
+    int stride = surface_stride(surface);
+    NvDisplayBlendFactors factors[256];
 
     if (right <= left || bottom <= top) {
         return;
     }
-    if (panel_clockwise) {
-        for (int col = left; col < right; col++) {
-            uint32_t *dst = (uint32_t *)(surface_data(surface) +
-                                        col * surface_stride(surface)) +
-                            height - bottom;
-
-            for (int row = bottom - 1; row >= top; row--, dst++) {
-                uint32_t src = w->pixels[(row - y) * w->width + col - x];
-
-                *dst = copy ? src : blend_pixel(src, *dst, &w->blend);
-            }
+    if (!copy && !by_dst) {
+        for (unsigned a = 0; a < 256; a++) {
+            factors[a] = blend_factors(&w->blend, a, 0);
         }
-        return;
     }
-    for (int row = top; row < bottom; row++) {
-        const uint32_t *src = w->pixels + (row - y) * w->width + (left - x);
-        uint32_t *dst = (uint32_t *)(surface_data(surface) +
-                                    row * surface_stride(surface)) + left;
+    for (int row0 = top; row0 < bottom; row0 += SQUARE) {
+        int row1 = MIN(row0 + SQUARE, bottom);
+        int step = panel_clockwise ? SQUARE : right - left;
 
-        if (copy) {
-            memcpy(dst, src, (right - left) * sizeof(*dst));
-            continue;
-        }
-        for (int col = 0; col < right - left; col++) {
-            dst[col] = blend_pixel(src[col], dst[col], &w->blend);
+        for (int col0 = left; col0 < right; col0 += step) {
+            int col1 = MIN(col0 + step, right);
+
+            for (int row = row0; row < row1; row++) {
+                const uint32_t *src = pixels + (size_t)(row - y) * win_width + (col0 - x);
+                uint8_t *dst = panel_clockwise ?
+                               data + (size_t)col0 * stride + (height - 1 - row) * 4 :
+                               data + (size_t)row * stride + col0 * 4;
+                int next = panel_clockwise ? stride : 4;
+
+                if (copy && !panel_clockwise) {
+                    memcpy(dst, src, (col1 - col0) * 4);
+                    continue;
+                }
+                for (int col = col0; col < col1; col++, src++, dst += next) {
+                    uint32_t *out = (uint32_t *)dst;
+
+                    if (copy) {
+                        *out = *src;
+                    } else {
+                        *out = blend_pixel(*src, *out, by_dst ?
+                                           blend_factors(&w->blend, *src >> 24, *out >> 24) :
+                                           factors[*src >> 24]);
+                    }
+                }
+            }
         }
     }
 }
 
-static void compose_scanout(T239NvDisplayState *s)
+static bool window_resolve(T239NvDisplayState *s, NvDisplayWindow *w,
+                           const NvDisplayImage *image, AddressSpace *as);
+
+/* Queue a picture of the armed state. Returns false if there is none. */
+static bool render_start(T239NvDisplayState *s)
 {
+    NvDisplayRender *render = &s->render;
     const NvDisplayWindow *layers[T239_NUM_WINDOWS];
     unsigned count = 0;
     int width = 0;
     int height = 0;
-    DisplaySurface *surface;
-    bool replace, panel_clockwise;
     int out_width, out_height;
 
     /* Only the first head currently drives the QEMU console. */
     for (unsigned i = 0; i < T239_NUM_WINDOWS; i++) {
-        const NvDisplayWindow *w = &s->windows[i];
+        NvDisplayWindow *w = &s->windows[i];
         unsigned depth = (w->blend.control >> 4) & 0xff;
         unsigned j;
 
-        if (w->owner != 0 || !w->width || !w->height) {
+        if (w->reload) {
+            w->reload = false;
+            window_resolve(s, w, &w->pending, s->core_as);
+        }
+        if (w->owner != 0 || !w->width || !w->height || !w->scanout.as) {
             continue;
         }
 
@@ -935,37 +1082,46 @@ static void compose_scanout(T239NvDisplayState *s)
     }
     if (!count || width <= 0 || height <= 0) {
         clear_scanout(s);
-        return;
+        return false;
     }
 
     /* The built-in panel is portrait in scanout coordinates and mounted
      * in landscape. External landscape modes already use console axes. */
-    panel_clockwise = s->panel_clockwise && height > width;
-    out_width = panel_clockwise ? height : width;
-    out_height = panel_clockwise ? width : height;
-    surface = qemu_console_surface(s->console);
-    replace = !s->scanout_visible || surface_width(surface) != out_width ||
-              surface_height(surface) != out_height;
-    if (replace) {
-        surface = qemu_create_displaysurface(out_width, out_height);
-    }
-    memset(surface_data(surface), 0, (size_t)surface_stride(surface) * out_height);
+    render->panel_clockwise = s->panel_clockwise && height > width;
+    render->width = width;
+    render->height = height;
+    render->count = count;
     for (unsigned i = 0; i < count; i++) {
-        compose_window(surface, layers[i], width, height, panel_clockwise);
+        render->layers[i] = (NvDisplayLayer) {
+            .window = layers[i] - s->windows,
+            .scanout = layers[i]->scanout,
+            .position = layers[i]->position,
+            .blend = layers[i]->blend,
+        };
     }
-    if (replace) {
-        dpy_gfx_replace_surface(s->console, surface);
-        s->scanout_visible = true;
+    out_width = render->panel_clockwise ? height : width;
+    out_height = render->panel_clockwise ? width : height;
+    if (render->surface && (surface_width(render->surface) != out_width ||
+                            surface_height(render->surface) != out_height)) {
+        qemu_free_displaysurface(render->surface);
+        render->surface = NULL;
     }
-    dpy_gfx_update_full(s->console);
+    if (!render->surface) {
+        render->surface = qemu_create_displaysurface(out_width, out_height);
+    }
+    qemu_mutex_lock(&render->lock);
+    render->queued = true;
+    qemu_cond_signal(&render->cond);
+    qemu_mutex_unlock(&render->lock);
+    return true;
 }
 
-static bool read_window(T239NvDisplayState *s, const NvDisplayImage *image,
-                        AddressSpace *as, uint64_t addr, uint64_t available,
-                        uint32_t height, size_t row_bytes, bool tiled)
+static bool read_window(NvDisplayRender *render, const NvDisplayScanout *image,
+                        size_t row_bytes)
 {
-    /* The GPU writes its render targets back lazily. */
-    tegra_gpu_flush_all();
+    AddressSpace *as = image->as;
+    uint64_t addr = image->addr;
+    uint32_t height = image->height;
     size_t linear_size = row_bytes * height;
     size_t stripe_bytes = 0;
     uint32_t stripe_rows = 1;
@@ -976,7 +1132,7 @@ static bool read_window(T239NvDisplayState *s, const NvDisplayImage *image,
         return false;
     }
     required = (uint64_t)(height - 1) * image->pitch + row_bytes;
-    if (tiled) {
+    if (image->tiled) {
         /* Read complete GOBs for the visible columns only. The guest can
          * assign a larger pitch, so skip the padding between stripes. */
         if (image->block_height > 5) {
@@ -988,19 +1144,19 @@ static bool read_window(T239NvDisplayState *s, const NvDisplayImage *image,
         required = (uint64_t)(ROUND_DOWN(height - 1, stripe_rows)) *
                    image->pitch + stripe_bytes;
     }
-    if (required > available) {
+    if (required > image->available) {
         return false;
     }
 
     size = linear_size + stripe_bytes;
-    if (size > s->scanout_buffer_size) {
-        s->scanout_buffer = g_realloc(s->scanout_buffer, size);
-        s->scanout_buffer_size = size;
+    if (size > render->buffer_size) {
+        render->buffer = g_realloc(render->buffer, size);
+        render->buffer_size = size;
     }
-    if (!tiled) {
+    if (!image->tiled) {
         for (uint32_t y = 0; y < height; y++) {
             if (dma_memory_read(as, addr + (uint64_t)y * image->pitch,
-                                s->scanout_buffer + y * row_bytes, row_bytes,
+                                render->buffer + y * row_bytes, row_bytes,
                                 MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
                 return false;
             }
@@ -1008,7 +1164,7 @@ static bool read_window(T239NvDisplayState *s, const NvDisplayImage *image,
         return true;
     }
 
-    uint8_t *stripe = s->scanout_buffer + linear_size;
+    uint8_t *stripe = render->buffer + linear_size;
     uint32_t gobs = stripe_bytes / stripe_rows >> TEGRA_GOB_WIDTH_SHIFT;
 
     for (uint32_t y = 0; y < height; y += stripe_rows) {
@@ -1017,7 +1173,7 @@ static bool read_window(T239NvDisplayState *s, const NvDisplayImage *image,
             return false;
         }
         for (uint32_t row = 0; row < MIN(stripe_rows, height - y); row++) {
-            uint8_t *dst = s->scanout_buffer + (y + row) * row_bytes;
+            uint8_t *dst = render->buffer + (y + row) * row_bytes;
             for (uint32_t x = 0; x < row_bytes; x += 16) {
                 uint64_t src = tegra_block_linear_offset(x, row, gobs,
                                                          image->block_height, true);
@@ -1084,7 +1240,8 @@ static void window_present(T239NvDisplayState *s, NvDisplayWindow *w,
     if (interlocked) {
         w->position = w->interlocked_position;
     }
-    compose_scanout(s);
+    s->scanout_dirty = true;
+    t239_perf_end(T239_PERF_PRESENT, t239_perf_begin());
 
     window_release_semaphore(s, image, as, channel);
     w->presentations++;
@@ -1109,10 +1266,10 @@ static void window_present(T239NvDisplayState *s, NvDisplayWindow *w,
     }
 }
 
-/* Fetch the image of a window into its pixel buffer. Returns false, with the
- * last complete frame still in place, if it cannot be read or displayed. */
-static bool window_fetch(T239NvDisplayState *s, NvDisplayWindow *w,
-                         const NvDisplayImage *image, AddressSpace *as)
+/* Find what scanout has to read for an image. Returns false, with the last
+ * one still in place, if it cannot be displayed. */
+static bool window_resolve(T239NvDisplayState *s, NvDisplayWindow *w,
+                           const NvDisplayImage *image, AddressSpace *as)
 {
     uint32_t width = image->size & 0xffff;
     uint32_t height = image->size >> 16;
@@ -1123,27 +1280,14 @@ static bool window_fetch(T239NvDisplayState *s, NvDisplayWindow *w,
     unsigned channel = w - s->windows + 1;
     uint64_t base, limit;
     uint32_t flags;
-    unsigned bpp = sizeof(uint32_t);
-    size_t row_bytes;
-    bool swap_rb;
-    bool opaque;
     bool columns = image->scan_direction & SCAN_COLUMNS;
-    bool from_right = image->scan_direction & SCAN_FROM_RIGHT;
-    bool from_bottom = image->scan_direction & SCAN_FROM_BOTTOM;
-    size_t pixels;
 
     switch (image->format) {
     case NVC67E_FORMAT_A8R8G8B8:
     case NVC67E_FORMAT_X8R8G8B8:
-        swap_rb = false;
-        break;
     case NVC67E_FORMAT_A8B8G8R8:
     case NVC67E_FORMAT_X8B8G8R8:
-        swap_rb = true;
-        break;
     case NVC67E_FORMAT_R5G6B5:
-        swap_rb = false;
-        bpp = sizeof(uint16_t);
         break;
     default:
         qemu_log_mask(LOG_UNIMP, "t239-nvdisplay: window %u format 0x%x"
@@ -1168,68 +1312,232 @@ static bool window_fetch(T239NvDisplayState *s, NvDisplayWindow *w,
         return false;
     }
 
-    opaque = image->format == NVC67E_FORMAT_X8R8G8B8 ||
-             image->format == NVC67E_FORMAT_X8B8G8R8 ||
-             image->format == NVC67E_FORMAT_R5G6B5;
-    row_bytes = width * bpp;
-    /* Use the same stream that fetched the pushbuffer. Leave the last
-     * complete frame visible if any DMA read fails. */
+    /* Use the same stream that fetched the pushbuffer. */
     if (!resolve_ctxdma(s, as, image->handle, channel, &base, &limit, &flags) ||
-        offset > limit - base ||
-        !read_window(s, image, as, base + offset, limit - base - offset + 1,
-                     height, row_bytes, flags & NV_DMA_KIND_BLOCKLINEAR)) {
+        offset > limit - base) {
         return false;
     }
-
-    pixels = (size_t)dst_w * dst_h;
-    if (pixels > w->pixel_capacity) {
-        w->pixels = g_renew(uint32_t, w->pixels, pixels);
-        w->pixel_capacity = pixels;
-    }
-    /* Nearest-neighbor sampling until the NVDisplay filter is modelled. */
-    for (uint32_t y = 0; y < dst_h; y++) {
-        uint32_t line = y * (columns ? src_w : src_h) / dst_h;
-        uint32_t *dst = w->pixels + y * dst_w;
-
-        for (uint32_t x = 0; x < dst_w; x++) {
-            uint32_t sample = x * (columns ? src_h : src_w) / dst_w;
-            uint32_t sx = columns ? line : sample;
-            uint32_t sy = columns ? sample : line;
-            uint32_t pixel;
-
-            sx = src_x + (from_right ? src_w - 1 - sx : sx);
-            sy = src_y + (from_bottom ? src_h - 1 - sy : sy);
-            if (bpp == sizeof(uint16_t)) {
-                pixel = lduw_le_p(s->scanout_buffer + sy * row_bytes +
-                                  sx * bpp);
-                pixel = rgb_to_pixel32(extract32(pixel, 11, 5) * 255 / 31,
-                                       extract32(pixel, 5, 6) * 255 / 63,
-                                       extract32(pixel, 0, 5) * 255 / 31);
-            } else {
-                pixel = ldl_le_p(s->scanout_buffer + sy * row_bytes +
-                                 sx * bpp);
-            }
-            if (swap_rb) {
-                pixel = ((pixel & 0xff) << 16) | (pixel & 0xff00ff00) |
-                        ((pixel >> 16) & 0xff);
-            }
-            dst[x] = opaque ? pixel | 0xff000000 : pixel;
-        }
-    }
+    w->scanout = (NvDisplayScanout) {
+        .as = as,
+        .addr = base + offset,
+        .available = limit - base - offset + 1,
+        .pitch = image->pitch,
+        .block_height = image->block_height,
+        .format = image->format,
+        .scan_direction = image->scan_direction,
+        .width = width,
+        .height = height,
+        .src_x = src_x,
+        .src_y = src_y,
+        .src_w = src_w,
+        .src_h = src_h,
+        .dst_w = dst_w,
+        .dst_h = dst_h,
+        .tiled = flags & NV_DMA_KIND_BLOCKLINEAR,
+    };
     w->width = dst_w;
     w->height = dst_h;
     return true;
 }
 
+/* Convert rows of the current layer from render->buffer to its window. */
+static void render_sample(NvDisplayRender *render, uint32_t row0, uint32_t row1)
+{
+    const NvDisplayScanout *image = &render->layer->scanout;
+    const uint32_t src_w = image->src_w, src_h = image->src_h;
+    const uint32_t dst_w = image->dst_w, dst_h = image->dst_h;
+    const bool columns = image->scan_direction & SCAN_COLUMNS;
+    const bool from_right = image->scan_direction & SCAN_FROM_RIGHT;
+    const bool from_bottom = image->scan_direction & SCAN_FROM_BOTTOM;
+    const bool swap_rb = image->format == NVC67E_FORMAT_A8B8G8R8 ||
+                         image->format == NVC67E_FORMAT_X8B8G8R8;
+    const bool rgb565 = image->format == NVC67E_FORMAT_R5G6B5;
+    const bool opaque = image->format == NVC67E_FORMAT_X8R8G8B8 ||
+                        image->format == NVC67E_FORMAT_X8B8G8R8 || rgb565;
+    const unsigned bpp = rgb565 ? sizeof(uint16_t) : sizeof(uint32_t);
+    const size_t row_bytes = image->width * bpp;
+    uint32_t *pixels = render->window[render->layer->window].pixels;
+
+    for (uint32_t y0 = row0; y0 < row1; y0 += SQUARE) {
+        const uint32_t y1 = MIN(y0 + SQUARE, row1);
+        const uint32_t step = columns ? SQUARE : dst_w;
+
+        for (uint32_t x0 = 0; x0 < dst_w; x0 += step) {
+            const uint32_t x1 = MIN(x0 + step, dst_w);
+
+            for (uint32_t y = y0; y < y1; y++) {
+                uint32_t line = y * (columns ? src_w : src_h) / dst_h;
+                uint32_t *dst = pixels + (size_t)y * dst_w;
+                const uint8_t *src = render->buffer;
+
+                if (columns) {
+                    line = image->src_x + (from_right ? src_w - 1 - line : line);
+                    src += line * bpp;
+                } else {
+                    line = image->src_y + (from_bottom ? src_h - 1 - line : line);
+                    src += line * row_bytes;
+                }
+                for (uint32_t x = x0; x < x1; x++) {
+                    const uint8_t *from = src + render->offsets[x];
+                    uint32_t pixel;
+
+                    if (rgb565) {
+                        pixel = lduw_le_p(from);
+                        pixel = rgb_to_pixel32(extract32(pixel, 11, 5) * 255 / 31,
+                                               extract32(pixel, 5, 6) * 255 / 63,
+                                               extract32(pixel, 0, 5) * 255 / 31);
+                    } else {
+                        pixel = ldl_le_p(from);
+                    }
+                    if (swap_rb) {
+                        pixel = ((pixel & 0xff) << 16) | (pixel & 0xff00ff00) |
+                                ((pixel >> 16) & 0xff);
+                    }
+                    dst[x] = opaque ? pixel | 0xff000000 : pixel;
+                }
+            }
+        }
+    }
+}
+
+/* Fetch a layer into its window's pixel buffer. If a DMA read fails, the last
+ * complete picture stays there. */
+static void render_fetch(NvDisplayRender *render, const NvDisplayLayer *layer)
+{
+    const NvDisplayScanout *image = &layer->scanout;
+    const uint32_t src_w = image->src_w, src_h = image->src_h;
+    const uint32_t dst_w = image->dst_w, dst_h = image->dst_h;
+    const bool columns = image->scan_direction & SCAN_COLUMNS;
+    const bool from_right = image->scan_direction & SCAN_FROM_RIGHT;
+    const bool from_bottom = image->scan_direction & SCAN_FROM_BOTTOM;
+    const unsigned bpp = image->format == NVC67E_FORMAT_R5G6B5 ?
+                         sizeof(uint16_t) : sizeof(uint32_t);
+    const size_t row_bytes = image->width * bpp;
+    const size_t pixels = (size_t)dst_w * dst_h;
+    typeof(&render->window[0]) w = &render->window[layer->window];
+
+    if (!read_window(render, image, row_bytes)) {
+        return;
+    }
+    if (pixels > w->capacity) {
+        w->pixels = g_renew(uint32_t, w->pixels, pixels);
+        w->capacity = pixels;
+    }
+    if (dst_w > render->offsets_capacity) {
+        render->offsets = g_renew(uint32_t, render->offsets, dst_w);
+        render->offsets_capacity = dst_w;
+    }
+    /*
+     * Nearest-neighbor sampling until the NVDisplay filter is modelled. A
+     * step along a line of the output moves along one axis of the surface.
+     */
+    for (uint32_t x = 0; x < dst_w; x++) {
+        uint32_t sample = x * (columns ? src_h : src_w) / dst_w;
+
+        if (columns) {
+            sample = image->src_y + (from_bottom ? src_h - 1 - sample : sample);
+            render->offsets[x] = sample * row_bytes;
+        } else {
+            sample = image->src_x + (from_right ? src_w - 1 - sample : sample);
+            render->offsets[x] = sample * bpp;
+        }
+    }
+    render->layer = layer;
+    render_split(render, dst_h, render_sample);
+    w->width = dst_w;
+    w->height = dst_h;
+}
+
+static void *render_thread(void *opaque)
+{
+    NvDisplayRender *render = opaque;
+
+    rcu_register_thread();
+    qemu_mutex_lock(&render->lock);
+    for (;;) {
+        int64_t begin;
+
+        while (!render->queued && !render->quit) {
+            qemu_cond_wait(&render->cond, &render->lock);
+        }
+        if (render->quit) {
+            break;
+        }
+        render->queued = false;
+        qemu_mutex_unlock(&render->lock);
+
+        /* The GPU writes its render targets back lazily. */
+        begin = t239_perf_begin();
+        tegra_gpu_flush_all();
+        for (unsigned i = 0; i < render->count; i++) {
+            render_fetch(render, &render->layers[i]);
+        }
+        t239_perf_end(T239_PERF_FETCH, begin);
+        begin = t239_perf_begin();
+        memset(surface_data(render->surface), 0,
+               (size_t)surface_stride(render->surface) * surface_height(render->surface));
+        for (unsigned i = 0; i < render->count; i++) {
+            render->layer = &render->layers[i];
+            render_split(render, render->height, compose_window);
+        }
+        t239_perf_end(T239_PERF_COMPOSE, begin);
+        qemu_bh_schedule(render->done);
+        qemu_mutex_lock(&render->lock);
+    }
+    qemu_mutex_unlock(&render->lock);
+    rcu_unregister_thread();
+    return NULL;
+}
+
+/* Main loop: show the finished picture. */
+static void render_done(void *opaque)
+{
+    T239NvDisplayState *s = opaque;
+    DisplaySurface *surface = s->render.surface;
+    DisplaySurface *shown = qemu_console_surface(s->console);
+
+    s->render.busy = false;
+    if (s->scanout_visible && surface_width(shown) == surface_width(surface) &&
+        surface_height(shown) == surface_height(surface) &&
+        surface_stride(shown) == surface_stride(surface)) {
+        memcpy(surface_data(shown), surface_data(surface),
+               (size_t)surface_stride(surface) * surface_height(surface));
+    } else {
+        s->render.surface = NULL;
+        dpy_gfx_replace_surface(s->console, surface);
+        s->scanout_visible = true;
+    }
+    dpy_gfx_update_full(s->console);
+    graphic_hw_update_done(s->console);
+}
+
+/* A display wants the current picture. */
+static void nvdisplay_gfx_update(void *opaque)
+{
+    T239NvDisplayState *s = opaque;
+
+    if (s->render.busy) {
+        return; /* render_done() answers */
+    }
+    if (s->scanout_dirty || s->refresh_tick >= NVDISP_REFRESH_FRAMES) {
+        s->scanout_dirty = false;
+        s->refresh_tick = 0;
+        s->render.busy = render_start(s);
+    }
+    if (!s->render.busy) {
+        graphic_hw_update_done(s->console);
+    }
+}
+
 static void window_update(T239NvDisplayState *s, NvDisplayWindow *w,
                           const NvDisplayImage *image, AddressSpace *as,
-                          bool interlocked, bool refresh)
+                          bool interlocked)
 {
     uint32_t width = image->size & 0xffff;
     uint32_t height = image->size >> 16;
     unsigned channel = w - s->windows + 1;
 
-    if (nvdisp_trace_windows() && !refresh) {
+    if (nvdisp_trace_windows()) {
         uint64_t *last = s->update_key;
         uint64_t key = ((uint64_t)image->handle << 32) ^ image->size ^
                        ((uint64_t)image->format << 56) ^ image->offset;
@@ -1241,44 +1549,16 @@ static void window_update(T239NvDisplayState *s, NvDisplayWindow *w,
                           image->offset, w->owner);
         }
     }
+    w->reload = false;
     if (!image->handle || !width || !height) {
-        if (refresh) {
-            return;
-        }
-        w->shown_as = NULL;
+        w->scanout.as = NULL;
         w->width = w->height = 0;
-        window_present(s, w, image, as, interlocked);
-        return;
-    }
-
-    if (window_fetch(s, w, image, as) && !refresh) {
-        w->shown = *image;
-        w->shown_as = as;
+    } else {
+        window_resolve(s, w, image, as);
     }
     /* The hardware latches and releases every update, displayable or not: the
      * driver counts the releases, so a missing one stalls all later frames. */
-    if (!refresh) {
-        window_present(s, w, image, as, interlocked);
-    }
-}
-
-/* Scanout reads the surface every frame; pick up what was rendered into the
- * current images since they were latched. */
-static void refresh_windows(T239NvDisplayState *s)
-{
-    bool any = false;
-
-    for (unsigned i = 0; i < T239_NUM_WINDOWS; i++) {
-        NvDisplayWindow *w = &s->windows[i];
-
-        if (w->shown_as && w->width && w->height) {
-            window_update(s, w, &w->shown, w->shown_as, false, true);
-            any = true;
-        }
-    }
-    if (any) {
-        compose_scanout(s);
-    }
+    window_present(s, w, image, as, interlocked);
 }
 
 static void window_method(T239NvDisplayState *s, NvDisplayWindow *w,
@@ -1306,7 +1586,7 @@ static void window_method(T239NvDisplayState *s, NvDisplayWindow *w,
         if (interlocked) {
             w->position_interlocked = false;
         }
-        window_update(s, w, image, as, interlocked, false);
+        window_update(s, w, image, as, interlocked);
         break;
     case NVC67E_SET_COMPOSITION_CONTROL:
         image->blend.control = data;
@@ -1385,11 +1665,11 @@ static void immediate_method(T239NvDisplayState *s, NvDisplayWindow *w,
     case NVC67B_UPDATE:
         if (!(data & NVC67B_UPDATE_INTERLOCK)) {
             w->position = w->pending_position;
-            compose_scanout(s);
+            s->scanout_dirty = true;
         } else {
             w->interlocked_position = w->pending_position;
             if (w->interlocked_as) {
-                window_update(s, w, &w->interlocked, w->interlocked_as, true, false);
+                window_update(s, w, &w->interlocked, w->interlocked_as, true);
                 w->interlocked_as = NULL;
             } else {
                 w->position_interlocked = true;
@@ -1550,7 +1830,7 @@ static bool chnctl_write(T239NvDisplayState *s, hwaddr off, uint32_t v)
             .owner = w->owner,
             .pending.blend = default_blend,
         };
-        compose_scanout(s);
+        s->scanout_dirty = true;
     }
     qemu_log_mask(LOG_UNIMP, "t239-nvdisplay: %s channel %u ctl 0x%08x -> state 0x%x\n",
                   kind, idx, v, state);
@@ -1687,6 +1967,7 @@ static void t239_nvdisplay_reset(DeviceState *dev)
         g_free(s->windows[i].pixels);
         s->windows[i] = (NvDisplayWindow){ .pending.blend = default_blend };
     }
+    s->scanout_dirty = true;
     clear_scanout(s);
     reset_caps(s->regs);
     for (uint32_t i = 0; i + 1 < s->num_init; i += 2) {
@@ -1710,7 +1991,10 @@ static void t239_nvdisplay_reset(DeviceState *dev)
     update_irq(s);
 }
 
-static const GraphicHwOps t239_nvdisplay_gfx_ops = {};
+static const GraphicHwOps t239_nvdisplay_gfx_ops = {
+    .gfx_update = nvdisplay_gfx_update,
+    .gfx_update_async = true,
+};
 
 static void t239_nvdisplay_realize(DeviceState *dev, Error **errp)
 {
@@ -1735,6 +2019,14 @@ static void t239_nvdisplay_realize(DeviceState *dev, Error **errp)
     sysbus_init_irq(SYS_BUS_DEVICE(dev), &s->irq);
     s->vblank_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, vblank_tick, s);
     s->console = graphic_console_init(dev, 0, &t239_nvdisplay_gfx_ops, s);
+    qemu_mutex_init(&s->render.lock);
+    qemu_cond_init(&s->render.cond);
+    qemu_sem_init(&s->render.helped, 0);
+    s->render.helpers = g_thread_pool_new(render_helper, &s->render, RENDER_THREADS - 1,
+                                          FALSE, NULL);
+    s->render.done = qemu_bh_new(render_done, s);
+    qemu_thread_create(&s->render.thread, "t239-scanout", render_thread, &s->render,
+                       QEMU_THREAD_JOINABLE);
 }
 
 static void t239_nvdisplay_finalize(Object *obj)
@@ -1747,7 +2039,26 @@ static void t239_nvdisplay_finalize(Object *obj)
     g_free(s->dma_as);
     g_free(s->regs);
     g_free(s->read_seen);
-    g_free(s->scanout_buffer);
+    if (s->render.done) {
+        qemu_mutex_lock(&s->render.lock);
+        s->render.quit = true;
+        qemu_cond_signal(&s->render.cond);
+        qemu_mutex_unlock(&s->render.lock);
+        qemu_thread_join(&s->render.thread);
+        qemu_bh_delete(s->render.done);
+        g_thread_pool_free(s->render.helpers, FALSE, TRUE);
+        qemu_sem_destroy(&s->render.helped);
+        qemu_mutex_destroy(&s->render.lock);
+        qemu_cond_destroy(&s->render.cond);
+        if (s->render.surface) {
+            qemu_free_displaysurface(s->render.surface);
+        }
+        g_free(s->render.buffer);
+        g_free(s->render.offsets);
+        for (unsigned i = 0; i < T239_NUM_WINDOWS; i++) {
+            g_free(s->render.window[i].pixels);
+        }
+    }
     if (s->vblank_timer) {
         timer_del(s->vblank_timer);
         timer_free(s->vblank_timer);
@@ -1821,8 +2132,10 @@ static int t239_nvdisplay_post_load(void *opaque, int version_id)
     for (unsigned i = 0; i < T239_NUM_WINDOWS; i++) {
         NvDisplayWindow *w = &s->windows[i];
 
-        w->shown = w->pending;
-        w->shown_as = w->width && w->pending.handle ? s->core_as : NULL;
+        g_free(w->pixels);
+        w->pixels = NULL;
+        w->scanout.as = NULL;
+        w->reload = w->width && w->pending.handle && s->core_as;
         if (nvdisp_trace_windows()) {
             qemu_log_mask(LOG_UNIMP, "t239-nvdisplay: loaded window %u %ux%u handle 0x%x"
                           " offset 0x%x size 0x%x format 0x%x pitch 0x%x bh 0x%x\n",
@@ -1833,7 +2146,7 @@ static int t239_nvdisplay_post_load(void *opaque, int version_id)
     }
     /* The console surface is not migrated: rebuild it from the windows. */
     s->scanout_visible = false;
-    compose_scanout(s);
+    s->scanout_dirty = true;
     update_irq(s);
     return 0;
 }
@@ -1842,7 +2155,7 @@ static int t239_nvdisplay_window_pre_save(void *opaque)
 {
     NvDisplayWindow *w = opaque;
 
-    w->pixels_bytes = w->pixels ? w->width * w->height * sizeof(uint32_t) : 0;
+    w->pixels_bytes = 0;
     return 0;
 }
 
@@ -1853,7 +2166,6 @@ static int t239_nvdisplay_window_pre_load(void *opaque)
     /* VBUFFER_ALLOC allocates a fresh buffer: drop the live one first. */
     g_free(w->pixels);
     w->pixels = NULL;
-    w->pixel_capacity = 0;
     return 0;
 }
 
@@ -1867,14 +2179,13 @@ static int t239_nvdisplay_window_post_load(void *opaque, int version_id)
                      w->pixels_bytes);
         return -EINVAL;
     }
-    /* pre_save always stores either 0 or width * height * 4. */
+    /* Snapshots hold either 0 or width * height * 4. */
     if (w->pixels_bytes &&
         w->pixels_bytes != (uint64_t)w->width * w->height * sizeof(uint32_t)) {
         error_report("t239-nvdisplay: window pixel size %u does not match %ux%u",
                      w->pixels_bytes, w->width, w->height);
         return -EINVAL;
     }
-    w->pixel_capacity = w->pixels_bytes / sizeof(uint32_t);
     return 0;
 }
 

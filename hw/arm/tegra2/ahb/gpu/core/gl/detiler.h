@@ -52,6 +52,7 @@ public:
 private:
     void dispatch(const Surface &surface, uint32_t mode, size_t bytes, size_t raw_size,
                   size_t layer_bytes);
+    void read_buffer(GLuint buffer, uint8_t *out, size_t size);
     static void reserve(GLuint buffer, size_t &capacity, size_t size);
 
     GLuint program_ = 0;
@@ -59,6 +60,9 @@ private:
     GLuint linear_ = 0;
     size_t raw_capacity_ = 0;
     size_t linear_capacity_ = 0;
+    GLuint staging_ = 0; /* in system memory, for reads */
+    const uint8_t *staging_map_ = nullptr;
+    size_t staging_capacity_ = 0;
 };
 
 } // namespace tegra_gpu::gl

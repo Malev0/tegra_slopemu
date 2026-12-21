@@ -26,6 +26,7 @@
 #include "i2m.h"
 #include "renderer.h"
 #include "shader.h"
+#include "../../../include/t239_perf.h"
 
 namespace tegra_gpu {
 
@@ -417,7 +418,9 @@ private:
             channel_.log_unimp("compute: unexpected QMD version %u.%u", qmd.major_version(), qmd.version());
         }
         if (uint64_t(qmd.raster_width()) * qmd.raster_height() * qmd.raster_depth() != 0) {
+            const int64_t begin = t239_perf_begin();
             dispatch(qmd);
+            t239_perf_end(T239_PERF_DISPATCH, begin);
         }
         /* The grid "runs" now, but completes after the methods that follow its launch. */
         completions_.emplace_back(address, depth);
