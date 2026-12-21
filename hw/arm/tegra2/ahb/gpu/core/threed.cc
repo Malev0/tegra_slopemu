@@ -8,6 +8,7 @@
  * later.  See the COPYING file in the top-level directory.
  */
 
+#include <cstdlib>
 #include <algorithm>
 #include <cstring>
 
@@ -456,6 +457,14 @@ private:
             RenderTargetData &t = in.targets[i];
             t.id = targets.acquire(memory, surface, format);
             t.height = surface.height;
+            if (getenv("T239_GPU_RT_LOG")) {
+                uint64_t left = 0;
+                const auto pa = memory.translate(surface.address, true, left);
+                channel_.log_once("3d: rt%u va 0x%llx pa 0x%llx %ux%u format 0x%x tile 0x%x", i,
+                                  (unsigned long long)surface.address,
+                                  (unsigned long long)(pa ? *pa : 0), surface.width,
+                                  surface.height, format, reg(base + kRtTileMode));
+            }
             if (!t.id) {
                 channel_.log_unimp("3d: render target format 0x%x at 0x%llx", format,
                                    (unsigned long long)surface.address);

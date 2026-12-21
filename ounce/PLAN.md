@@ -543,6 +543,250 @@ Use only trusted inputs because the emulator enables native semihosting.
   default checkpoint is the tested GSP-enabled boot checkpoint, taken
   before the raster request completed.
 
+### Display power cycling and the 197 fence (2026-12-20, late)
+
+- MIPI pad calibration (0x03990000, vi2): `hw/arm/tegra2/t239_mipical.c`.
+  vi2 starts a calibration with 0x20 bit 0, polls 0x28 while bit 0
+  (active) is set, then requires bit 16 (done) and writes the status
+  back (vi2+0x2ad25c..0x2ad3f4); otherwise the modeset returns 0xffff.
+  The model completes at once with status 0x10000 (W1C).
+  T239_TRACE_MIPICAL=1 logs accesses with the caller's LR.
+- The display is still powered on and off about every 1.4 s. omm (kernel
+  IPC trace `{ "omm", nullptr }`) drives it: hid:sys 1320
+  (WakeTouchScreenUp), vi2 0x20f/0x211/0x214 (attach screens and
+  planes), then hid:sys 1362 (the NT36683 panel-state request), 1351 and
+  1352 (returns 1), then vi2 101 and 0x210 (detach), and display clocks
+  off. 1350-1352 are undocumented [S2] commands. vi2 prints "Not
+  supported." (vi2+0x2ffb3c, after 0x32fe00 returns true) on each pass.
+- Windows: every vi2 window update in the boot carries no surface handle
+  (null image), so the compositor shows nothing. vi2 never submits a
+  VIC or host1x channel job.
+- Syncpoint 197 (HOME's buffer release fence; ch150 acquires 197 >= n
+  for frame n; gsv3 arms the CPU wait): vi2 sets it through vi2+0xb72c0
+  only rarely (seen only while the slow thread dump stalled the system),
+  so HOME renders a frame every few minutes at best. 198 is set by
+  vi2+0xc1400. A host1x `debug-incr` QOM property increments a syncpoint
+  from QMP (`qom-set /machine/host1x-sync debug-incr 197`).
+- NVDisplay logs each window semaphore release and compositor decision.
+  vi2's window semaphores 0x16/0x1f/0x28 resolve to syncpoints 1-3 with
+  payload equal to the count, consistent with dedicated syncpoints.
+- vi2 releases 197/198 from a work queue (vi2+0xe2420 pops items from
+  [obj+0x28], stops at an item whose byte +0x78 is 1, and e24c0 signals
+  the item's syncpoint through the c1400 setter). An item names its
+  syncpoint as ~id at item-0xd0+0xc and carries a 1920x1080 size. In a
+  normal cold boot only 198 = 1 is ever released; 197 stays 0 and HOME
+  (ch150, acquires 197 >= n and 198 >= n per frame) never renders.
+  In a run with GDB breakpoints on vi2's c1400/c15d0 (stalling vi2 at
+  every 193/195 syncpoint write) 197 and 198 advanced together and HOME
+  rendered ~139 frames, still without any window surface reaching the
+  display. Periodic whole-VM stalls (QMP stop/cont, 30 ms) did not
+  reproduce it, so it is an ordering race inside vi2, not guest time.
+- omm cycle in full: hid:sys 1321 (PutTouchScreenToSleep), vi2 0x334/
+  0x335 "opmode" key reads (values 5, 6, 7 increase per cycle), sm
+  GetService "ins:r", psc, hid:sys 1320 (wake), vi2 CMIF 100, hid:sys
+  1362, 1351, 1352 (returns true), vi2 CMIF 101, then detach (0x210,
+  0x212) and attach (0x20f, 0x211, 0x214) of screen0-2, rtc0-2,
+  player0-3 to disp@0-2. Forcing 1352 to false makes omm poll it
+  forever (81k calls), so true is the expected answer; the cycle's
+  trigger is elsewhere (the "opmode" event or ins:r).
+- Queue items (no_aslr vi2 heap, stable addresses): A = 0x8462088,
+  B = 0x8462348. Both are enqueued from vi2+0xe1d4c (via 0xf984c,
+  0xf9f3c, 0xf1450, 0xeb664) with byte +0x78 = 1. A is completed from
+  vi2's main loop (0xdcb0c -> 0xe36a0 -> 0xe43b0 -> 0xe5308 -> 0xe27ec
+  clears it) and releases 198 = 1; B never completes, so 197 stays 0.
+  vi2's own host1x waits (VM5 thresholds) are only on 176 and 4.
+- Pumping 197 from QMP (`/tmp`-style qom-set loop, 4 per second) in a
+  cold boot lets HOME run: gsv3 arms 198 thresholds up to 28 and the GPU
+  increments 167 per frame (HOME's render-done fence; gsv3 waits on it).
+  The GPU model does not block on unsatisfied acquires; it logs them.
+  vi2 never waits on 167 and the windows stay empty, so vi2 is not
+  consuming HOME's layer at all.
+- Kernel IPC trace now also logs every client of the psc process
+  (TracedPairs `{ nullptr, "psc" }`; psc hosts ovln, srepo, ins:r/s,
+  psc:c/m/l). In 4.5 minutes ptm.prod (pid 102) sent psc 9,843
+  requests, by far the most: 267 identical groups of cmds 0-6 with
+  float/int values (100.0, 99.67, 2, 1, 0, 0x99: battery state) and
+  2,647 pairs of cmd 1/cmd 0. omm reopens ins:r about once per display
+  cycle (485 times). Next: decode ptm's session (ins:s signalling?) and
+  check whether ptm's charger/battery state flaps, which would explain
+  omm's wake/sleep-style display cycle.
+- `logs/home-stuck.snap` (not committed) holds the stuck state.
+  (Superseded: restores were frozen, not missing GPU state; see below.)
+- GDB: use `set remotetimeout 60` before `target extended-remote`, or a
+  late attach fails with "Remote replied unexpectedly to
+  'vMustReplyEmpty'". gdb threads are vCPUs, not guest processes; memory
+  reads use the current vCPU's page tables, so stop inside vi2 code
+  first.
+- The VM-state default checkpoint predates these changes' benefit:
+  restored runs did not reproduce the late 197/198 activity.
+
+### Display cycle root cause and working snapshots (2026-12-20, night)
+
+- **omm's display cycle is the panel error line.** omm's display thread
+  (multiwait dispatcher at omm+0x34140, handler omm+0x3d5b0) turns the
+  panel on via vi2 CMIF 100 (omm+0x3ce04, stub 0x22e20) and off via 101
+  (omm+0x3cc9c, stub 0x22e30). Right before every off, a GPIO on pad 88
+  of the main controller (port 11 pin 0, device code 0x34000402, a display
+  device) is armed as a level-high interrupt (config 0x55). Our GPIO pins
+  default high, so it fired at once and omm cycled the panel. With pad 88
+  held low (now the board default: t239-gpio "low-pins" property, set to
+  [88] for the main controller in virt.c) the panel is
+  turned on once and stays on; the 0x55 interrupt stays armed. Pad 29
+  (0x34000033, both edges) is armed while the panel is on and is fine
+  high.
+- `T239_TRACE_GPIO=1` logs pad config changes; `T239_TRACE_NT36683=1`
+  logs every touch controller transfer. Touch init (hid) succeeds.
+- **Snapshot restores were frozen.** After `-Incoming`, every CPU slept in
+  WFI forever: CNTP_CTL showed the timer fired (ISTATUS=1, unmasked) but
+  the GIC's PPI 30 level was 0, because nothing re-drives the generic
+  timer outputs after a load. virt.c now recomputes all generic timers of
+  every ARM CPU when the VM starts running (`arm_gt_*_cb`). Restores now
+  run: restored `logs/home-pad88.snap`, pumping 197 advances HOME's 167
+  exactly as in the live VM (4 -> 35). Restore takes seconds; use
+  snapshots for experiments. A snapshot holds the kernel in guest RAM,
+  so kernel changes still need a cold boot and a new snapshot; keep the
+  same `T239_GPIO_LOW` env when restoring.
+- Tools: `tools/waitfor.py` replaces fixed sleeps: `log REGEX` (e.g.
+  `log 'name=Overlay'`: HOME is up; resumes a paused VM), `sync IDS
+  --stable S | --min V`, `file PATH REGEX` (gdb output); each with a cap.
+- Tools: `tools/quicktest.py` runs a restored VM through cont / syncpoint
+  readout / 197 pumping / screenshot (PPM->PNG, non-black count) / log
+  grep in one command. host1x QOM `debug-dump` logs every armed wait.
+  Debug traces are env-gated: T239_TRACE_WINSEM, T239_TRACE_WINMETH,
+  T239_TRACE_WINDOWS (nvdisplay), T239_TRACE_NT36683, T239_TRACE_GPIO,
+  T239_TRACE_HOST1X. Migration audit of nvdisplay, mipical, gpio,
+  nt36683/spi, falcon, dpaux: no gaps; load-time validation added.
+- GDB: Switch 2 .text is execute-only, so `*(unsigned*)pc` conditions
+  fail ("Cannot access memory") and gdb stops on every such error. Gate
+  breakpoints on `$TTBR0_EL1` instead (vi2 was 0x86035000 in
+  `home-vi2trace.snap`). Data reads work.
+- A cold boot with `-Extra '-s'` once stopped in "paused" state mid-boot
+  (cause unknown); `python tools/qmp.py c` resumed it.
+- With the panel stable, HOME still waits on 197/198 (both 0) and vi2's
+  release queue (vi2+0xe2440) is never processed. vi2 IPC trace
+  (`TracedPairs` vi2 both directions, `logs/home-vi2trace.snap`): HOME's
+  frames do not go through IPC; gsv3/gsv4 make only a few setup calls to
+  vi2 (new-style SF headers), so frames are handed over in shared memory
+  and events.
+- **What HOME waits for.** gsv3 (HOME's graphics proxy, 0400000000000083)
+  CPU-waits on 197 every few frames and on 198 (host1x thresholds armed
+  from vm3). One manual 197 increment lets HOME render ~5 frames (167);
+  with 197 pumped HOME stops again at ~35 frames, waiting on 198. Once
+  frames flow, vi2 commits them (vi2+0xe15c0, called from 0xf9848 with
+  a frame number) and queues a release item; vi2 is the only expected
+  releaser of 197/198, via its release queue (vi2+0xe2420/0xe24c0).
+- **Why releases never happen.** A queue item (e.g. disp+0x1a8 in the
+  display object 0x845a8a8) has a waiter at item+0x30 whose callback
+  vi2+0xe27c0 clears the item flag (+0x78). The waiter is fired by
+  vi2+0x111bd0 when a countdown (slot {enabled, event id, count}, e.g.
+  disp+0x2a0/0x2a4/0x2a8) reaches 0 for a matching event id. 111bd0 is
+  only called from vi2+0x10af00 (head <= 7, nonzero event id, head
+  object state +0x33f8 == 2), which is message type 0xda (tag
+  0x2000000da, two words: head, event) of the handler vi2+0x106d80,
+  reached from the IPC command handler vi2+0xfa7e0 (new-style message
+  header in TLS, cmd 0x10..0x93 or 0xf7). Neither 0xfa7e0 nor 0x106d80
+  is ever called, while frames flow or not, so the per-head display
+  event messages that count down releases never arrive. No real host1x
+  waits are armed (all thresholds 0x40000000).
+- Per frame vi2 programs HOME's windows 1 and 2 with ISO ctxdma 0 (no
+  surface) and releases their semaphores (ctl 0x800, payload
+  incrementing); window 0 holds one all-zero 1080x1920 buffer (handle
+  0x42). No VIC jobs and no host1x channel work are submitted, so vi2
+  is not compositing HOME's frames either.
+- RTTI (vi2 data 0x411000, rodata 0x365000; typeinfo name at +8):
+  vi2+0xfa7e0 is `IVirtualDisplayUserQuickSession` (vi2:v; gsv1/3/4 open
+  vi2:v and send cmds 0x10, 0x11, 0x75, 0x7f at setup), vi2+0x106d60 is
+  `IGrvisorSession` ("Grvisor" = the gsv graphics supervisor), whose
+  message 0xda (head, event) drives the release countdown. So the per-
+  head events are expected from a gsv process over IGrvisorSession
+  (gsv3 sent cmd 0x13d once at setup, likely the session open); they
+  never come. gsvm (pid 98) registers gsv:m/sv/t but opens nothing via
+  sm; am opens gsv:m, pid 118 gsv:s3, pids 124/140 gsv:s4.
+- Correction: 106bb0 (-> 106d80) is reached only from the vi2:v quick-
+  session handler fa7e0 for message 0xf7 (not 0x10..0x93), and nobody
+  sends 0xf7. gsv3 builds the 2-word 0xda (head, event) message only in
+  gsv3+0x46a90, called from its UserSession handler (gsv3+0x428a0, RTTI
+  `gsv3 ... UserSessionDispatcher`, cmds 0x13d..0x197) for cmds 0x141,
+  0x148 and 0x14a. HOME (System) sends 0x141 once at setup (args 0x40000,
+  3; reply copies a handle, probably an event HOME then waits on) and
+  never 0x148/0x14a (HOME stubs at home+0x216320 / 0x216520, wrappers
+  0x216270 / 0x216470). gsv3's 0x428a0 is never entered while frames
+  flow (gdb, gsv3 no_aslr at 0x8000000).
+- Syncpoint roles (T239_TRACE_HOST1X on `home-gsv3fixed.snap`): gsv3
+  (vm3, lr gsv3+0x1c2e0) arms 167 = N+1 per frame (HOME render done) and
+  198 = 1, 2, 3, ... with a timeout (re-parked to 0x40000000 right away),
+  so 198 looks like a vblank counter it paces on; nothing increments it.
+  Every VM's ISR parks a threshold at 0x40000000 after it fires (global
+  thresholds; fine while one waiter at a time). Pumping 197 and 198
+  together still leaves HOME at 35 frames: the stall is not a syncpoint.
+- RG release semaphore 0 (ctl 0x400 continuous, ctxdma 0x34 ->
+  0xe2c90000) is written every vblank; it lands in memory, not on the
+  syncpoint shim.
+- In `home-gsv3fixed.snap`, frames flowing (197 pumped) produce no window
+  method writes at all (T239_TRACE_WINMETH): vi2 does not flip HOME's
+  layers in this boot; only window 0 (all-zero) is composed.
+- gsv3 no_aslr added (SD `no_aslr/0400000000000083`); snapshot
+  `logs/home-gsv3fixed.snap` (gsv3 IPC-trace kernel, gsv3/vi2/omm at
+  0x8000000; vi2 svc SignalEvent stub 0x8000368 never hit, gsv3's
+  0x8000160 hit from gsv3+0xe1c90 / 0xe3880).
+- **Head interrupts (fixed in the model).** vi2 enables FE_INTR_EN_HEAD0 =
+  0x003f0078 (EVT_STAT_HEAD_TIMING bits 3-6: VACTIVE_SPACE_VBLANK, RG_STALL,
+  RG_LINE_A/B), not VBLANK (bit 2), so it never took a display interrupt.
+  vblank_tick now raises bits 2, 3, 5 and 6 (HEAD_FRAME_EVENTS) and
+  update_irq routes all of them; vi2 now acks them every frame and signals
+  an event per frame (vi2+0x2a3c3c). HOME still stops at 35 frames.
+- **What HOME waits for.** Kernel `[evt]` logs (debug-only additions in
+  kern_svc_event.cpp / kern_svc_synchronization.cpp) and gdb with HOME at
+  0x8000000 (no_aslr 0400000000001000): HOME's main thread blocks on a
+  condvar that its poller thread (home+0x66cee0 / 0x667a30) signals after
+  popping 0xe8-byte messages from adraw (pid 118, 0400000000000072, cmd 2
+  returns the event; pop = CMIF request with a 0xe8 out buffer). adraw
+  signals that event (adraw+0x2c2b8, handle 0x1f006f) until HOME's 16th
+  present, then stops; adraw keeps signalling two other events.
+- HOME's GPU channel (ch150) blocks on semaphore acquires at GPU VA
+  0xc000c50000 / 0xc000c60000 = host1x syncpoint shim 197 / 198 (`gpu:
+  ch150: ... semaphore acquire ... not satisfied`): 197/198 are buffer
+  release fences that the display path should increment. In
+  `home-evt.snap` vi2 programs no window methods at all while HOME
+  renders, so nothing is shown and nothing is released.
+- gdb tips: several no_aslr processes share 0x8000000, so use `hbreak`
+  (software breakpoints get written into whichever process is current).
+  Attach with `add-inferior` / `inferior 2` / `attach 3` (a bare
+  `detach` then `attach 3` silently ends the batch). A gdb killed by
+  `timeout` leaves the stub unusable: restart QEMU.
+- Snapshots: `home-evt.snap` (gsv3, vi2, omm, HOME, adraw at 0x8000000;
+  kernel with [evt] logs and System/adraw IPC trace incl. translated reply
+  handles `<=`). Older: home-gsv3fixed, home-homefixed, home-systrace,
+  home-adraw.
+- **No pixels can be produced yet: shaders are SM8x (Ampere), the GPU
+  model only translates Maxwell.** Findings, in order:
+  - The GL renderer is opt-in: run with `T239_GPU_GL=1` (log line
+    `gpu: renderer NVIDIA ... (WGL)`). Without it draws are dropped.
+  - Ampere 3D programs are at an absolute address, pipeline words 5/6
+    (SET_PIPELINE_PROGRAM_ADDRESS_A/B, `(A & 0xff) << 32 | B`), not program
+    region + offset (word 1). shader.cc `program_location()` now handles
+    both (seriyounce ThreedClassState.ShaderState.PackProgramAddress).
+  - Even so `read_program` fails: it looks for the Maxwell self-branch and
+    the code is SM80 (128-bit instructions, 0x80-byte header). The vendored
+    yuzu recompiler is Maxwell-only, so neither HOME's draws (ch150) nor
+    the compute passes (ch144-146, `QMD launch ... (not ...)`) can run.
+    seriyounce has an SM80 frontend in C#
+    (`src/Ryujinx.Graphics.Shader/Decoders/Sm80`, `Instructions/Sm80`,
+    ~3.5k lines; `TranslationFlags.Sm80`, header 0x80). Porting it to the
+    vendored yuzu IR is the path to visible pixels.
+  - Display: the model copied a window's pixels only on UPDATE; it now
+    re-reads the shown surface every 6 frames (`refresh_windows`), as
+    scanout does. Window 0 scans ctxdma 0x3e/0x42 (block-linear 1080x1920
+    format 0xd5 at 0xe2df4000+) which stays all zero: whatever renders the
+    composited frame (likely the compute passes) never ran.
+  - `T239_GPU_RT_LOG=1` logs each distinct render target (VA, PA, size).
+- Next: identify which service/session fa7e0 serves (find its vtable
+  owner; the service is one vi2 registers, or an internal session) and
+  which client should send the per-head event messages (likely a
+  display-event producer such as an nvdisplay interrupt thread, the GSP,
+  or another sysmodule). The kernel IPC trace (vi2 both directions) is
+  in `home-vi2trace.snap`'s kernel.
+
 ## Next steps, in order
 
 1. Capture a thread and handle dump with the raster fix enabled. A

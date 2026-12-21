@@ -999,6 +999,32 @@ static void create_uart(const VirtMachineState *vms, int uart,
  * register banks that acknowledge every access; none has a behavioural model
  * yet.
  */
+static void t239_resync_timers(void *opaque, bool running, RunState state)
+{
+    CPUState *cs;
+
+    if (!running || !runstate_check(RUN_STATE_RUNNING)) {
+        return;
+    }
+    /*
+     * A restored snapshot carries each generic timer's control register
+     * (with ISTATUS) but nothing re-drives the timer outputs into the GIC,
+     * so a timer that had fired stays silent and every CPU sleeps in WFI
+     * forever. Recompute every timer when the VM starts running.
+     */
+    CPU_FOREACH(cs) {
+        ARMCPU *cpu = (ARMCPU *)object_dynamic_cast(OBJECT(cs), TYPE_ARM_CPU);
+
+        if (cpu && cpu->gt_timer[GTIMER_PHYS]) {
+            arm_gt_ptimer_cb(cpu);
+            arm_gt_vtimer_cb(cpu);
+            arm_gt_htimer_cb(cpu);
+            arm_gt_stimer_cb(cpu);
+            arm_gt_hvtimer_cb(cpu);
+        }
+    }
+}
+
 /*
  * T239 GPIO controllers (device tree gpio@2200000 and gpio@c2f0000): returns
  * the always-on one, whose pads carry the USB-C controller's interrupt.
@@ -1018,6 +1044,18 @@ static DeviceState *create_t239_gpio(const VirtMachineState *vms)
     for (size_t i = 0; i < ARRAY_SIZE(controllers); i++) {
         dev = qdev_new(TYPE_T239_GPIO);
         qdev_prop_set_uint32(dev, "num-pins", controllers[i].pins);
+        if (controllers[i].pins == 0xb0) {
+            /*
+             * Pad 88 (port 11 pin 0, device code 0x34000402) is the display
+             * panel's error flag, an active-high level interrupt omm arms
+             * before turning the panel off. Held high it makes omm power-cycle
+             * the panel every ~1.4 s, so it reads low (no error).
+             */
+            QList *low = qlist_new();
+
+            qlist_append_int(low, 88);
+            qdev_prop_set_array(dev, "low-pins", low);
+        }
         qdev_prop_set_uint32(dev, "scr-size", controllers[i].size);
         qdev_prop_set_uint32(dev, "gpio-size", controllers[i].size);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
@@ -2333,6 +2371,8 @@ static void create_t239_misc(VirtMachineState *vms, DeviceState *smmu)
         sysbus_mmio_map(sbd, 4, T239_APE_HSP_BASE);
         sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(vms->gic, 145));
     }
+    /* MIPI pad calibration: vi2 calibrates the DSI pads before each modeset. */
+    sysbus_create_simple("t239-mipical", 0x03990000, NULL);
     /* Tachometer: TACH0 period field (bits 19:0) of a fan spinning at a steady rate. */
     create_t239_regs("t239-tach", 0x039c0000, 0x10000, 0x00002000);
     /* GPU (ga10f) BAR0, first 16 MiB: see t239_gpu.c. */
@@ -2390,6 +2430,7 @@ static void create_t239_misc(VirtMachineState *vms, DeviceState *smmu)
     {
         DeviceState *sync = qdev_new(TYPE_T239_HOST1X_SYNC);
 
+        object_property_add_child(OBJECT(vms), "host1x-sync", OBJECT(sync));
         sysbus_realize_and_unref(SYS_BUS_DEVICE(sync), &error_fatal);
         for (i = 0; i < T239_HOST1X_NUM_VMS; i++) {
             sysbus_mmio_map(SYS_BUS_DEVICE(sync), i,
@@ -2834,6 +2875,7 @@ static void machvirt_init(MachineState *machine)
          * with "-d unimp". virt's GIC and UART stay mapped above it.
          */
         create_unimplemented_device("t239-mmio", 0, VIRT_T239_DRAM_BASE);
+        qemu_add_vm_change_state_handler(t239_resync_timers, NULL);
         create_t239_i2c(vms);
         sysbus_create_simple(TYPE_T239_XUSB_PADCTL, T239_XUSB_PADCTL_BASE, NULL);
         DeviceState *t239_smmu = sysbus_create_simple(TYPE_T239_SMMU, T239_SMMU_BASE, NULL);

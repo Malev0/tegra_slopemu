@@ -15,6 +15,7 @@
 
 #include "qemu/osdep.h"
 #include "qemu/log.h"
+#include "qemu/error-report.h"
 #include "qemu/timer.h"
 #include "hw/irq.h"
 #include "qemu/module.h"
@@ -28,6 +29,39 @@
 #include "tegra_block_linear.h"
 #include "t239_nvdisplay.h"
 #include "../t239_smmu/t239_smmu.h"
+
+/* Debug traces, all off by default; each env var is read once. */
+static bool nvdisp_env_flag(int *cache, const char *name)
+{
+    if (*cache < 0) {
+        *cache = getenv(name) != NULL;
+    }
+    return *cache;
+}
+
+/* T239_TRACE_WINSEM: window semaphore release */
+static bool nvdisp_trace_winsem(void)
+{
+    static int on = -1;
+
+    return nvdisp_env_flag(&on, "T239_TRACE_WINSEM");
+}
+
+/* T239_TRACE_WINMETH: per-window method log (capped) */
+static bool nvdisp_trace_winmeth(void)
+{
+    static int on = -1;
+
+    return nvdisp_env_flag(&on, "T239_TRACE_WINMETH");
+}
+
+/* T239_TRACE_WINDOWS: window image updates and scanout composition */
+static bool nvdisp_trace_windows(void)
+{
+    static int on = -1;
+
+    return nvdisp_env_flag(&on, "T239_TRACE_WINDOWS");
+}
 
 OBJECT_DECLARE_SIMPLE_TYPE(T239NvDisplayState, T239_NVDISPLAY)
 
@@ -75,7 +109,13 @@ OBJECT_DECLARE_SIMPLE_TYPE(T239NvDisplayState, T239_NVDISPLAY)
 #define FE_INTR_EN_HEAD0      PDISP(0x611d80)
 #define FE_INTR_EN_CTRL       PDISP(0x611db0)
 #define FE_INTR_DISPATCH      PDISP(0x611ec0)
+/*
+ * NV_PDISP_FE_EVT_STAT_HEAD_TIMING bits raised once per frame: VBLANK (2),
+ * VACTIVE_SPACE_VBLANK (3), RG_LINE_A (5) and RG_LINE_B (6). The T239 RM
+ * enables 3-6 rather than VBLANK and drives its vsync from them.
+ */
 #define HEAD_VBLANK           (1u << 2)
+#define HEAD_FRAME_EVENTS     (HEAD_VBLANK | (1u << 3) | (1u << 5) | (1u << 6))
 #define CTRL_AWAKEN           (1u << 8)
 
 /*
@@ -209,6 +249,10 @@ typedef struct NvDisplayWindow {
     uint32_t width;
     uint32_t height;
     uint32_t pixels_bytes;    /* migration: size of pixels in use */
+    /* The image being scanned out, re-read periodically because the hardware
+     * fetches the surface every frame (not migrated: rebuilt from pending). */
+    NvDisplayImage shown;
+    AddressSpace *shown_as;
 } NvDisplayWindow;
 
 struct T239NvDisplayState {
@@ -244,6 +288,9 @@ struct T239NvDisplayState {
     bool scanout_visible;
     unsigned update_logs;
     unsigned rg_sem_logs;
+    unsigned compose_logs;                /* debug only, not migrated */
+    uint64_t update_key[T239_NUM_WINDOWS]; /* debug only, not migrated */
+    unsigned refresh_tick;                /* not migrated */
     AddressSpace *core_as;    /* address space of the last core pushbuffer */
     uint8_t rg_sem_fired[T239_NUM_HEADS]; /* one-time RG semaphores done */
     bool pb_device_logged;
@@ -410,7 +457,7 @@ static void compose_scanout(T239NvDisplayState *s);
 static void update_irq(T239NvDisplayState *s)
 {
     uint32_t *r = s->regs;
-    uint32_t head = r[FE_EVT_HEAD0 / 4] & HEAD_VBLANK &
+    uint32_t head = r[FE_EVT_HEAD0 / 4] & HEAD_FRAME_EVENTS &
                     r[FE_INTR_MASK_HEAD0 / 4] & r[FE_INTR_EN_HEAD0 / 4];
     uint32_t ctrl = (r[FE_EVT_AWAKEN_WIN / 4] ? CTRL_AWAKEN : 0) |
                     (r[FE_EVT_CTRL_DISP / 4] & CTRL_SUPERVISOR_MASK);
@@ -477,6 +524,11 @@ static void release_rg_semaphores(T239NvDisplayState *s, unsigned head)
     }
 }
 
+static void refresh_windows(T239NvDisplayState *s);
+
+/* Re-read the scanned-out surfaces every this many frames. */
+#define NVDISP_REFRESH_FRAMES 6
+
 static void vblank_tick(void *opaque)
 {
     T239NvDisplayState *s = opaque;
@@ -489,9 +541,13 @@ static void vblank_tick(void *opaque)
     s->regs[RG_IN_LOADV_COUNTER(0) / 4]++;
     frames = (s->regs[RG_DPCA(0) / 4] >> 16) + 1;
     s->regs[RG_DPCA(0) / 4] = (frames & 0xffff) << 16;
-    s->regs[FE_EVT_HEAD0 / 4] |= HEAD_VBLANK;
+    s->regs[FE_EVT_HEAD0 / 4] |= HEAD_FRAME_EVENTS;
     release_rg_semaphores(s, 0);
     update_irq(s);
+    if (++s->refresh_tick >= NVDISP_REFRESH_FRAMES) {
+        s->refresh_tick = 0;
+        refresh_windows(s);
+    }
     timer_mod(s->vblank_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
               s->frame_period_ns);
 }
@@ -842,6 +898,16 @@ static void compose_scanout(T239NvDisplayState *s)
     }
     width = MIN(width, NVDISP_MAX_DIMENSION);
     height = MIN(height, NVDISP_MAX_DIMENSION);
+    if (nvdisp_trace_windows() && s->compose_logs < 64) {
+        s->compose_logs++;
+        qemu_log_mask(LOG_UNIMP, "t239-nvdisplay: compose %u windows %dx%d"
+                      " (owners %x %x %x, sizes %ux%u %ux%u %ux%u)\n",
+                      count, width, height, s->windows[0].owner,
+                      s->windows[1].owner, s->windows[2].owner,
+                      s->windows[0].width, s->windows[0].height,
+                      s->windows[1].width, s->windows[1].height,
+                      s->windows[2].width, s->windows[2].height);
+    }
     if (!count || width <= 0 || height <= 0) {
         clear_scanout(s);
         return;
@@ -953,6 +1019,12 @@ static void window_release_semaphore(T239NvDisplayState *s,
         offset + size - 1 > limit - base) {
         return;
     }
+    if (nvdisp_trace_winsem()) {
+        qemu_log("t239-nvdisplay: window %u semaphore ctxdma 0x%x ctl 0x%x"
+                 " -> 0x%" PRIx64 " payload 0x%x\n", channel - 1,
+                 image->semaphore_handle, image->semaphore_ctl, base + offset,
+                 image->semaphore_payload_lo);
+    }
     if (dma_memory_write(as, base + offset, payload, size,
                          MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
         qemu_log_mask(LOG_GUEST_ERROR,
@@ -1007,7 +1079,7 @@ static void window_present(T239NvDisplayState *s, NvDisplayWindow *w,
 
 static void window_update(T239NvDisplayState *s, NvDisplayWindow *w,
                           const NvDisplayImage *image, AddressSpace *as,
-                          bool interlocked)
+                          bool interlocked, bool refresh)
 {
     uint32_t width = image->size & 0xffff;
     uint32_t height = image->size >> 16;
@@ -1023,7 +1095,23 @@ static void window_update(T239NvDisplayState *s, NvDisplayWindow *w,
     bool opaque;
     size_t pixels;
 
+    if (nvdisp_trace_windows() && !refresh) {
+        uint64_t *last = s->update_key;
+        uint64_t key = ((uint64_t)image->handle << 32) ^ image->size ^
+                       ((uint64_t)image->format << 56) ^ image->offset;
+        if (channel - 1 < T239_NUM_WINDOWS && last[channel - 1] != key) {
+            last[channel - 1] = key;
+            qemu_log_mask(LOG_UNIMP, "t239-nvdisplay: window %u update handle 0x%x"
+                          " size 0x%x format 0x%x offset 0x%x owner %u\n",
+                          channel - 1, image->handle, image->size, image->format,
+                          image->offset, w->owner);
+        }
+    }
     if (!image->handle || !width || !height) {
+        if (refresh) {
+            return;
+        }
+        w->shown_as = NULL;
         w->width = w->height = 0;
         window_present(s, w, image, as, interlocked);
         return;
@@ -1093,7 +1181,31 @@ static void window_update(T239NvDisplayState *s, NvDisplayWindow *w,
     }
     w->width = dst_w;
     w->height = dst_h;
+    if (refresh) {
+        return;
+    }
+    w->shown = *image;
+    w->shown_as = as;
     window_present(s, w, image, as, interlocked);
+}
+
+/* Scanout reads the surface every frame; pick up what was rendered into the
+ * current images since they were latched. */
+static void refresh_windows(T239NvDisplayState *s)
+{
+    bool any = false;
+
+    for (unsigned i = 0; i < T239_NUM_WINDOWS; i++) {
+        NvDisplayWindow *w = &s->windows[i];
+
+        if (w->shown_as && w->width && w->height) {
+            window_update(s, w, &w->shown, w->shown_as, false, true);
+            any = true;
+        }
+    }
+    if (any) {
+        compose_scanout(s);
+    }
 }
 
 static void window_method(T239NvDisplayState *s, NvDisplayWindow *w,
@@ -1102,6 +1214,15 @@ static void window_method(T239NvDisplayState *s, NvDisplayWindow *w,
     NvDisplayImage *image = &w->pending;
     bool interlocked = data & NVC67E_UPDATE_INTERLOCK;
 
+    if (nvdisp_trace_winmeth()) {
+        static unsigned n;
+
+        if (n < 3000) {
+            n++;
+            qemu_log("t239-nvdisplay: win %u method 0x%04x = 0x%08x\n",
+                     (unsigned)(w - s->windows), method, data);
+        }
+    }
     switch (method) {
     case NVC67E_UPDATE:
         if (interlocked && !w->position_interlocked) {
@@ -1112,7 +1233,7 @@ static void window_method(T239NvDisplayState *s, NvDisplayWindow *w,
         if (interlocked) {
             w->position_interlocked = false;
         }
-        window_update(s, w, image, as, interlocked);
+        window_update(s, w, image, as, interlocked, false);
         break;
     case NVC67E_SET_COMPOSITION_CONTROL:
         image->blend.control = data;
@@ -1187,7 +1308,7 @@ static void immediate_method(T239NvDisplayState *s, NvDisplayWindow *w,
         } else {
             w->interlocked_position = w->pending_position;
             if (w->interlocked_as) {
-                window_update(s, w, &w->interlocked, w->interlocked_as, true);
+                window_update(s, w, &w->interlocked, w->interlocked_as, true, false);
                 w->interlocked_as = NULL;
             } else {
                 w->position_interlocked = true;
@@ -1597,11 +1718,37 @@ static int t239_nvdisplay_post_load(void *opaque, int version_id)
 {
     T239NvDisplayState *s = opaque;
 
+    /* -1 means "unset"; any other index must resolve to a DMA address space. */
     for (unsigned i = 0; i < T239_NUM_WINDOWS; i++) {
         s->windows[i].interlocked_as = index_to_as(s, s->interlocked_as_idx[i]);
+        if (s->interlocked_as_idx[i] >= 0 && !s->windows[i].interlocked_as) {
+            error_report("t239-nvdisplay: bad interlocked_as_idx[%u] = %d", i,
+                         s->interlocked_as_idx[i]);
+            return -EINVAL;
+        }
     }
     s->core_as = index_to_as(s, s->core_as_idx);
     s->supervisor_as = index_to_as(s, s->supervisor_as_idx);
+    if ((s->core_as_idx >= 0 && !s->core_as) ||
+        (s->supervisor_as_idx >= 0 && !s->supervisor_as)) {
+        error_report("t239-nvdisplay: bad core/supervisor as idx %d/%d",
+                     s->core_as_idx, s->supervisor_as_idx);
+        return -EINVAL;
+    }
+    /* The shown image is not migrated: assume the last programmed one. */
+    for (unsigned i = 0; i < T239_NUM_WINDOWS; i++) {
+        NvDisplayWindow *w = &s->windows[i];
+
+        w->shown = w->pending;
+        w->shown_as = w->width && w->pending.handle ? s->core_as : NULL;
+        if (nvdisp_trace_windows()) {
+            qemu_log_mask(LOG_UNIMP, "t239-nvdisplay: loaded window %u %ux%u handle 0x%x"
+                          " offset 0x%x size 0x%x format 0x%x pitch 0x%x bh 0x%x\n",
+                          i, w->width, w->height, w->pending.handle, w->pending.offset,
+                          w->pending.size, w->pending.format, w->pending.pitch,
+                          w->pending.block_height);
+        }
+    }
     /* The console surface is not migrated: rebuild it from the windows. */
     s->scanout_visible = false;
     compose_scanout(s);
@@ -1617,10 +1764,34 @@ static int t239_nvdisplay_window_pre_save(void *opaque)
     return 0;
 }
 
+static int t239_nvdisplay_window_pre_load(void *opaque)
+{
+    NvDisplayWindow *w = opaque;
+
+    /* VBUFFER_ALLOC allocates a fresh buffer: drop the live one first. */
+    g_free(w->pixels);
+    w->pixels = NULL;
+    w->pixel_capacity = 0;
+    return 0;
+}
+
 static int t239_nvdisplay_window_post_load(void *opaque, int version_id)
 {
     NvDisplayWindow *w = opaque;
 
+    if (w->pixels_bytes > (uint64_t)NVDISP_MAX_DIMENSION * NVDISP_MAX_DIMENSION *
+                          sizeof(uint32_t)) {
+        error_report("t239-nvdisplay: window pixel buffer too large (%u bytes)",
+                     w->pixels_bytes);
+        return -EINVAL;
+    }
+    /* pre_save always stores either 0 or width * height * 4. */
+    if (w->pixels_bytes &&
+        w->pixels_bytes != (uint64_t)w->width * w->height * sizeof(uint32_t)) {
+        error_report("t239-nvdisplay: window pixel size %u does not match %ux%u",
+                     w->pixels_bytes, w->width, w->height);
+        return -EINVAL;
+    }
     w->pixel_capacity = w->pixels_bytes / sizeof(uint32_t);
     return 0;
 }
@@ -1667,6 +1838,7 @@ static const VMStateDescription vmstate_t239_nvdisplay_window = {
     .version_id = 1,
     .minimum_version_id = 1,
     .pre_save = t239_nvdisplay_window_pre_save,
+    .pre_load = t239_nvdisplay_window_pre_load,
     .post_load = t239_nvdisplay_window_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_STRUCT(pending, NvDisplayWindow, 1, vmstate_t239_nvdisplay_image, NvDisplayImage),

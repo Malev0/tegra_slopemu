@@ -49,6 +49,7 @@
 
 #include "qemu/osdep.h"
 #include "qemu/log.h"
+#include "qemu/error-report.h"
 #include "qemu/module.h"
 #include "hw/ssi/ssi.h"
 #include "migration/vmstate.h"
@@ -188,6 +189,17 @@ static void nt36683_write_done(Nt36683State *s)
 }
 
 /* Log a finished transfer if it touched an address not seen before. */
+/* T239_TRACE_NT36683: log every transfer (off by default, read once). */
+static bool nt36683_trace(void)
+{
+    static int on = -1;
+
+    if (on < 0) {
+        on = getenv("T239_TRACE_NT36683") != NULL;
+    }
+    return on;
+}
+
 static void nt36683_log_transfer(Nt36683State *s)
 {
     uint32_t i;
@@ -201,6 +213,9 @@ static void nt36683_log_transfer(Nt36683State *s)
             s->seen[i / 8] |= 1u << (i % 8);
             fresh = true;
         }
+    }
+    if (nt36683_trace() && s->count < 512) {
+        fresh = true;
     }
     if (!s->reading && s->writes_logged < 512) {
         s->writes_logged++;
@@ -288,10 +303,29 @@ static void nt36683_realize(SSIPeripheral *dev, Error **errp)
     s->phase = PHASE_CMD;
 }
 
+static int nt36683_post_load(void *opaque, int version_id)
+{
+    Nt36683State *s = opaque;
+
+    /*
+     * page is (0..0xff) << 15 | (0..0xff) << 7, start is page + 0..0x7f, so
+     * both fit in 23 bits. addr keeps counting past MEM_SIZE (and wraps)
+     * during long transfers, so it has no useful bound.
+     */
+    if (s->phase < PHASE_CMD || s->phase > PHASE_DATA ||
+        s->page > 0x7fffff || s->start > 0x7fffff) {
+        error_report("nt36683: invalid saved state (phase %d, page 0x%x, "
+                     "start 0x%x)", s->phase, s->page, s->start);
+        return -EINVAL;
+    }
+    return 0;
+}
+
 static const VMStateDescription vmstate_nt36683 = {
     .name = "t239-nt36683",
     .version_id = 1,
     .minimum_version_id = 1,
+    .post_load = nt36683_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_SSI_PERIPHERAL(parent_obj, Nt36683State),
         VMSTATE_UINT8_ARRAY(mem, Nt36683State, MEM_SIZE),

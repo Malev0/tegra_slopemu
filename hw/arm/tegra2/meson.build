@@ -89,6 +89,7 @@ arm_ss.add(files(
   'bh1730fvc.c',
   'rt5658.c',
   't239_hda.c',
+  't239_mipical.c',
   't239_gpio/t239_gpio.c',
   'ccg6/ccg6.c',
   't239_xusb_padctl/t239_xusb_padctl.c',

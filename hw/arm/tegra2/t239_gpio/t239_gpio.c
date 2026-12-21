@@ -77,6 +77,8 @@ struct T239GpioState {
     uint32_t output_control[T239_GPIO_MAX_PINS];
     uint32_t output_value[T239_GPIO_MAX_PINS];
     uint8_t input[T239_GPIO_MAX_PINS];
+    uint32_t num_low_pins;
+    uint32_t *low_pins;      /* pins that start low instead of pulled high */
     uint8_t pending[T239_GPIO_MAX_PINS];
 };
 
@@ -188,6 +190,11 @@ static void t239_gpio_write(void *opaque, hwaddr offset, uint64_t value, unsigne
         }
         switch (port_off % PIN_STRIDE) {
         case REG_ENABLE_CONFIG:
+            if (s->config[pin] != (uint32_t)value && getenv("T239_TRACE_GPIO")) {
+                qemu_log("t239-gpio%s: pad %u (port %u pin %u) config 0x%x -> 0x%x%s\n",
+                         s->num_pins == 0x40 ? "-ao" : "", pin, pin / PINS_PER_PORT, pin % PINS_PER_PORT, s->config[pin],
+                         (uint32_t)value, (value & 0x40) ? " [interrupt]" : "");
+            }
             s->config[pin] = value;
             break;
         case REG_DEBOUNCE:
@@ -268,6 +275,11 @@ static void t239_gpio_realize(DeviceState *dev, Error **errp)
     }
     s->scr = g_new0(uint32_t, s->scr_size / 4);
     memset(s->input, 1, sizeof(s->input));
+    for (uint32_t i = 0; i < s->num_low_pins; i++) {
+        if (s->low_pins[i] < T239_GPIO_MAX_PINS) {
+            s->input[s->low_pins[i]] = 0;
+        }
+    }
 
     memory_region_init_io(&s->scr_iomem, OBJECT(dev), &t239_gpio_scr_ops, s, "t239-gpio-scr", s->scr_size);
     memory_region_init_io(&s->gpio_iomem, OBJECT(dev), &t239_gpio_ops, s, "t239-gpio", s->gpio_size);
@@ -281,6 +293,8 @@ static Property t239_gpio_properties[] = {
     DEFINE_PROP_UINT32("num-pins", T239GpioState, num_pins, 256),
     DEFINE_PROP_UINT32("scr-size", T239GpioState, scr_size, 0x4000),
     DEFINE_PROP_UINT32("gpio-size", T239GpioState, gpio_size, 0x4000),
+    DEFINE_PROP_ARRAY("low-pins", T239GpioState, num_low_pins, low_pins,
+                      qdev_prop_uint32, uint32_t),
     DEFINE_PROP_END_OF_LIST(),
 };
 

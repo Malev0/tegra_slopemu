@@ -63,6 +63,24 @@ bool program_enabled(const EngineRegs &regs, uint32_t index)
     return index == kProgramVertexB || (regs[kPipeline0 + 0x10 * index] & 1);
 }
 
+/* Where program @index starts: base plus offset of its header. Ampere
+ * (SET_PIPELINE_PROGRAM_ADDRESS_A/B, words 5 and 6 of the pipeline) gives an
+ * absolute 40-bit address; earlier classes an offset in the program region. */
+static void program_location(const EngineRegs &regs, uint32_t index, uint64_t &base,
+                             uint32_t &start)
+{
+    const uint32_t a = regs[kPipeline0 + 0x10 * index + 5];
+    const uint32_t b = regs[kPipeline0 + 0x10 * index + 6];
+
+    if (a || b) {
+        base = (uint64_t(a & 0xff) << 32) | b;
+        start = 0;
+    } else {
+        base = reg64(regs, kProgramRegion);
+        start = regs[kPipeline0 + 0x10 * index + 1];
+    }
+}
+
 /* The program's words from its header up to and including its end marker. */
 std::vector<uint64_t> read_program(GpuMemory &memory, uint64_t address)
 {
@@ -143,11 +161,11 @@ bool read_cbuf(GpuMemory &memory, const ConstBufferBindings &cbufs, uint32_t sta
 class Environment final : public Shader::Environment {
 public:
     Environment(GpuMemory &memory, const EngineRegs &regs, const ConstBufferBindings &cbufs,
-                uint32_t program, const std::vector<uint64_t> &code, uint32_t start,
-                std::vector<std::pair<uint32_t, uint32_t>> &texture_types,
+                uint32_t program, const std::vector<uint64_t> &code, uint64_t base,
+                uint32_t start, std::vector<std::pair<uint32_t, uint32_t>> &texture_types,
                 std::vector<std::pair<uint64_t, uint32_t>> &cbuf_values)
         : memory_(memory), regs_(regs), cbufs_(cbufs), code_(code),
-          program_base_(reg64(regs, kProgramRegion)), texture_types_(texture_types),
+          program_base_(base), texture_types_(texture_types),
           cbuf_values_(cbuf_values)
     {
         static constexpr Shader::Stage kStages[kNumPrograms] = {
@@ -374,17 +392,18 @@ const GraphicsPipeline *ShaderCache::get(GpuMemory &memory, const EngineRegs &re
 {
     std::vector<std::vector<uint64_t>> code;
     uint64_t key = 0xcbf29ce484222325ull;
-    const uint64_t program_base = reg64(regs, kProgramRegion);
-
     for (uint32_t i = 0; i < kNumPrograms; i++) {
         if (!program_enabled(regs, i)) {
             code.emplace_back();
             continue;
         }
-        code.push_back(read_program(memory, program_base + regs[kPipeline0 + 0x10 * i + 1]));
+        uint64_t program_base;
+        uint32_t program_start;
+        program_location(regs, i, program_base, program_start);
+        code.push_back(read_program(memory, program_base + program_start));
         if (code.back().empty()) {
             core_.log_once("gpu: shader: cannot read program %u at 0x%" PRIx64 "+0x%x", i,
-                           program_base, regs[kPipeline0 + 0x10 * i + 1]);
+                           program_base, program_start);
             return nullptr;
         }
         key = fnv1a(key, &i, sizeof(i));
@@ -459,8 +478,10 @@ bool ShaderCache::translate(const Entry &entry, Variant &variant, GpuMemory &mem
             if (entry.code[i].empty()) {
                 continue;
             }
-            const uint32_t start = regs[kPipeline0 + 0x10 * i + 1];
-            Environment env(memory, regs, cbufs, i, entry.code[i], start,
+            uint64_t base;
+            uint32_t start;
+            program_location(regs, i, base, start);
+            Environment env(memory, regs, cbufs, i, entry.code[i], base, start,
                             variant.deps.texture_types, variant.deps.cbuf_values);
             Shader::Maxwell::Flow::CFG cfg(env, flow_pool_,
                                            start + uint32_t(sizeof(Shader::ProgramHeader)));

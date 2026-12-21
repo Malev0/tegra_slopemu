@@ -38,6 +38,7 @@
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "qapi/error.h"
+#include "qapi/visitor.h"
 #include "hw/sysbus.h"
 #include "hw/irq.h"
 #include "migration/vmstate.h"
@@ -246,7 +247,10 @@ static void host1x_shim_write(void *opaque, hwaddr off, uint64_t v, unsigned siz
         return;
     }
     s->syncpt[id]++;
-    if (s->shim_logs < 32) {
+    if (host1x_trace() && id > 4 && id != 176 && id != 193) {
+        qemu_log_mask(LOG_UNIMP, "t239-host1x: shim incr syncpt %u -> %u (traced)\n",
+                      id, s->syncpt[id]);
+    } else if (s->shim_logs < 32) {
         s->shim_logs++;
         qemu_log_mask(LOG_UNIMP, "t239-host1x: shim incr syncpt %u -> %u\n", id, s->syncpt[id]);
     }
@@ -329,9 +333,59 @@ static void t239_host1x_sync_realize(DeviceState *dev, Error **errp)
     sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->shim);
 }
 
+/*
+ * Diagnostic: "qom-set /machine/host1x-sync debug-incr <id>" increments
+ * syncpoint <id> once, as a CPU increment would.
+ */
+static void host1x_set_debug_incr(Object *obj, Visitor *v, const char *name,
+                                  void *opaque, Error **errp)
+{
+    T239Host1xSyncState *s = T239_HOST1X_SYNC(obj);
+    uint32_t id;
+
+    if (!visit_type_uint32(v, name, &id, errp)) {
+        return;
+    }
+    if (id >= NUM_SYNCPTS) {
+        error_setg(errp, "syncpoint %u out of range", id);
+        return;
+    }
+    s->syncpt[id]++;
+    qemu_log_mask(LOG_UNIMP, "t239-host1x: debug incr syncpt %u -> %u\n", id, s->syncpt[id]);
+    host1x_update(s);
+}
+
+/* Diagnostic: "qom-set /machine/host1x-sync debug-dump 0" logs armed waits. */
+static void host1x_set_debug_dump(Object *obj, Visitor *v, const char *name,
+                                  void *opaque, Error **errp)
+{
+    T239Host1xSyncState *s = T239_HOST1X_SYNC(obj);
+    uint32_t unused;
+
+    if (!visit_type_uint32(v, name, &unused, errp)) {
+        return;
+    }
+    for (unsigned n = 0; n < T239_HOST1X_NUM_VMS; n++) {
+        for (unsigned id = 0; id < NUM_SYNCPTS; id++) {
+            uint32_t bit = 1u << (id % 32);
+            if (s->vm[n].int_enable[id / 32] & bit) {
+                qemu_log("t239-host1x: vm%u waits syncpt %u: value %u thresh %u%s\n",
+                         n, id, s->syncpt[id], s->thresh[id],
+                         (s->vm[n].int_status[id / 32] & bit) ? " (pending)" : "");
+            }
+        }
+    }
+}
+
 static void t239_host1x_sync_class_init(ObjectClass *klass, void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
+
+    object_class_property_add(klass, "debug-dump", "uint32", NULL,
+                              host1x_set_debug_dump, NULL, NULL);
+
+    object_class_property_add(klass, "debug-incr", "uint32", NULL,
+                              host1x_set_debug_incr, NULL, NULL);
 
     dc->realize = t239_host1x_sync_realize;
     dc->reset = t239_host1x_sync_reset;
