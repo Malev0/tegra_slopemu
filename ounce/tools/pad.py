@@ -1,0 +1,87 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Press the virtual controllers' buttons and touch the screen, through QMP.
+
+  pad.py a                 press and release A
+  pad.py right right a     press buttons in turn
+  pad.py l+r --hold 1.5    press buttons together, for 1.5 seconds
+  pad.py ls-down           push the left stick down (ls-/rs- left right up down)
+  pad.py touch:960,540     tap the 1920x1080 screen
+  pad.py wait:2            pause between actions
+
+Needs the virtual_input boot module. The keys match the QEMU window's; see
+hw/arm/tegra2/t239_virtual_input.
+"""
+
+import argparse
+import json
+import socket
+import time
+
+KEYS = {
+    "a": "z", "b": "x", "x": "c", "y": "v", "lstick": "f", "rstick": "h",
+    "l": "q", "r": "e", "zl": "1", "zr": "3", "plus": "equal", "minus": "minus",
+    "left": "left", "up": "up", "right": "right", "down": "down",
+    "home": "home", "capture": "f2",
+    "ls-left": "a", "ls-right": "d", "ls-down": "s", "ls-up": "w",
+    "rs-left": "j", "rs-right": "l", "rs-down": "k", "rs-up": "i",
+}
+
+
+def events(action, down):
+    result = []
+    for part in action.lower().split("+"):
+        if part.startswith("touch:"):
+            x, y = (int(v) for v in part[6:].split(","))
+            if down:
+                for axis, value, size in (("x", x, 1920), ("y", y, 1080)):
+                    value = max(0, min(0x7FFF, value * 0x8000 // size))
+                    result.append({"type": "abs", "data": {"axis": axis, "value": value}})
+            result.append({"type": "btn", "data": {"button": "left", "down": down}})
+        elif part in KEYS:
+            result.append({"type": "key", "data": {
+                "down": down, "key": {"type": "qcode", "data": KEYS[part]}}})
+        else:
+            raise SystemExit(f"unknown action {part!r}; buttons: {' '.join(KEYS)}")
+    return result
+
+
+def send(port, batch):
+    # Connect per event: QMP serves one client at a time.
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as s, s.makefile("rw") as f:
+        f.readline()
+        for command in ({"execute": "qmp_capabilities"},
+                        {"execute": "input-send-event", "arguments": {"events": batch}}):
+            f.write(json.dumps(command) + "\n")
+            f.flush()
+            while True:
+                reply = json.loads(f.readline())
+                if "error" in reply:
+                    raise SystemExit(reply["error"]["desc"])
+                if "return" in reply:
+                    break
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("actions", nargs="+")
+    ap.add_argument("--hold", type=float, default=0.15, help="seconds each action is held")
+    ap.add_argument("--gap", type=float, default=0.3, help="seconds between actions")
+    ap.add_argument("--port", type=int, default=4444)
+    args = ap.parse_args()
+    for action in args.actions:
+        if not action.startswith("wait:"):
+            events(action, True)  # reject typos before pressing anything
+    for action in args.actions:
+        if action.startswith("wait:"):
+            time.sleep(float(action[5:]))
+            continue
+        send(args.port, events(action, True))
+        try:
+            time.sleep(args.hold)
+        finally:
+            send(args.port, events(action, False))
+        time.sleep(args.gap)
+
+
+if __name__ == "__main__":
+    main()

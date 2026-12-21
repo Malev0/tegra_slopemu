@@ -105,6 +105,7 @@ arm_ss.add(files(
   't239_gpu/t239_gpu.c',
   't239_host1x/t239_host1x.c',
   't239_ape/t239_ape.c',
+  't239_virtual_input/t239_virtual_input.c',
 
   'ahb/host1x/core/cdma/cdma.c',
   'ahb/host1x/core/cdma/cmd_processor.c',

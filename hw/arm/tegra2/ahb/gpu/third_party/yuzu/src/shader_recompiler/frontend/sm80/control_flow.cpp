@@ -11,6 +11,8 @@
 // and translate to nothing, so that a guarded instruction never needs the
 // virtual block of a following one.
 
+#include <algorithm>
+#include <optional>
 #include <unordered_set>
 #include <vector>
 
@@ -80,6 +82,57 @@ bool IsUnconditional(const Inst& inst, Op op) {
     const Cond guard{Guard(inst)};
     const Cond cond{FlowCond(inst, op)};
     return guard.IsTrue() && cond.IsTrue();
+}
+
+/// Last instruction before @index in program order that writes R@reg, if it always
+/// executes. The compiler may hoist the bounds check of a jump table to an earlier block.
+std::optional<u32> FindRegWrite(Environment& env, u32 index, int reg) {
+    while (index-- > 0) {
+        const Inst inst{Sm80::Read(env, index)};
+        const Op op{Sm80::Decode(inst)};
+        if (inst.Dest() != reg || Sm80::IsBranch(op) || op == Op::BSSY || op == Op::BSYNC) {
+            continue;
+        }
+        return Guard(inst).IsTrue() ? std::optional{index} : std::nullopt;
+    }
+    return std::nullopt;
+}
+
+struct JumpTable {
+    u32 slot;
+    u32 offset;
+    u32 num_entries;
+};
+
+/// Finds the table of BRX Ra from the sequence the compiler emits for it:
+///   IMNMX.MIN.U32 i, index, last; SHF.L o, i, 2; LDC Ra, c[slot][o + offset]
+JumpTable FindJumpTable(Environment& env, const Inst& brx, u32 index) {
+    const auto fail{[index](const char* what) {
+        throw NotImplementedException("SM80 BRX at 0x{:x}: {}", index * Sm80::INST_SIZE, what);
+    }};
+    const auto ldc_index{FindRegWrite(env, index, brx.SrcA())};
+    const Inst ldc{ldc_index ? Sm80::Read(env, *ldc_index) : Inst{}};
+    if (!ldc_index || Sm80::Decode(ldc) != Op::LDC || ldc.SrcA() == Sm80::RZ) {
+        fail("no jump table load");
+    }
+    const auto shift_index{FindRegWrite(env, *ldc_index, ldc.SrcA())};
+    const Inst shift{shift_index ? Sm80::Read(env, *shift_index) : Inst{}};
+    const bool imm_b{shift.Form() == static_cast<int>(Sm80::Form::ImmReg)};
+    const Op shift_op{Sm80::Decode(shift)};
+    const bool by_shift{shift_op == Op::SHF && shift.Imm32() == 2 && !shift.Bit(76) &&
+                        !shift.Bit(80)};
+    const bool by_mul{shift_op == Op::IMAD && shift.Imm32() == 4 && shift.SrcC() == Sm80::RZ};
+    if (!shift_index || !imm_b || !(by_shift || by_mul)) {
+        fail("jump table index is not scaled");
+    }
+    const auto min_index{FindRegWrite(env, *shift_index, shift.SrcA())};
+    const Inst min{min_index ? Sm80::Read(env, *min_index) : Inst{}};
+    if (!min_index || Sm80::Decode(min) != Op::IMNMX ||
+        min.Form() != static_cast<int>(Sm80::Form::ImmReg) || min.Field(87, 3) != Sm80::PT ||
+        min.Bit(90) || min.Imm32() > 0xfff) {
+        fail("jump table index is not bounded");
+    }
+    return JumpTable{ldc.CbufSlot(), ldc.CbufOffset(), min.Imm32() + 1};
 }
 } // Anonymous namespace
 
@@ -282,8 +335,36 @@ CFG::AnalysisState CFG::AnalyzeInstSm80(Block* block, FunctionId function_id, Lo
         block->end_class = EndClass::Return;
         return AnalysisState::Branch;
     }
-    case Op::BRX:
-        throw NotImplementedException("SM80 BRX");
+    case Op::BRX: {
+        if (!IsUnconditional(inst, op)) {
+            throw NotImplementedException("Conditional SM80 BRX");
+        }
+        // Table entries and the branch register are relative byte offsets
+        const JumpTable table{FindJumpTable(env, inst, index)};
+        const s32 base{static_cast<s32>((index + 1) * Sm80::INST_SIZE + inst.BranchOffset())};
+        std::vector<u32> targets;
+        for (u32 i = 0; i < table.num_entries; ++i) {
+            targets.push_back(base + env.ReadCbufValue(table.slot, table.offset + i * 4));
+        }
+        std::ranges::sort(targets);
+        targets.erase(std::unique(targets.begin(), targets.end()), targets.end());
+        for (const u32 target : targets) {
+            if (target % Sm80::INST_SIZE != 0 || target >= 0x100000) {
+                throw NotImplementedException("SM80 BRX target 0x{:x}", target);
+            }
+            const Location location{Sm80::IndexToLocation(target / Sm80::INST_SIZE)};
+            block->indirect_branches.push_back({
+                .block = AddLabel(block, block->stack, location, function_id),
+                .address = target,
+            });
+        }
+        block->cond = IR::Condition{true};
+        block->end = pc + 1;
+        block->end_class = EndClass::IndirectBranch;
+        block->branch_reg = static_cast<IR::Reg>(inst.SrcA());
+        block->branch_offset = base;
+        return AnalysisState::Branch;
+    }
     default:
         break;
     }

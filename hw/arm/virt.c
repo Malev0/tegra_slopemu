@@ -99,6 +99,7 @@
 #include "tegra2/t239_falcon/t239_falcon.h"
 #include "tegra2/t239_gpu/t239_gpu.h"
 #include "tegra2/t239_host1x/t239_host1x.h"
+#include "tegra2/t239_virtual_input/t239_virtual_input.h"
 #include "tegra2/sensors.h"
 #include "hw/ssi/ssi.h"
 #include "hw/usb/xhci.h"
@@ -2891,6 +2892,7 @@ static void machvirt_init(MachineState *machine)
         sysbus_create_simple("t239-hda", 0x03510000, NULL);
         create_t239_pcie(vms);
         create_t239_misc(vms, t239_smmu);
+        sysbus_create_simple(TYPE_T239_VIRTUAL_INPUT, T239_VIRTUAL_INPUT_BASE, NULL);
     }
 
     if (machine->nvdimms_state->is_enabled) {

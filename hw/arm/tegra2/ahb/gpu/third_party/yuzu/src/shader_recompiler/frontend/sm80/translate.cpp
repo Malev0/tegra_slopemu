@@ -357,6 +357,7 @@ void Visitor::Run(u32 index_) {
             return SUST();
         // Flow control is in the CFG; reconvergence and scheduling have no IR equivalent
         case Op::BRA:
+        case Op::BRX:
         case Op::KILL:
         case Op::CALL:
         case Op::RET:

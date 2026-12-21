@@ -1,0 +1,268 @@
+/*
+ * Host input for the virtual controllers of the research emulator.
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ *
+ * This is not a T239 block. It reports the host keyboard as Joy-Con buttons
+ * and the host pointer as one touch. The guest's boot_ounce module (built
+ * with AMS_OUNCE_BOOT_VIRTUAL_INPUT) polls it and forwards the state to the
+ * hid sysmodule until the Joy-Con rail and the touch panel are modelled.
+ *
+ * Registers, 32 bits each, read only:
+ *   0x00       "PAD1"
+ *   0x04       number of touches (0 or 1)
+ *   0x08-0x0c  left, right buttons (HidNpadButton bits; 18 HOME, 19 capture)
+ *   0x10-0x1c  left x, left y, right x, right y, signed 16 bit range
+ *   0x20-0x24  touch x, y, 0-0x7fff across the landscape screen
+ */
+
+#include "qemu/osdep.h"
+#include "hw/sysbus.h"
+#include "qemu/timer.h"
+#include "ui/input.h"
+#include "t239_virtual_input.h"
+
+#define VIRTUAL_INPUT_MAGIC 0x31444150
+/* Short presses stay visible this long, so that slow guest frames see them. */
+#define VIRTUAL_INPUT_MIN_NS (120 * SCALE_MS)
+
+OBJECT_DECLARE_SIMPLE_TYPE(T239VirtualInputState, T239_VIRTUAL_INPUT)
+
+enum { SIDE_LEFT, SIDE_RIGHT };
+
+typedef struct {
+    QKeyCode key;
+    uint8_t side;
+    uint8_t bit;
+} ButtonMap;
+
+static const ButtonMap button_map[] = {
+    { Q_KEY_CODE_Z,             SIDE_RIGHT, 0 },    /* A */
+    { Q_KEY_CODE_RET,           SIDE_RIGHT, 0 },
+    { Q_KEY_CODE_X,             SIDE_RIGHT, 1 },    /* B */
+    { Q_KEY_CODE_BACKSPACE,     SIDE_RIGHT, 1 },
+    { Q_KEY_CODE_C,             SIDE_RIGHT, 2 },    /* X */
+    { Q_KEY_CODE_V,             SIDE_RIGHT, 3 },    /* Y */
+    { Q_KEY_CODE_F,             SIDE_LEFT,  4 },    /* left stick */
+    { Q_KEY_CODE_H,             SIDE_RIGHT, 5 },    /* right stick */
+    { Q_KEY_CODE_Q,             SIDE_LEFT,  6 },    /* L */
+    { Q_KEY_CODE_E,             SIDE_RIGHT, 7 },    /* R */
+    { Q_KEY_CODE_1,             SIDE_LEFT,  8 },    /* ZL */
+    { Q_KEY_CODE_3,             SIDE_RIGHT, 9 },    /* ZR */
+    { Q_KEY_CODE_EQUAL,         SIDE_RIGHT, 10 },   /* plus */
+    { Q_KEY_CODE_MINUS,         SIDE_LEFT,  11 },   /* minus */
+    { Q_KEY_CODE_LEFT,          SIDE_LEFT,  12 },
+    { Q_KEY_CODE_UP,            SIDE_LEFT,  13 },
+    { Q_KEY_CODE_RIGHT,         SIDE_LEFT,  14 },
+    { Q_KEY_CODE_DOWN,          SIDE_LEFT,  15 },
+    { Q_KEY_CODE_HOME,          SIDE_RIGHT, 18 },   /* HOME */
+    { Q_KEY_CODE_F1,            SIDE_RIGHT, 18 },
+    { Q_KEY_CODE_F2,            SIDE_LEFT,  19 },   /* capture */
+};
+
+/* Keys that push an axis (left x, left y, right x, right y) fully one way. */
+static const struct {
+    QKeyCode key;
+    uint8_t axis;
+    int8_t direction;
+} stick_map[] = {
+    { Q_KEY_CODE_A, 0, -1 }, { Q_KEY_CODE_D, 0, 1 },
+    { Q_KEY_CODE_S, 1, -1 }, { Q_KEY_CODE_W, 1, 1 },
+    { Q_KEY_CODE_J, 2, -1 }, { Q_KEY_CODE_L, 2, 1 },
+    { Q_KEY_CODE_K, 3, -1 }, { Q_KEY_CODE_I, 3, 1 },
+};
+
+#define KEY_COUNT (ARRAY_SIZE(button_map) + ARRAY_SIZE(stick_map))
+#define KEY_TOUCH KEY_COUNT
+
+typedef struct {
+    bool down;
+    int64_t pressed_at;
+} KeyState;
+
+struct T239VirtualInputState {
+    SysBusDevice parent_obj;
+
+    MemoryRegion iomem;
+    KeyState keys[KEY_COUNT + 1];
+    int pointer[2];
+    int touch[2];
+};
+
+static void set_key(T239VirtualInputState *s, unsigned index, bool down)
+{
+    KeyState *key = &s->keys[index];
+
+    if (down && !key->down) {
+        key->pressed_at = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    }
+    key->down = down;
+}
+
+static bool key_active(T239VirtualInputState *s, unsigned index)
+{
+    KeyState *key = &s->keys[index];
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    return key->down || (key->pressed_at &&
+                         now - key->pressed_at < VIRTUAL_INPUT_MIN_NS);
+}
+
+static uint32_t read_buttons(T239VirtualInputState *s, unsigned side)
+{
+    uint32_t value = 0;
+
+    for (unsigned i = 0; i < ARRAY_SIZE(button_map); i++) {
+        if (button_map[i].side == side && key_active(s, i)) {
+            value |= 1u << button_map[i].bit;
+        }
+    }
+    return value;
+}
+
+static uint32_t read_axis(T239VirtualInputState *s, unsigned axis)
+{
+    int value = 0;
+
+    for (unsigned i = 0; i < ARRAY_SIZE(stick_map); i++) {
+        if (stick_map[i].axis == axis &&
+            key_active(s, ARRAY_SIZE(button_map) + i)) {
+            value += stick_map[i].direction * 0x7fff;
+        }
+    }
+    return value;
+}
+
+static uint64_t virtual_input_read(void *opaque, hwaddr offset, unsigned size)
+{
+    T239VirtualInputState *s = opaque;
+
+    switch (offset) {
+    case 0x00:
+        return VIRTUAL_INPUT_MAGIC;
+    case 0x04:
+        return key_active(s, KEY_TOUCH);
+    case 0x08:
+    case 0x0c:
+        return read_buttons(s, (offset - 0x08) / 4);
+    case 0x10 ... 0x1c:
+        return read_axis(s, (offset - 0x10) / 4);
+    case 0x20:
+    case 0x24:
+        return s->touch[(offset - 0x20) / 4];
+    default:
+        return 0;
+    }
+}
+
+static void virtual_input_write(void *opaque, hwaddr offset, uint64_t value,
+                                unsigned size)
+{
+}
+
+static const MemoryRegionOps virtual_input_ops = {
+    .read = virtual_input_read,
+    .write = virtual_input_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+static void virtual_input_event(DeviceState *dev, QemuConsole *src,
+                                InputEvent *evt)
+{
+    T239VirtualInputState *s = T239_VIRTUAL_INPUT(dev);
+
+    switch (evt->type) {
+    case INPUT_EVENT_KIND_KEY: {
+        InputKeyEvent *key = evt->u.key.data;
+        QKeyCode code = qemu_input_key_value_to_qcode(key->key);
+
+        for (unsigned i = 0; i < ARRAY_SIZE(button_map); i++) {
+            if (button_map[i].key == code) {
+                set_key(s, i, key->down);
+            }
+        }
+        for (unsigned i = 0; i < ARRAY_SIZE(stick_map); i++) {
+            if (stick_map[i].key == code) {
+                set_key(s, ARRAY_SIZE(button_map) + i, key->down);
+            }
+        }
+        break;
+    }
+    case INPUT_EVENT_KIND_ABS: {
+        InputMoveEvent *move = evt->u.abs.data;
+
+        if (move->axis == INPUT_AXIS_X || move->axis == INPUT_AXIS_Y) {
+            s->pointer[move->axis == INPUT_AXIS_Y] = move->value;
+        }
+        break;
+    }
+    case INPUT_EVENT_KIND_BTN: {
+        InputBtnEvent *btn = evt->u.btn.data;
+
+        if (btn->button == INPUT_BUTTON_LEFT) {
+            set_key(s, KEY_TOUCH, btn->down);
+            if (btn->down) {
+                memcpy(s->touch, s->pointer, sizeof(s->touch));
+            }
+        }
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+static void virtual_input_sync(DeviceState *dev)
+{
+    T239VirtualInputState *s = T239_VIRTUAL_INPUT(dev);
+
+    /* A lifted finger stays where it was. */
+    if (s->keys[KEY_TOUCH].down) {
+        memcpy(s->touch, s->pointer, sizeof(s->touch));
+    }
+}
+
+static const QemuInputHandler virtual_input_handler = {
+    .name = "T239 virtual controllers",
+    .mask = INPUT_EVENT_MASK_KEY | INPUT_EVENT_MASK_BTN | INPUT_EVENT_MASK_ABS,
+    .event = virtual_input_event,
+    .sync = virtual_input_sync,
+};
+
+static void virtual_input_reset(DeviceState *dev)
+{
+    T239VirtualInputState *s = T239_VIRTUAL_INPUT(dev);
+
+    memset(s->keys, 0, sizeof(s->keys));
+}
+
+static void virtual_input_realize(DeviceState *dev, Error **errp)
+{
+    T239VirtualInputState *s = T239_VIRTUAL_INPUT(dev);
+
+    memory_region_init_io(&s->iomem, OBJECT(dev), &virtual_input_ops, s,
+                          TYPE_T239_VIRTUAL_INPUT, 0x1000);
+    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem);
+    qemu_input_handler_activate(
+        qemu_input_handler_register(dev, &virtual_input_handler));
+}
+
+static void virtual_input_class_init(ObjectClass *klass, void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(klass);
+
+    /* Holds only host input state, so there is nothing to migrate. */
+    dc->realize = virtual_input_realize;
+    dc->reset = virtual_input_reset;
+}
+
+static const TypeInfo virtual_input_types[] = {
+    {
+        .name = TYPE_T239_VIRTUAL_INPUT,
+        .parent = TYPE_SYS_BUS_DEVICE,
+        .instance_size = sizeof(T239VirtualInputState),
+        .class_init = virtual_input_class_init,
+    },
+};
+DEFINE_TYPES(virtual_input_types)

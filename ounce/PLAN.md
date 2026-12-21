@@ -899,14 +899,34 @@ Use only trusted inputs because the emulator enables native semihosting.
   buffer, firmware 23.0.1 structures) take the setup screen past the
   attachment animation to the startup logo.
 
+## Input and first-time setup
+
+- First-time setup is interactive: language, region and the license
+  agreement page work with buttons and touch.
+- hw/arm/tegra2/t239_virtual_input is an emulator-only device at 0x1fff0000.
+  It reports the host keyboard as Joy-Con buttons and the pointer as one
+  touch, and keeps short presses visible for 120 ms.
+- boot_ounce built with AMS_OUNCE_BOOT_VIRTUAL_INPUT polls it and forwards
+  the state through hid:dbg. Build with the usual Ounce debug settings plus
+  `ATMOSPHERE_BUILD_SETTINGS=-DAMS_BUILD_FOR_DEBUGGING -DAMS_OUNCE_BOOT_VIRTUAL_INPUT`,
+  `ATMOSPHERE_BUILD_DIR=build/virtual_input` and
+  `ATMOSPHERE_OUT_DIR=out/virtual_input`. The first build with a new build
+  directory recompiles libstratosphere (10 minutes); later ones take seconds.
+  Pack with `pack-image.ps1 -Boot virtual_input`.
+- `tools/pad.py` presses buttons and taps through QMP. In the window
+  (`-ShowDisplay`) the left mouse button touches. Keys: arrows D-pad, Z or
+  Enter A, X or Backspace B, C X, V Y, Q/E L/R, 1/3 ZL/ZR, WASD and IJKL
+  sticks, =/- plus/minus, F1 or Home HOME, F2 capture.
+- The missing selection cursor was SM80 BRX. The jump table's bound may be in
+  an earlier block than the branch.
+
 ## Next steps, in order
 
-1. Keep the virtual controllers as a boot_ounce build option with a host
-   tool that presses buttons, moves sticks and touches the screen. Emulating
-   the Joy-Con 2 rail (I2C exchange, then USB) can come later.
+1. The virtual_input boot module (below) covers input for now. Emulating the
+   Joy-Con 2 rail (I2C exchange, then USB) can come later.
    [Nintendo first-time setup](https://en-americas-support.nintendo.com/app/answers/detail/a_id/68482/~/nintendo-switch%C2%A02-first-time-setup)
    [Connector patent summary](https://ninpatentswatch.com/2026/07/20/switch-2-magnetic-connector-communications-and-terminals-detailed/)
-2. Follow the first-time setup from the startup logo to the HOME menu and
+2. Follow the first-time setup from the license agreement to the HOME menu and
    fix what blocks it. Translate the remaining compute programs (LDGSTS
    0xfae, HMMA 0x23c) if a visible feature needs them.
 3. Verify GPU acquire timing while HOME reuses buffers. The GPU currently
