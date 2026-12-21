@@ -7,14 +7,10 @@ reimplementations (Ozone / Mesosphère / stratosphere, plus our own FS).
 
 ## Current priority
 
-Bring up an interactive stock HOME menu, then verify controller navigation and
-opening and closing System Settings. Use the existing Ampere-to-OpenGL path
-for the commands and shaders HOME needs. Defer general GPU emulation, game
-rendering and GPU performance work. Cold boots now animate the stock console
-and Joy-Con intro in 1920x1080, and a snapshot restores and resumes it. The
-intro loops while it waits for controller attachment. The picture is clean
-and in color since the Turing block-linear layout went in. See the latest
-display bring-up and next steps below.
+The stock HOME menu is up (2026-12-21). Now confirm it from a clean cold boot,
+then verify opening and closing System Settings, the local applets and audio.
+Use the existing Ampere-to-OpenGL path for the commands and shaders HOME needs.
+Defer general GPU emulation, game rendering and GPU performance work.
 
 ## Pieces and where they live
 
@@ -938,23 +934,54 @@ Use only trusted inputs because the emulator enables native semihosting.
 - The VIC model covers slot 0 with RGBA8, BGRA8 and RGBX8. Blending, YUV and
   more slots are missing and log when used.
 
+### HOME menu reached (2026-12-21)
+
+First-time setup runs to the end and the stock HOME menu draws in full, with
+D-pad navigation between tiles. Two blockers were fixed on the way:
+
+- **Software keyboard abort (0x1a03, svcCreateTransferMemory).** The applet
+  resource-limit group allowed 32 transfer memories; 23 were in use before the
+  keyboard opened. `pm_spec.cpp` now allows 128 on Ounce and the kernel slab
+  holds 400.
+- **HOME button ignored.** hid and omm both see the press, but omm queues it
+  while its first full-awake request to psc is outstanding, and that request
+  never finished. psc waits for every module that others depend on, and five
+  never registered: 0x07 (PcvClock, our clkrst), 0x6a (owner unknown, taken to
+  be bpmpmr), 0x1b (our FS), 0x47 (sdcard) and 0x48 (gc). sdcard and gc stop
+  waiting for `fs:stcfg`, which our FS does not serve. `bpmpmr_power_modules.cpp`
+  registers all five and acknowledges each request. If `fs:stcfg` is ever
+  served, drop 0x47 and 0x48 there, since the real owners will register them.
+
+What is verified, and what is not:
+
+- HOME was first reached from a snapshot older than the bpmpmr fix, by moving
+  omm past its wait once in GDB. That press saved the setup-complete flag.
+- A cold boot from that NAND with the new kernel, pm and bpmpmr shows the lock
+  screen, with no psc module left pending on the previous cold boot. Unlocking
+  it, and the HOME button on that build, have not been tested yet.
+- The keyboard has not been retried without the live RAM patch of the limit.
+
+`logs/home-menu.snap` with `nand/home-menu.img` restores the menu (local, not
+committed). It predates the bpmpmr fix, so replace it with one from a cold boot.
+
 ## Next steps, in order
 
-1. The virtual_input boot module (below) covers input for now. Emulating the
-   Joy-Con 2 rail (I2C exchange, then USB) can come later.
+1. Cold boot from the completed-setup NAND, unlock, and confirm HOME opens and
+   the HOME button works without GDB. Save a new snapshot and NAND pair.
+2. From HOME, open and close System Settings, the album, the controller and
+   user pages, and the software keyboard. Check audible audio output. eShop and
+   News are out of scope.
+3. Fix dropped quick presses (setup screens run at about 15 fps; 2 of 3 fast
+   D-pad presses registered on HOME).
+4. Verify GPU acquire timing while HOME reuses buffers. The GPU currently
+   continues past an unsatisfied acquire. Translate the remaining compute
+   programs (LDGSTS 0xfae, HMMA 0x23c) if a visible feature needs them.
+5. Remove fixed process load addresses and verbose traces from the normal boot
+   profile.
+6. Later: serve `fs:stcfg` so sdcard and gc run, and emulate the Joy-Con 2
+   rail (I2C exchange, then USB). The virtual_input boot module covers input.
    [Nintendo first-time setup](https://en-americas-support.nintendo.com/app/answers/detail/a_id/68482/~/nintendo-switch%C2%A02-first-time-setup)
    [Connector patent summary](https://ninpatentswatch.com/2026/07/20/switch-2-magnetic-connector-communications-and-terminals-detailed/)
-2. Follow the first-time setup from Add User to the HOME menu and
-   fix what blocks it. Translate the remaining compute programs (LDGSTS
-   0xfae, HMMA 0x23c) if a visible feature needs them.
-3. Verify GPU acquire timing while HOME reuses buffers. The GPU currently
-   continues past an unsatisfied acquire. Preserve progress through the
-   display and GSP callbacks while a GPU channel waits on a release fence.
-4. Verify controller navigation, opening and closing System Settings, and
-   cold and restored boots through the stock menu. Remove fixed process load
-   addresses and verbose traces from the normal boot profile once verified.
-5. With HOME interactive, check audio output, the album and the other local
-   applets, and System Settings. eShop and News are out of scope.
 
 ### Historical audio notes
 
