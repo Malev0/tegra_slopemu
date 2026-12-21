@@ -7,8 +7,10 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <vector>
 
@@ -23,6 +25,29 @@ namespace tegra_gpu {
 constexpr uint32_t kNumRenderTargets = 8;
 constexpr uint32_t kNumVertexStreams = 32;
 constexpr uint32_t kUniformBufferSize = 0x10000;
+
+/*
+ * Whether draw inputs are sized to what the shaders use and uploaded through
+ * persistent ring buffers. T239_GPU_NO_RING=1 restores whole 64 KiB constant
+ * buffers, whole vertex streams and one glNamedBufferData per buffer.
+ */
+inline bool buffer_opts_enabled()
+{
+    static const bool on = [] {
+        const char *e = std::getenv("T239_GPU_NO_RING");
+        return !(e && *e && *e != '0');
+    }();
+    return on;
+}
+
+/* The bytes of the uniform block a shader declares for a constant buffer used up to @used. */
+inline uint32_t uniform_block_bytes(const Shader::Info &info, uint32_t used)
+{
+    if (!buffer_opts_enabled() || info.uses_global_memory) {
+        return kUniformBufferSize;
+    }
+    return std::clamp<uint32_t>((used + 15) & ~15u, 16, kUniformBufferSize);
+}
 
 /* A render target the renderer keeps, see RenderTargetCache. */
 struct RenderTargetData {
@@ -54,6 +79,8 @@ struct VertexStreamData {
     bool enabled = false;
     uint32_t stride = 0;
     uint32_t divisor = 0; /* 0: per vertex */
+    /* @data holds the stream's bytes from @base on; those before it are not read by the draw. */
+    uint64_t base = 0;
     std::vector<uint8_t> data;
 };
 
@@ -97,7 +124,7 @@ struct DrawInput {
     /* Indices from the first one drawn, in call.index_format. */
     std::vector<uint8_t> indices;
     std::array<VertexStreamData, kNumVertexStreams> streams;
-    /* kUniformBufferSize bytes each, in binding order. */
+    /* The uniform block size of each (see uniform_block_bytes), in binding order. */
     std::vector<std::vector<uint8_t>> uniform_buffers;
     std::vector<TextureData> textures;
     /* In binding order. */

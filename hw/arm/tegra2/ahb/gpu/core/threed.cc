@@ -61,6 +61,7 @@ enum : uint32_t {
     kTexSamplerLimit = 0x559,
     kTexHeaderAddress = 0x55d,
     kTexHeaderLimit = 0x55f,
+    kPrimitiveRestartEnable = 0x591,
     kVertexStreamInstanced0 = 0x620,
     kVertexStream0 = 0x700, /* 4 words each */
     kVertexStreamLimit0 = 0x7c0, /* 2 words each */
@@ -594,8 +595,63 @@ private:
         return true;
     }
 
+    /* The vertices and instances a draw fetches, if that can be told. */
+    struct FetchRange {
+        bool valid = false;
+        uint64_t first_vertex = 0, last_vertex = 0;
+        uint64_t first_instance = 0, instance_count = 1;
+    };
+
+    FetchRange fetch_range(const DrawInput &in)
+    {
+        FetchRange r;
+        const DrawCall &call = in.call;
+        if (!buffer_opts_enabled() || call.count == 0 || call.instance_count == 0 ||
+            reg(kPrimitiveRestartEnable)) {
+            return r;
+        }
+        int64_t lo, hi;
+        if (call.indexed) {
+            const uint32_t size = 1u << std::min(call.index_format, 2u);
+            const uint8_t *p = in.indices.data();
+            if (in.indices.size() < size_t(call.count) * size) {
+                return r;
+            }
+            uint32_t mn = UINT32_MAX, mx = 0;
+            for (uint32_t i = 0; i < call.count; i++) {
+                uint32_t v;
+                if (size == 1) {
+                    v = p[i];
+                } else if (size == 2) {
+                    uint16_t w;
+                    std::memcpy(&w, p + 2 * size_t(i), 2);
+                    v = w;
+                } else {
+                    std::memcpy(&v, p + 4 * size_t(i), 4);
+                }
+                mn = std::min(mn, v);
+                mx = std::max(mx, v);
+            }
+            lo = int64_t(mn) + int32_t(call.base_vertex);
+            hi = int64_t(mx) + int32_t(call.base_vertex);
+        } else {
+            lo = call.first;
+            hi = int64_t(call.first) + call.count - 1;
+        }
+        if (lo < 0 || hi < lo) {
+            return r;
+        }
+        r.valid = true;
+        r.first_vertex = lo;
+        r.last_vertex = hi;
+        r.first_instance = call.base_instance;
+        r.instance_count = call.instance_count;
+        return r;
+    }
+
     bool gather_vertex_streams(DrawInput &in)
     {
+        const FetchRange range = fetch_range(in);
         constexpr uint64_t kMaxStreamSize = 64ull << 20;
         for (uint32_t j = 0; j < kNumVertexStreams; j++) {
             const uint32_t config = reg(kVertexStream0 + 4 * j);
@@ -610,16 +666,28 @@ private:
                 continue;
             }
             VertexStreamData &d = in.streams[j];
-            const uint64_t size = std::min(limit - address + 1, kMaxStreamSize);
-            d.data.resize(size);
-            if (!channel_.memory().read(address, d.data.data(), size)) {
+            const uint64_t total = std::min(limit - address + 1, kMaxStreamSize);
+            uint64_t size = total;
+            d.divisor = reg(kVertexStreamInstanced0 + j) ? reg(kVertexStream0 + 4 * j + 3) : 0;
+            if (range.valid && (config & 0xfff)) {
+                /* Only the vertices the draw can fetch, plus slack for attributes past the stride. */
+                const uint64_t stride = config & 0xfff;
+                const uint64_t lo = d.divisor ? range.first_instance : range.first_vertex;
+                const uint64_t hi = d.divisor ? range.first_instance +
+                                                    (range.instance_count - 1) / d.divisor
+                                              : range.last_vertex;
+                d.base = std::min(lo * stride, total);
+                size = std::min((hi + 1) * stride + 256, total);
+                size = std::max(size, d.base);
+            }
+            d.data.resize(size - d.base);
+            if (!channel_.memory().read(address + d.base, d.data.data(), d.data.size())) {
                 channel_.log_unimp("3d: cannot read vertex stream at 0x%llx",
                                    (unsigned long long)address);
                 return false;
             }
             d.enabled = true;
             d.stride = config & 0xfff;
-            d.divisor = reg(kVertexStreamInstanced0 + j) ? reg(kVertexStream0 + 4 * j + 3) : 0;
         }
         return true;
     }
@@ -628,10 +696,12 @@ private:
     {
         for (const auto &desc : info.constant_buffer_descriptors) {
             for (uint32_t k = 0; k < desc.count; k++) {
-                std::vector<uint8_t> &data = in.uniform_buffers.emplace_back(kUniformBufferSize);
+                const uint32_t used = info.constant_buffer_used_sizes[desc.index + k];
+                std::vector<uint8_t> &data = in.uniform_buffers.emplace_back(
+                    uniform_block_bytes(info, std::max(used,
+                                                       info.constant_buffer_used_sizes[desc.index])));
                 const ConstBufferBinding &b = const_buffers_[stage][desc.index + k];
                 /* The rest of the buffer stays zero; the shader never reads it. */
-                const uint32_t used = info.constant_buffer_used_sizes[desc.index + k];
                 const uint32_t size = std::min({ b.size, kUniformBufferSize, used });
                 if (b.address && size) {
                     const size_t mapped = channel_.memory().read_partial(b.address, data.data(), size);

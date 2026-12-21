@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <iterator>
 #include <mutex>
 #include <optional>
@@ -342,6 +343,119 @@ private:
     int captures_left_ = 30;
 };
 
+/*
+ * A persistently mapped buffer that draw inputs are written to in turn. A
+ * region is reused once the fence after the last draw that read it has
+ * signaled, so a draw never waits for the previous one's data to be copied
+ * and nothing is reallocated per draw. Positions grow without bound; the
+ * offset in the buffer is the position modulo the capacity.
+ */
+class UploadRing {
+public:
+    static constexpr size_t kCapacity = 64u << 20;
+    static constexpr size_t kAlign = 256; /* >= every GL offset alignment we accept */
+
+    ~UploadRing()
+    {
+        for (Fence &f : fences_) {
+            glDeleteSync(f.sync);
+        }
+        if (buffer_) {
+            glUnmapNamedBuffer(buffer_);
+            glDeleteBuffers(1, &buffer_);
+        }
+    }
+
+    bool init()
+    {
+        if (!epoxy_has_gl_extension("GL_ARB_buffer_storage") && epoxy_gl_version() < 44) {
+            return false;
+        }
+        GLint ubo_align = 0, ssbo_align = 0;
+        glGetIntegerv(GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, &ubo_align);
+        glGetIntegerv(GL_SHADER_STORAGE_BUFFER_OFFSET_ALIGNMENT, &ssbo_align);
+        if (ubo_align > GLint(kAlign) || ssbo_align > GLint(kAlign)) {
+            return false;
+        }
+        const GLbitfield flags = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
+        glCreateBuffers(1, &buffer_);
+        glNamedBufferStorage(buffer_, kCapacity, nullptr, flags);
+        map_ = static_cast<uint8_t *>(glMapNamedBufferRange(buffer_, 0, kCapacity, flags));
+        if (!map_ || glGetError() != GL_NO_ERROR) {
+            glDeleteBuffers(1, &buffer_);
+            buffer_ = 0;
+            map_ = nullptr;
+            return false;
+        }
+        return true;
+    }
+
+    bool usable() const { return buffer_ != 0; }
+    GLuint buffer() const { return buffer_; }
+    uint64_t head() const { return pos_; }
+
+    /* The most a single draw may take, so that it never overwrites its own data. */
+    static bool fits(size_t bytes) { return bytes <= kCapacity / 4; }
+
+    struct Alloc {
+        size_t offset; /* in the buffer */
+        uint8_t *ptr;
+        uint64_t pos;
+    };
+
+    Alloc alloc(size_t size, Core &core)
+    {
+        uint64_t start = (pos_ + kAlign - 1) & ~uint64_t(kAlign - 1);
+        if (start % kCapacity + size > kCapacity) {
+            start = (start / kCapacity + 1) * kCapacity;
+        }
+        /* Overwrites positions below start + size - capacity: wait until those are done. */
+        const uint64_t need = start + size > kCapacity ? start + size - kCapacity : 0;
+        while (retired_ < need && !fences_.empty()) {
+            Fence f = fences_.front();
+            fences_.pop_front();
+            core.stats().gl_waits++;
+            glClientWaitSync(f.sync, GL_SYNC_FLUSH_COMMANDS_BIT, UINT64_MAX / 2);
+            glDeleteSync(f.sync);
+            retired_ = f.pos;
+        }
+        pos_ = start + size;
+        return { size_t(start % kCapacity), map_ + start % kCapacity, start };
+    }
+
+    /* Whether the data at @pos, @size bytes, is still intact after @upcoming more bytes. */
+    bool still_valid(uint64_t pos, size_t upcoming) const
+    {
+        return pos + kCapacity > pos_ + upcoming + kAlign;
+    }
+
+    /* After the commands that read this draw's allocations. */
+    void end_draw()
+    {
+        fences_.push_back({ glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0), pos_ });
+        while (!fences_.empty()) {
+            const GLenum r = glClientWaitSync(fences_.front().sync, 0, 0);
+            if (r != GL_ALREADY_SIGNALED && r != GL_CONDITION_SATISFIED) {
+                break;
+            }
+            glDeleteSync(fences_.front().sync);
+            retired_ = fences_.front().pos;
+            fences_.pop_front();
+        }
+    }
+
+private:
+    struct Fence {
+        GLsync sync;
+        uint64_t pos;
+    };
+    GLuint buffer_ = 0;
+    uint8_t *map_ = nullptr;
+    uint64_t pos_ = 0;
+    uint64_t retired_ = 0;
+    std::deque<Fence> fences_;
+};
+
 class GlRenderer final : public Renderer {
 public:
     explicit GlRenderer(Core &core) : core_(core), detiler_(core)
@@ -355,6 +469,10 @@ public:
         glGetIntegerv(GL_MAX_VERTEX_ATTRIB_BINDINGS, &max_bindings_);
         max_attribs_ = std::min<GLint>(max_attribs_, 32);
         max_bindings_ = std::min<GLint>(max_bindings_, kNumVertexStreams);
+        if (buffer_opts_enabled() && ring_.init()) {
+            core_.log("gpu: gl: uploading draw inputs through a %zu MiB persistent ring",
+                      UploadRing::kCapacity >> 20);
+        }
         renderdoc_ = RenderDoc::load();
         if (renderdoc_) {
             core_.log("gpu: gl: RenderDoc loaded, capturing GPFIFO submissions that draw");
@@ -409,25 +527,29 @@ public:
         }
         glUseProgram(program);
         set_state(in.regs, in.targets[0].height);
+        use_ring_ = ring_.usable() && UploadRing::fits(ring_bytes(in));
         bind_vertex_input(in);
         for (size_t i = 0; i < in.uniform_buffers.size(); i++) {
-            if (i == ubos_.size()) {
-                ubos_.push_back(0);
-                glCreateBuffers(1, &ubos_.back());
-            }
-            glNamedBufferData(ubos_[i], kUniformBufferSize, in.uniform_buffers[i].data(),
-                              GL_STREAM_DRAW);
-            glBindBufferBase(GL_UNIFORM_BUFFER, i, ubos_[i]);
+            bind_uniform_buffer(i, in.uniform_buffers[i], ring_bytes(in));
         }
 
         bind_textures(in);
         for (size_t i = 0; i < in.storage_buffers.size(); i++) {
+            const StorageBufferData &b = in.storage_buffers[i];
+            if (use_ring_ && !b.written) {
+                const auto a = ring_.alloc(b.data.size(), core_);
+                std::memcpy(a.ptr, b.data.data(), b.data.size());
+                core_.stats().bytes_uploaded += b.data.size();
+                glBindBufferRange(GL_SHADER_STORAGE_BUFFER, i, ring_.buffer(), a.offset,
+                                  b.data.size());
+                continue;
+            }
             if (i == ssbos_.size()) {
                 ssbos_.push_back(0);
                 glCreateBuffers(1, &ssbos_.back());
             }
-            const StorageBufferData &b = in.storage_buffers[i];
             glNamedBufferData(ssbos_[i], b.data.size(), b.data.data(), GL_STREAM_DRAW);
+            core_.stats().bytes_uploaded += b.data.size();
             glBindBufferBase(GL_SHADER_STORAGE_BUFFER, i, ssbos_[i]);
         }
 
@@ -466,12 +588,23 @@ public:
         if (call.indexed) {
             static const GLenum kTypes[] = { GL_UNSIGNED_BYTE, GL_UNSIGNED_SHORT,
                                              GL_UNSIGNED_INT };
-            glNamedBufferData(index_buffer_, in.indices.size(), in.indices.data(),
-                              GL_STREAM_DRAW);
-            glVertexArrayElementBuffer(vao_, index_buffer_);
+            size_t index_offset = 0;
+            GLuint index_buffer = index_buffer_;
+            if (use_ring_) {
+                const auto a = ring_.alloc(in.indices.size(), core_);
+                std::memcpy(a.ptr, in.indices.data(), in.indices.size());
+                index_offset = a.offset;
+                index_buffer = ring_.buffer();
+            } else {
+                glNamedBufferData(index_buffer_, in.indices.size(), in.indices.data(),
+                                  GL_STREAM_DRAW);
+            }
+            core_.stats().bytes_uploaded += in.indices.size();
+            glVertexArrayElementBuffer(vao_, index_buffer);
             glDrawElementsInstancedBaseVertexBaseInstance(
-                mode, call.count, kTypes[std::min(call.index_format, 2u)], nullptr,
-                call.instance_count, call.base_vertex, call.base_instance);
+                mode, call.count, kTypes[std::min(call.index_format, 2u)],
+                reinterpret_cast<const void *>(index_offset), call.instance_count,
+                call.base_vertex, call.base_instance);
         } else {
             glDrawArraysInstancedBaseInstance(mode, call.first, call.count, call.instance_count,
                                               call.base_instance);
@@ -503,6 +636,9 @@ public:
             if (b.written) {
                 glGetNamedBufferSubData(ssbos_[i], 0, b.data.size(), b.data.data());
             }
+        }
+        if (use_ring_) {
+            ring_.end_draw();
         }
         const GLenum error = glGetError();
         if (error != GL_NO_ERROR) {
@@ -1043,6 +1179,53 @@ private:
         textures_ = std::move(keep);
     }
 
+    /* Upper bound of what a draw writes to the ring. */
+    static size_t ring_bytes(const DrawInput &in)
+    {
+        size_t n = in.indices.size() + UploadRing::kAlign;
+        for (const auto &s : in.streams) {
+            n += s.enabled ? s.base + s.data.size() + UploadRing::kAlign : 0;
+        }
+        for (const auto &u : in.uniform_buffers) {
+            n += u.size() + UploadRing::kAlign;
+        }
+        for (const auto &b : in.storage_buffers) {
+            n += b.data.size() + UploadRing::kAlign;
+        }
+        return n;
+    }
+
+    /*
+     * Constant buffers change rarely: if slot @i holds the same bytes as when
+     * it was last written to the ring, and that region is intact, bind it again.
+     */
+    void bind_uniform_buffer(size_t i, const std::vector<uint8_t> &data, size_t upcoming)
+    {
+        if (use_ring_) {
+            if (i >= ubo_slots_.size()) {
+                ubo_slots_.resize(i + 1);
+            }
+            UboSlot &slot = ubo_slots_[i];
+            if (!slot.data.empty() && slot.data == data && ring_.still_valid(slot.pos, upcoming)) {
+                glBindBufferRange(GL_UNIFORM_BUFFER, i, ring_.buffer(), slot.offset, data.size());
+                return;
+            }
+            const auto a = ring_.alloc(data.size(), core_);
+            std::memcpy(a.ptr, data.data(), data.size());
+            core_.stats().bytes_uploaded += data.size();
+            slot = { data, a.pos, a.offset };
+            glBindBufferRange(GL_UNIFORM_BUFFER, i, ring_.buffer(), a.offset, data.size());
+            return;
+        }
+        if (i == ubos_.size()) {
+            ubos_.push_back(0);
+            glCreateBuffers(1, &ubos_.back());
+        }
+        glNamedBufferData(ubos_[i], data.size(), data.data(), GL_STREAM_DRAW);
+        core_.stats().bytes_uploaded += data.size();
+        glBindBufferBase(GL_UNIFORM_BUFFER, i, ubos_[i]);
+    }
+
     void bind_vertex_input(const DrawInput &in)
     {
         glBindVertexArray(vao_);
@@ -1065,9 +1248,23 @@ private:
                 const VertexStreamData &d = in.streams[stream];
                 const GLuint b = next_binding++;
                 binding_of[stream] = b;
-                glNamedBufferData(stream_buffers_[b], d.data.size(), d.data.data(),
-                                  GL_STREAM_DRAW);
-                glVertexArrayVertexBuffer(vao_, b, stream_buffers_[b], 0, d.stride);
+                core_.stats().bytes_uploaded += d.data.size();
+                if (use_ring_) {
+                    /* Vertex 0 is at @base bytes before the data; skipped bytes are never read. */
+                    const auto a = ring_.alloc(d.base + d.data.size(), core_);
+                    std::memcpy(a.ptr + d.base, d.data.data(), d.data.size());
+                    glVertexArrayVertexBuffer(vao_, b, ring_.buffer(), a.offset, d.stride);
+                } else if (d.base) {
+                    glNamedBufferData(stream_buffers_[b], d.base + d.data.size(), nullptr,
+                                      GL_STREAM_DRAW);
+                    glNamedBufferSubData(stream_buffers_[b], d.base, d.data.size(),
+                                         d.data.data());
+                    glVertexArrayVertexBuffer(vao_, b, stream_buffers_[b], 0, d.stride);
+                } else {
+                    glNamedBufferData(stream_buffers_[b], d.data.size(), d.data.data(),
+                                      GL_STREAM_DRAW);
+                    glVertexArrayVertexBuffer(vao_, b, stream_buffers_[b], 0, d.stride);
+                }
                 glVertexArrayBindingDivisor(vao_, b, d.divisor);
             }
             if (!used || binding_of[stream] < 0) {
@@ -1109,6 +1306,14 @@ private:
     GLuint clear_fbo_ = 0;
     GLuint index_buffer_ = 0;
     GLuint stream_buffers_[kNumVertexStreams] = {};
+    struct UboSlot {
+        std::vector<uint8_t> data;
+        uint64_t pos = 0;
+        size_t offset = 0;
+    };
+    UploadRing ring_;
+    bool use_ring_ = false; /* for the draw being set up */
+    std::vector<UboSlot> ubo_slots_;
     std::unordered_map<uint64_t, Target> targets_;
     std::vector<GLuint> ubos_;
     std::vector<GLuint> ssbos_;
