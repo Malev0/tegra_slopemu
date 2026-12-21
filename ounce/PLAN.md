@@ -9,9 +9,10 @@ reimplementations (Ozone / Mesosphère / stratosphere, plus our own FS).
 
 The stock HOME menu works from a clean cold boot (2026-12-21), including the
 HOME button, System Settings, Album, Controllers, user page, Quick Settings,
-Virtual Game Cards and the software keyboard. Now: titles from the NAND,
-audible audio and sleep, then bring our nine replacement modules closer to the
-stock ones. See "Next steps, in order".
+Virtual Game Cards and the software keyboard. It also sleeps, wakes and unlocks
+again, and a host gamepad works. Now: performance, first of HOME and then of
+games. After that, bring our replacement modules closer to the stock ones. See
+"Next steps, in order".
 
 ## Pieces and where they live
 
@@ -969,7 +970,8 @@ every one, shown or not, and R5G6B5 is supported. `test_nvdisplay.py` covers it.
 
 Checked from a cold boot without GDB: lock screen (A, then the same button three
 times), HOME, and every local applet named under "Current priority".
-`logs/home-clean.snap` with `nand/home-clean.img` restores HOME (local only).
+Snapshots from before 2026-12-21 evening hold the old GPU fuses and crash when
+the console sleeps; do not reuse them.
 
 GPU speed: render targets are written back when something reads them instead of
 at each fence, draws are queued to the GL thread and draw inputs go through a
@@ -985,41 +987,83 @@ USER:/Contents/registered, meta and tickets to USER:/Contents/pending for the
 guest). `console-dumper/` is read-only homebrew that records what the real
 console answers, to replace our guesses. Its output is private.
 
+### Sleep and wake (2026-12-21, evening)
+
+The console sleeps about 30 seconds after the lock screen goes idle, wakes with
+the HOME button and unlocks to a working HOME. About 40 cycles ran without a
+crash. The picture is back about 10 seconds after the button press. While asleep
+it briefly wakes and sleeps again every few seconds; the wake source is unknown.
+
+- PSC states: 0 FullAwake, 1 MinimumAwake, 2 SleepReady, 3 and 4 essential
+  services. nvservices powers the GPU off on 2 and on again on 1.
+- nvgpu waits for the PMU. `t239_gpu.c` answers the PMU RTOS protocol: init
+  message, two command queues, replies, and the DISALLOW_ACK event for power
+  gating. `T239_TRACE_PMU=1` logs the commands.
+- With the priv security fuse off, nvgpu takes a path that never frees nvkernel's
+  one "pmucode" region, so the second power-on fails with 0x300f3. The model now
+  reports retail fuses, a WPR range and the GSP's RISC-V fuses. nvgpu then runs
+  the ACR on the GSP. The ACR start is told apart from the scheduler's by its
+  descriptor address in mailbox 0; it reports success and halts.
+- Still open: a rare audio abort 0xc0899 (ADSP heartbeat) in long idle runs.
+- HOME needs the audio device. A pause that stops the ADSP but not audio, such as
+  a GDB attach without `set schedule-multiple on`, ends in the same abort.
+
+Debugging: `qom-set <t239-gpu path> trace-regs true` logs every GPU register
+access at run time. The debug kernel's KDumpObject functions can be called from
+GDB at a breakpoint in svcSignalEvent (save and restore x0-x18, x30 and pc, and
+return to an address that nothing else runs). DumpThread lists all threads and
+DumpThreadCallStack takes a thread ID. Dumping everything stalls the guest long
+enough to kill audio.
+
+### Host gamepad
+
+The virtual controllers follow the first pad SDL3 finds, with or without a
+window; the keyboard and pad.py still work. Face buttons map by position (east is
+A). `-global t239-virtual-input.gamepad-layout=label` follows the letters and
+`gamepad=off` disables it. View and Menu together give HOME, as hosts often
+swallow Guide. The trigger threshold is 25% and the stick dead zone 15%.
+Tried with an Xbox Series X pad over Bluetooth: it works, but some presses are
+lost, probably at HOME's low frame rate.
+
+### Titles
+
+HOME shows a title installed by the `titles` branch, and starting it no longer
+hangs (ns 1508 waits for fs 502's event). es rejects a dump whose ticket does not
+verify (0x291), so such a title has no licence and does not start. We do not work
+around that: use a dump with a valid ticket, or a game card dump. ns deletes
+orphaned contents at boot, hence the staging in Contents/pending.
+
 ## Next steps, in order
 
-1. Titles: spl key engine, NCA and concatenation-file support in our FS, real
-   ncm for the user storage, and application records, until an installed title
-   shows on HOME and starts. (In progress in the Ozone `titles` branch.)
-2. Audio: a delayed stock `audout:u` client now plays through I2S3 and the host
-   WAV backend. Trace the ADSP lifecycle error if a client opens during
-   boot. Fix the `nvservices` crash during PSC SleepReady before testing
-   physical wake, ADSP restart and a second round of audible playback.
-3. Bring the replacement modules closer to stock. Known differences:
-   - spl: 6000 takes no input or output, 6001 is missing, general command 2 is
-     the first 0xD bytes of ConfigItem 8 byte-swapped, 5 is GetConfigWithBuffer;
-     SMC GetConfig mostly returns 0.
+1. Fix the storage buffer addresses of GameChat's compute programs, then enable
+   ST (0x985).
+2. Performance. First HOME: profile on an idle host, raise the frame rate, and
+   check whether controller presses are still lost. Then games, once a title with
+   a valid licence is available.
+3. Boot-test the Ozone `stock-fidelity` branch and merge it with `titles`. Then
+   replace guesses with the console dump's values: GetConfig failures
+   (2026-0002), GetFsVariant 2, BIS partition sizes, FS stack usage and the clkrst
+   state tables. Still different from stock:
+   - spl: fs uses private commands from 100000 instead of key slots.
    - fs: about 60 commands missing, `fs:stcfg` missing, IDeviceOperator still
-     serves commands Switch 2 removed (0-117, 400-402), GetFsVariant and the BIS
-     partition order are guesses.
-   - bpmpmr: GetClkrstStateTableCount and per-device clock ranges are guesses.
-   - pm limits are guesses. loader skips the ACID check.
-   - Atmosphere-only features to compile out: sm mitm, pm's
-     AtmosphereGetProcessInfo, loader's hbl override and exefs patches, no_aslr.
-   Use the console dump once it exists.
-4. A fork branch that serves kaihen's FS and RO behaviour as if it were the
+     serves commands Switch 2 removed (0-117, 400-402); 820, 830 and 831 are new.
+   - bpmpmr: some per-device clock ranges are guesses.
+   - pm: unsafe reserve, applet transfer memories, start-up boost and thread
+     targets are guesses.
+   - kernel: GetInfo 31 and 32 return 0.
+4. Recheck HOME, audio, Album, Settings, Controllers and repeated sleep and wake
+   on the merged build. Find the cause of the audio heartbeat abort.
+5. A fork branch that serves kaihen's FS and RO behaviour as if it were the
    system firmware: LayeredFS paths under sdmc:/kaihen natively in our FS, its
    `ro` module, and its HEN program 0x3a.
-5. Speed: profile on an idle host. Short controller button taps now queue
-   until polled. Check HOME navigation during slow frames and verify stick
-   and touch if short gestures are lost.
-6. Verify the channel waits added in ccbc9fe697 with HOME buffer reuse and
-   overlapping submissions. Check that a delayed producer can signal before
-   the current two-second timeout, including across a snapshot. Compare
-   the new SM80 compute results with a reference and fill the remaining
-   instruction modes as workloads exercise them.
-7. Remove fixed process load addresses and verbose traces from the normal boot
+6. Other SM80 instructions as workloads need them (MOVM, SUATOM, SURED, SULD.D,
+   SUST.D), and a numeric check of the compute results.
+7. Verify the channel waits at semaphore acquires with overlapping submissions.
+   Check that a delayed producer can signal before the two-second timeout,
+   including across a snapshot.
+8. Remove fixed process load addresses and verbose traces from the normal boot
    profile.
-8. Later: emulate the Joy-Con 2 rail (I2C exchange, then USB). The virtual_input
+9. Later: emulate the Joy-Con 2 rail (I2C exchange, then USB). The virtual_input
    boot module covers input.
    [Nintendo first-time setup](https://en-americas-support.nintendo.com/app/answers/detail/a_id/68482/~/nintendo-switch%C2%A02-first-time-setup)
    [Connector patent summary](https://ninpatentswatch.com/2026/07/20/switch-2-magnetic-connector-communications-and-terminals-detailed/)
@@ -1098,10 +1142,21 @@ global address. LDGDEPBAR has no pending copy groups to commit on this path.
 CCTL.IVALL emits a host memory barrier.
 [NVIDIA asynchronous copy guide](https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/async-copies.html)
 
-On a cold boot, nine of the 17 previously rejected compute programs translated past all unsupported instructions. Eight now stop at general LD.E.128 (0x980), verified with NVDisasm. Check how those addresses select global, shared or local memory before lowering the load. The new shaders have not been checked for pixel or numeric equivalence.
+LD (0x980) is the generic load. Its encoding equals LDG's, and the programs
+never read the shared or local window registers, so it is lowered as a global
+load; S2R of a window register is rejected. In LD, LDG, ST and STG, bit 76 makes
+the uniform register a memory descriptor and not an address offset. RED's is
+always a descriptor. We used to add it to the address.
+
+Eight of GameChat's compute programs still stop at ST (0x985), the generic
+store. Lowering it like STG makes every dumped program translate, but `chat`
+then aborts with 0xcee2 (2226-0103) and takes HOME with it. The log shows
+"compute: cannot read storage buffer at 0x2800000008" and similar: the storage
+buffer pass takes the wrong constant buffer words for the base addresses of
+pointers loaded from tables in memory. Fix that before enabling ST.
 
 `tools/test_sm80_ir.cpp` checks the copy and zero-fill branches, matrix
-load and multiply operations, and cache barrier without firmware. Build
+load and multiply operations, cache barrier and global addresses without firmware. Build
 the emulator first, then compile this fixture against its shader library.
 
 ```sh
