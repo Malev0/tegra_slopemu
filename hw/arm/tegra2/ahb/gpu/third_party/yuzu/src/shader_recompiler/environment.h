@@ -59,6 +59,12 @@ public:
         return start_address;
     }
 
+    /// True for SM 7.0+ (Volta and later) programs: 128-bit instructions, decoded by the
+    /// frontend in frontend/sm80. Instruction i is at byte StartAddress() + 16 * i.
+    [[nodiscard]] bool IsSm80() const noexcept {
+        return is_sm80;
+    }
+
     [[nodiscard]] bool IsProprietaryDriver() const noexcept {
         return is_proprietary_driver;
     }
@@ -69,6 +75,7 @@ protected:
     Stage stage{};
     u32 start_address{};
     bool is_proprietary_driver{};
+    bool is_sm80{};
 };
 
 } // namespace Shader

@@ -12,6 +12,7 @@ namespace Shader::Maxwell {
 
 class Location {
     static constexpr u32 VIRTUAL_BIAS{4};
+    static constexpr u32 VIRTUAL_OUTER_BIAS{6};
 
 public:
     constexpr Location() = default;
@@ -29,12 +30,20 @@ public:
         return virtual_location;
     }
 
+    /// A second virtual location before the virtual one, for SM 8.x flow instructions
+    /// with both a guard and a condition predicate (frontend/sm80/control_flow.cpp)
+    constexpr Location VirtualOuter() const noexcept {
+        Location virtual_location;
+        virtual_location.offset = offset - VIRTUAL_OUTER_BIAS;
+        return virtual_location;
+    }
+
     [[nodiscard]] constexpr u32 Offset() const noexcept {
         return offset;
     }
 
     [[nodiscard]] constexpr bool IsVirtual() const {
-        return offset % 8 == VIRTUAL_BIAS;
+        return offset % 8 != 0;
     }
 
     constexpr auto operator<=>(const Location&) const noexcept = default;

@@ -164,6 +164,21 @@ bool Core::draw(DrawInput &input)
     return renderer_->draw(input);
 }
 
+bool Core::dispatch(ComputeInput &input)
+{
+    if (!renderer_) {
+        return false;
+    }
+#ifdef TEGRA_GPU_HAVE_GL
+    if (gl_) {
+        bool ran = false;
+        gl_->run([&] { ran = renderer_->dispatch(input); });
+        return ran;
+    }
+#endif
+    return renderer_->dispatch(input);
+}
+
 /* Without a renderer there are no targets: supports_target() is false. */
 void Core::upload_target(uint64_t id, uint32_t format, const Surface &surface,
                          const std::vector<uint8_t> *raw)

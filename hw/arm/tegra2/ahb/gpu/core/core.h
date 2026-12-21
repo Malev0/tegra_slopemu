@@ -39,6 +39,8 @@ public:
     bool uses_msl() const { return uses_msl_; }
     /* Execute a draw on the renderer's thread; false if nothing was drawn. */
     bool draw(DrawInput &input);
+    /* Run a compute dispatch on the renderer's thread; false if it did not run. */
+    bool dispatch(ComputeInput &input);
     bool has_texture(uint64_t key, uint64_t seq) const
     {
         return renderer_ && renderer_->has_texture(key, seq);

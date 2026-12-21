@@ -39,6 +39,17 @@ struct GraphicsPipeline {
     Shader::OutputTopology gs_output_topology = Shader::OutputTopology::TriangleStrip;
 };
 
+/* A translated SM 8.x compute program. */
+struct ComputePipeline {
+    uint64_t id = 0; /* a hash of the GLSL */
+    std::string glsl;
+    Shader::Info info;
+    std::array<uint32_t, 3> workgroup{};
+};
+
+/* The constant buffers of a compute dispatch (QMD CONSTANT_BUFFER_*). */
+using ComputeConstBuffers = std::array<ConstBufferBinding, kNumConstBuffers>;
+
 class ShaderCache {
 public:
     explicit ShaderCache(Core &core);
@@ -51,8 +62,21 @@ public:
     const GraphicsPipeline *get(GpuMemory &memory, const EngineRegs &regs,
                                 const ConstBufferBindings &cbufs, Topology topology);
 
+    /*
+     * The translated SM 8.x compute program at @program, nullptr if it cannot
+     * be translated.
+     */
+    const ComputePipeline *get_compute(GpuMemory &memory, uint64_t program,
+                                       const ComputeConstBuffers &cbufs,
+                                       std::array<uint32_t, 3> workgroup,
+                                       uint32_t shared_memory_size, uint32_t local_memory_size);
+
     /* Drop every translation. */
-    void clear() { cache_.clear(); }
+    void clear()
+    {
+        cache_.clear();
+        compute_cache_.clear();
+    }
 
     /* Write the GLSL of new pipelines to files in @dir; empty disables. */
     void set_dump_dir(const std::string &dir) { dump_dir_ = dir; }
@@ -85,10 +109,20 @@ private:
     bool still_valid(const Dependencies &deps, GpuMemory &memory, const EngineRegs &regs,
                      const ConstBufferBindings &cbufs);
     void dump(uint64_t key, const GraphicsPipeline &pipeline) const;
+    /* Raw SM 8.x code of program @program, for offline inspection. */
+    void dump_code(uint64_t key, uint32_t program, const std::vector<uint64_t> &code);
+    const std::string &effective_dump_dir();
 
     Core &core_;
     std::string dump_dir_;
     std::unordered_map<uint64_t, Entry> cache_;
+    struct ComputeEntry {
+        std::vector<uint64_t> code;
+        std::vector<std::pair<uint64_t, uint32_t>> cbuf_values; /* index/offset, value */
+        std::unique_ptr<ComputePipeline> pipeline; /* nullptr if translation failed */
+        bool translated = false;
+    };
+    std::unordered_map<uint64_t, ComputeEntry> compute_cache_;
     Shader::ObjectPool<Shader::IR::Inst> inst_pool_;
     Shader::ObjectPool<Shader::IR::Block> block_pool_;
     Shader::ObjectPool<Shader::Maxwell::Flow::Block> flow_pool_;

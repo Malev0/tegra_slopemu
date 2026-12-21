@@ -103,6 +103,16 @@ struct DrawInput {
     DepthTargetData depth_target;
 };
 
+/* Everything a compute dispatch reads from guest memory, gathered by the caller. */
+struct ComputeInput {
+    const ComputePipeline *pipeline = nullptr;
+    std::array<uint32_t, 3> grid{};
+    /* kUniformBufferSize bytes each, in binding order. */
+    std::vector<std::vector<uint8_t>> uniform_buffers;
+    /* In binding order. */
+    std::vector<StorageBufferData> storage_buffers;
+};
+
 /* Clear values for a render target, as the 3D engine holds them. */
 struct TargetClear {
     uint32_t x0, y0, x1, y1; /* rows count from the start of memory */
@@ -116,6 +126,8 @@ public:
     virtual ~Renderer() = default;
     /* Returns false if nothing was drawn, so the targets did not change. */
     virtual bool draw(DrawInput &input) = 0;
+    /* Run a compute grid; false if it did not run. */
+    virtual bool dispatch(ComputeInput &) { return false; }
 
     /* Whether it can render to the render target @format. */
     virtual bool supports_target(uint32_t format) const = 0;

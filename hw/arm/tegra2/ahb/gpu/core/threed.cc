@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <algorithm>
 #include <cstring>
+#include <cstdio>
 
 #include "channel.h"
 #include "core.h"
@@ -63,6 +64,7 @@ enum : uint32_t {
     kVertexStreamInstanced0 = 0x620,
     kVertexStream0 = 0x700, /* 4 words each */
     kVertexStreamLimit0 = 0x7c0, /* 2 words each */
+    kVertexStreamSize0 = 0x180, /* Ampere/NVN: SET_VERTEX_STREAM_SIZE_A/B, 2 words each */
     kZetaSize = 0x48a,
     kZetaEnable = 0x54e,
     kClearSurface = 0x674,
@@ -493,6 +495,7 @@ private:
             }
         }
 
+        debug_dump_draw(in);
         if (!core.draw(in)) {
             return;
         }
@@ -506,6 +509,45 @@ private:
                 targets.mark_dirty(t.id);
             }
         }
+    }
+
+    /* Debug: T239_GPU_DRAW_DUMP=<dir> writes the inputs of the first draws there. */
+    void debug_dump_draw(const DrawInput &in)
+    {
+        static const char *dir = std::getenv("T239_GPU_DRAW_DUMP");
+        static uint32_t dumped = 0;
+        if (!dir || dumped >= 8) {
+            return;
+        }
+        const uint32_t n = dumped++;
+        const auto write = [&](const char *what, uint32_t i, const void *data, size_t size) {
+            char name[512];
+            snprintf(name, sizeof(name), "%s/draw%u_%s%u.bin", dir, n, what, i);
+            if (FILE *f = fopen(name, "wb")) {
+                fwrite(data, 1, size, f);
+                fclose(f);
+            }
+        };
+        write("idx", 0, in.indices.data(), in.indices.size());
+        for (uint32_t j = 0; j < kNumVertexStreams; j++) {
+            if (in.streams[j].enabled) {
+                write("stream", j, in.streams[j].data.data(), in.streams[j].data.size());
+            }
+        }
+        for (uint32_t i = 0; i < in.uniform_buffers.size(); i++) {
+            write("ubo", i, in.uniform_buffers[i].data(), in.uniform_buffers[i].size());
+        }
+        for (uint32_t i = 0; i < in.storage_buffers.size(); i++) {
+            write("ssbo", i, in.storage_buffers[i].data.data(), in.storage_buffers[i].data.size());
+        }
+        write("regs", 0, in.regs.data(), in.regs.size() * sizeof(in.regs[0]));
+        for (uint32_t s = 0; s < kNumHostStages; s++) {
+            if (in.pipeline->present[s]) {
+                write("glsl", s, in.pipeline->glsl[s].data(), in.pipeline->glsl[s].size());
+            }
+        }
+        channel_.core().log("gpu: 3d: dumped draw %u: count %u first %u base_vertex %u index format %u", n,
+                     in.call.count, in.call.first, in.call.base_vertex, in.call.index_format);
     }
 
     bool gather_indices(DrawInput &in)
@@ -539,7 +581,12 @@ private:
         for (uint32_t j = 0; j < kNumVertexStreams; j++) {
             const uint32_t config = reg(kVertexStream0 + 4 * j);
             const uint64_t address = reg64(kVertexStream0 + 4 * j + 1);
-            const uint64_t limit = reg64(kVertexStreamLimit0 + 2 * j);
+            uint64_t limit = reg64(kVertexStreamLimit0 + 2 * j);
+            if (!limit && address) {
+                /* Ampere drivers give the size instead of the end address. */
+                const uint64_t stream_size = reg64(kVertexStreamSize0 + 2 * j);
+                limit = stream_size ? address + stream_size - 1 : 0;
+            }
             if (!(config & (1u << 12)) || !address || limit < address) {
                 continue;
             }

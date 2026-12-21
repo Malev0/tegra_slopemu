@@ -269,6 +269,9 @@ bool CFG::InspectVisitedBlocks(FunctionId function_id, const Label& label) {
 }
 
 CFG::AnalysisState CFG::AnalyzeInst(Block* block, FunctionId function_id, Location pc) {
+    if (env.IsSm80()) {
+        return AnalyzeInstSm80(block, function_id, pc);
+    }
     const Instruction inst{env.ReadInstruction(pc.Offset())};
     const Opcode opcode{Decode(inst.raw)};
     switch (opcode) {
@@ -530,10 +533,16 @@ Block* CFG::AddLabel(Block* block, Stack stack, Location pc, FunctionId function
             // This won't exist if a virtual node is not needed or it hasn't been visited
             // If it hasn't been visited and a virtual node is needed, this will still behave as
             // expected because the node impersonated with its virtual node.
-            const auto prev{std::prev(it)};
-            if (it->begin.Virtual() == prev->begin) {
-                return &*prev;
+            // SM 8.x may put two virtual nodes before the label: take the first one
+            auto first{it};
+            while (first != function.blocks.begin()) {
+                const auto prev{std::prev(first)};
+                if (!prev->begin.IsVirtual() || prev->begin.Offset() + 8 <= it->begin.Offset()) {
+                    break;
+                }
+                first = prev;
             }
+            return &*first;
         }
         return &*it;
     }

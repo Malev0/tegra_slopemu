@@ -6,6 +6,11 @@
 
 #include <algorithm>
 #include <bit>
+// The decoder recovers from invalid blocks (FillError); its debug asserts would abort
+// the emulator on bad guest data.
+#ifndef NDEBUG
+#define NDEBUG
+#endif
 #include <cassert>
 #include <cstring>
 #include <span>

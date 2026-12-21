@@ -24,6 +24,7 @@
 #include "core.h"
 #include "engine.h"
 #include "i2m.h"
+#include "renderer.h"
 #include "shader.h"
 
 namespace tegra_gpu {
@@ -422,22 +423,99 @@ private:
         completions_.emplace_back(address, depth);
     }
 
-    /* There is no SM86 support yet: record what would run, but don't execute it. */
+    /* Translate the grid's SM 8.x program and run it on the host renderer. */
     void dispatch(const QmdV3 &qmd)
     {
         const uint64_t program = qmd.program_address();
-        uint64_t cbuf0 = 0;
-        uint32_t cbuf0_size = 0;
-        if (qmd.cbuf_valid(0)) {
-            cbuf0 = qmd.cbuf_address(0);
-            cbuf0_size = qmd.cbuf_size(0);
+        ComputeConstBuffers cbufs{};
+        for (uint32_t i = 0; i < kConstantBufferCount; i++) {
+            if (qmd.cbuf_valid(i)) {
+                cbufs[i] = { qmd.cbuf_address(i), qmd.cbuf_size(i) };
+            }
         }
-        (void)kConstantBufferCount;
         channel_.log_once("compute: QMD launch program 0x%" PRIx64 " grid %ux%ux%u block %ux%ux%u "
-                          "cbuf0 0x%" PRIx64 " size 0x%x (not executed)",
+                          "cbuf0 0x%" PRIx64 " size 0x%x",
                           program, qmd.raster_width(), qmd.raster_height(), qmd.raster_depth(),
-                          qmd.thread_dim0(), qmd.thread_dim1(), qmd.thread_dim2(), cbuf0, cbuf0_size);
+                          qmd.thread_dim0(), qmd.thread_dim1(), qmd.thread_dim2(),
+                          cbufs[0].address, cbufs[0].size);
         dump_program(program);
+
+        Core &core = channel_.core();
+        GpuMemory &memory = channel_.memory();
+        const std::array<uint32_t, 3> workgroup = {
+            std::max(qmd.thread_dim0(), 1u), std::max(qmd.thread_dim1(), 1u),
+            std::max(qmd.thread_dim2(), 1u),
+        };
+        const ComputePipeline *pipeline = core.shaders().get_compute(
+            memory, program, cbufs, workgroup, qmd.shared_memory_size(),
+            qmd.local_memory_low());
+        if (!pipeline || !core.has_renderer()) {
+            return;
+        }
+        const Shader::Info &info = pipeline->info;
+        if (!info.texture_descriptors.empty() || !info.texture_buffer_descriptors.empty() ||
+            !info.image_descriptors.empty() || !info.image_buffer_descriptors.empty()) {
+            channel_.log_unimp("compute: textures and images");
+            return;
+        }
+
+        ComputeInput in;
+        in.pipeline = pipeline;
+        in.grid = { qmd.raster_width(), qmd.raster_height(), qmd.raster_depth() };
+        for (const auto &desc : info.constant_buffer_descriptors) {
+            for (uint32_t k = 0; k < desc.count; k++) {
+                std::vector<uint8_t> &data = in.uniform_buffers.emplace_back(kUniformBufferSize);
+                const ConstBufferBinding &b = cbufs[desc.index + k];
+                const uint32_t used = info.constant_buffer_used_sizes[desc.index + k];
+                const uint32_t size = std::min({ b.size, kUniformBufferSize, used });
+                if (b.address && size) {
+                    memory.read_partial(b.address, data.data(), size);
+                }
+            }
+        }
+        for (const auto &desc : info.storage_buffers_descriptors) {
+            for (uint32_t k = 0; k < desc.count; k++) {
+                gather_storage_buffer(in, cbufs, desc.cbuf_index, desc.cbuf_offset + 16 * k,
+                                      desc.is_written);
+            }
+        }
+        if (!core.dispatch(in)) {
+            return;
+        }
+        channel_.log_once("compute: ran program 0x%" PRIx64, program);
+        for (const StorageBufferData &b : in.storage_buffers) {
+            if (b.written) {
+                memory.write(b.address, b.data.data(), b.data.size());
+            }
+        }
+    }
+
+    /* As the 3D engine's: the address in the constant buffer, the size after it in cbuf 0. */
+    void gather_storage_buffer(ComputeInput &in, const ComputeConstBuffers &cbufs,
+                               uint32_t cbuf_index, uint32_t cbuf_offset, bool written)
+    {
+        constexpr uint32_t kDefaultSize = 0x10000;
+        constexpr uint64_t kAlignment = 256;
+        const auto word = [&](uint32_t offset) {
+            uint32_t value = 0;
+            if (cbuf_index < cbufs.size() && offset + 4 <= cbufs[cbuf_index].size) {
+                channel_.memory().read32(cbufs[cbuf_index].address + offset, value);
+            }
+            return value;
+        };
+        StorageBufferData &b = in.storage_buffers.emplace_back();
+        const uint64_t address = word(cbuf_offset) | uint64_t(word(cbuf_offset + 4)) << 32;
+        uint32_t size = cbuf_index == 0 ? word(cbuf_offset + 8) : 0;
+        if (!size || size > (64u << 20)) {
+            size = kDefaultSize;
+        }
+        b.address = address & ~(kAlignment - 1);
+        b.written = written;
+        b.data.resize(address - b.address + size);
+        if (!address || !channel_.memory().read(b.address, b.data.data(), b.data.size())) {
+            channel_.log_unimp("compute: cannot read storage buffer at 0x%" PRIx64, address);
+            b.written = false;
+        }
     }
 
     void dump_program(uint64_t program)

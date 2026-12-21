@@ -267,11 +267,79 @@ enum class Reg : u64 {
     R253,
     R254,
     RZ,
+    // SM 7.0+ (Volta and later) uniform registers UR0-UR62, appended after RZ so that the
+    // Maxwell numbering and RZ semantics stay intact. URZ (63) has no IR register: the SM80
+    // frontend reads it as zero and drops writes to it.
+    UR0,
+    UR1,
+    UR2,
+    UR3,
+    UR4,
+    UR5,
+    UR6,
+    UR7,
+    UR8,
+    UR9,
+    UR10,
+    UR11,
+    UR12,
+    UR13,
+    UR14,
+    UR15,
+    UR16,
+    UR17,
+    UR18,
+    UR19,
+    UR20,
+    UR21,
+    UR22,
+    UR23,
+    UR24,
+    UR25,
+    UR26,
+    UR27,
+    UR28,
+    UR29,
+    UR30,
+    UR31,
+    UR32,
+    UR33,
+    UR34,
+    UR35,
+    UR36,
+    UR37,
+    UR38,
+    UR39,
+    UR40,
+    UR41,
+    UR42,
+    UR43,
+    UR44,
+    UR45,
+    UR46,
+    UR47,
+    UR48,
+    UR49,
+    UR50,
+    UR51,
+    UR52,
+    UR53,
+    UR54,
+    UR55,
+    UR56,
+    UR57,
+    UR58,
+    UR59,
+    UR60,
+    UR61,
+    UR62,
 };
 static_assert(static_cast<int>(Reg::RZ) == 255);
+static_assert(static_cast<int>(Reg::UR0) == 256);
 
 constexpr size_t NUM_USER_REGS = 255;
-constexpr size_t NUM_REGS = 256;
+constexpr size_t NUM_UNIFORM_REGS = 63;
+constexpr size_t NUM_REGS = 256 + NUM_UNIFORM_REGS;
 
 [[nodiscard]] constexpr Reg operator+(Reg reg, int num) {
     if (reg == Reg::RZ) {
@@ -279,6 +347,13 @@ constexpr size_t NUM_REGS = 256;
         return Reg::RZ;
     }
     const int result{static_cast<int>(reg) + num};
+    if (reg > Reg::RZ) {
+        // Uniform registers stay within UR0-UR62
+        if (result < static_cast<int>(Reg::UR0) || result > static_cast<int>(Reg::UR62)) {
+            throw LogicError("Uniform register arithmetic out of range");
+        }
+        return static_cast<Reg>(result);
+    }
     if (result >= static_cast<int>(Reg::RZ)) {
         throw LogicError("Overflow on register arithmetic");
     }
@@ -324,6 +399,8 @@ struct std::formatter<Shader::IR::Reg> {
             return std::format_to(ctx.out(), "RZ");
         } else if (static_cast<int>(reg) >= 0 && static_cast<int>(reg) < 255) {
             return std::format_to(ctx.out(), "R{}", static_cast<int>(reg));
+        } else if (reg > Shader::IR::Reg::RZ && reg <= Shader::IR::Reg::UR62) {
+            return std::format_to(ctx.out(), "UR{}", static_cast<int>(reg) - 256);
         } else {
             throw Shader::LogicError("Invalid register with raw value {}", static_cast<int>(reg));
         }

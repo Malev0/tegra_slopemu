@@ -7,6 +7,7 @@
 #include "shader_recompiler/frontend/maxwell/location.h"
 #include "shader_recompiler/frontend/maxwell/translate/impl/impl.h"
 #include "shader_recompiler/frontend/maxwell/translate/translate.h"
+#include "shader_recompiler/frontend/sm80/translate.h"
 
 namespace Shader::Maxwell {
 
@@ -24,6 +25,10 @@ static void Invoke(TranslatorVisitor& visitor, Location pc, u64 insn) {
 
 void Translate(Environment& env, IR::Block* block, u32 location_begin, u32 location_end) {
     if (location_begin == location_end) {
+        return;
+    }
+    if (env.IsSm80()) {
+        Sm80::Translate(env, block, location_begin, location_end);
         return;
     }
     TranslatorVisitor visitor{env, *block};

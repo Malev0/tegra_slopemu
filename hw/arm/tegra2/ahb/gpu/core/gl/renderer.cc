@@ -13,6 +13,7 @@
 
 #include <cinttypes>
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <iterator>
 #include <optional>
@@ -421,6 +422,37 @@ public:
         }
 
         const DrawCall &call = in.call;
+        /* Debug: T239_GPU_DRAW_LOG=1 logs the first draws and how many samples pass. */
+        static const bool draw_log = std::getenv("T239_GPU_DRAW_LOG") != nullptr;
+        GLuint query = 0, clip_query = 0, frag_query = 0;
+        if (draw_log && draw_logs_ < 400) {
+            static const bool no_tests = std::getenv("T239_GPU_DRAW_NOTESTS") != nullptr;
+            if (no_tests) {
+                glDisable(GL_DEPTH_TEST);
+                glDisable(GL_CULL_FACE);
+                glDisable(GL_STENCIL_TEST);
+                glDisablei(GL_SCISSOR_TEST, 0);
+                glDisable(GL_RASTERIZER_DISCARD);
+            }
+            GLint sc[4] = {};
+            glGetIntegeri_v(GL_SCISSOR_BOX, 0, sc);
+            GLint depth_func = 0, cull = 0;
+            glGetIntegerv(GL_DEPTH_FUNC, &depth_func);
+            glGetIntegerv(GL_CULL_FACE_MODE, &cull);
+            GLfloat dr[2] = {};
+            glGetFloati_v(GL_DEPTH_RANGE, 0, dr);
+            core_.log("gpu: gl: state depth %d func 0x%x cull %d mode 0x%x stencil %d scissor %d "
+                      "%d,%d %dx%d rdiscard %d range %f %f",
+                      glIsEnabled(GL_DEPTH_TEST), depth_func, glIsEnabled(GL_CULL_FACE), cull,
+                      glIsEnabled(GL_STENCIL_TEST), glIsEnabledi(GL_SCISSOR_TEST, 0), sc[0],
+                      sc[1], sc[2], sc[3], glIsEnabled(GL_RASTERIZER_DISCARD), dr[0], dr[1]);
+            glCreateQueries(GL_SAMPLES_PASSED, 1, &query);
+            glBeginQuery(GL_SAMPLES_PASSED, query);
+            glCreateQueries(GL_CLIPPING_OUTPUT_PRIMITIVES, 1, &clip_query);
+            glBeginQuery(GL_CLIPPING_OUTPUT_PRIMITIVES, clip_query);
+            glCreateQueries(GL_FRAGMENT_SHADER_INVOCATIONS, 1, &frag_query);
+            glBeginQuery(GL_FRAGMENT_SHADER_INVOCATIONS, frag_query);
+        }
         if (call.indexed) {
             static const GLenum kTypes[] = { GL_UNSIGNED_BYTE, GL_UNSIGNED_SHORT,
                                              GL_UNSIGNED_INT };
@@ -435,6 +467,27 @@ public:
                                               call.base_instance);
         }
 
+        if (query) {
+            glEndQuery(GL_SAMPLES_PASSED);
+            glEndQuery(GL_CLIPPING_OUTPUT_PRIMITIVES);
+            glEndQuery(GL_FRAGMENT_SHADER_INVOCATIONS);
+            GLuint samples = 0, clipped = 0, frags = 0;
+            glGetQueryObjectuiv(query, GL_QUERY_RESULT, &samples);
+            glGetQueryObjectuiv(clip_query, GL_QUERY_RESULT, &clipped);
+            glGetQueryObjectuiv(frag_query, GL_QUERY_RESULT, &frags);
+            glDeleteQueries(1, &query);
+            glDeleteQueries(1, &clip_query);
+            glDeleteQueries(1, &frag_query);
+            core_.log("gpu: gl: draw %u clip out %u frag invocations %u", draw_logs_, clipped,
+                      frags);
+            GLint vp[4] = {};
+            glGetIntegeri_v(GL_VIEWPORT, 0, vp);
+            core_.log("gpu: gl: draw %u pipeline %016llx count %u inst %u vp %d,%d %dx%d "
+                      "samples %u ubos %zu ssbos %zu textures %zu",
+                      draw_logs_++, (unsigned long long)in.pipeline->id, call.count,
+                      call.instance_count, vp[0], vp[1], vp[2], vp[3], samples,
+                      in.uniform_buffers.size(), in.storage_buffers.size(), in.textures.size());
+        }
         for (size_t i = 0; i < in.storage_buffers.size(); i++) {
             StorageBufferData &b = in.storage_buffers[i];
             if (b.written) {
@@ -543,6 +596,80 @@ public:
     }
 
 private:
+    bool dispatch(ComputeInput &in) override
+    {
+        const GLuint program = get_compute_program(*in.pipeline);
+        if (!program) {
+            return false;
+        }
+        glUseProgram(program);
+        for (size_t i = 0; i < in.uniform_buffers.size(); i++) {
+            if (i == ubos_.size()) {
+                ubos_.push_back(0);
+                glCreateBuffers(1, &ubos_.back());
+            }
+            glNamedBufferData(ubos_[i], kUniformBufferSize, in.uniform_buffers[i].data(),
+                              GL_STREAM_DRAW);
+            glBindBufferBase(GL_UNIFORM_BUFFER, i, ubos_[i]);
+        }
+        for (size_t i = 0; i < in.storage_buffers.size(); i++) {
+            if (i == ssbos_.size()) {
+                ssbos_.push_back(0);
+                glCreateBuffers(1, &ssbos_.back());
+            }
+            const StorageBufferData &b = in.storage_buffers[i];
+            glNamedBufferData(ssbos_[i], b.data.size(), b.data.data(), GL_STREAM_DRAW);
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, i, ssbos_[i]);
+        }
+        glDispatchCompute(in.grid[0], in.grid[1], in.grid[2]);
+        glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT | GL_SHADER_STORAGE_BARRIER_BIT);
+        for (size_t i = 0; i < in.storage_buffers.size(); i++) {
+            StorageBufferData &b = in.storage_buffers[i];
+            if (b.written) {
+                glGetNamedBufferSubData(ssbos_[i], 0, b.data.size(), b.data.data());
+            }
+        }
+        const GLenum error = glGetError();
+        if (error != GL_NO_ERROR) {
+            core_.log_once("gpu: gl: error 0x%x after a dispatch", error);
+        }
+        return true;
+    }
+
+    GLuint get_compute_program(const ComputePipeline &pipeline)
+    {
+        auto it = programs_.find(pipeline.id);
+        if (it != programs_.end()) {
+            return it->second;
+        }
+        GLuint program = glCreateProgram();
+        const GLuint shader = glCreateShader(GL_COMPUTE_SHADER);
+        const char *src = pipeline.glsl.c_str();
+        glShaderSource(shader, 1, &src, nullptr);
+        glCompileShader(shader);
+        GLint status = 0;
+        glGetShaderiv(shader, GL_COMPILE_STATUS, &status);
+        bool ok = status != 0;
+        if (!ok) {
+            log_info(pipeline.id, "compile", shader, false);
+        } else {
+            glAttachShader(program, shader);
+            glLinkProgram(program);
+            glGetProgramiv(program, GL_LINK_STATUS, &status);
+            ok = status != 0;
+            if (!ok) {
+                log_info(pipeline.id, "link", program, true);
+            }
+        }
+        glDeleteShader(shader);
+        if (!ok) {
+            glDeleteProgram(program);
+            program = 0;
+        }
+        programs_[pipeline.id] = program;
+        return program;
+    }
+
     GLuint get_program(const GraphicsPipeline &pipeline)
     {
         auto it = programs_.find(pipeline.id);
@@ -932,6 +1059,7 @@ private:
     std::unique_ptr<RenderDoc> renderdoc_;
     GLint max_attribs_ = 16;
     GLint max_bindings_ = 16;
+    uint32_t draw_logs_ = 0;
     GLuint vao_ = 0;
     GLuint fbo_ = 0;
     GLuint clear_fbo_ = 0;

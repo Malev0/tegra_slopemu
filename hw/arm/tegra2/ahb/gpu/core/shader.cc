@@ -24,6 +24,7 @@
 #include "shader_recompiler/backend/msl/emit_msl.h"
 #include "shader_recompiler/environment.h"
 #include "shader_recompiler/frontend/maxwell/translate_program.h"
+#include "shader_recompiler/frontend/sm80/instruction.h"
 #include "shader_recompiler/host_translate_info.h"
 #include "shader_recompiler/profile.h"
 #include "shader_recompiler/runtime_info.h"
@@ -52,6 +53,12 @@ constexpr uint32_t kProgramVertexB = 1;
 constexpr uint32_t kProgramGeometry = 4;
 
 constexpr size_t kSphWords = sizeof(Shader::ProgramHeader) / sizeof(uint64_t);
+/* SM 8.x graphics programs start with a 0x80-byte header; its first 0x50 bytes
+ * are laid out like the Maxwell SPH. */
+constexpr uint32_t kSm80HeaderBytes = 0x80;
+/* Local memory to declare when an SM 8.x program's header or QMD gives none: the GLSL
+ * backend only declares it for a nonzero size, and compilers drop it when unused. */
+constexpr uint32_t kSm80DefaultLocalMemory = 0x800;
 
 uint64_t reg64(const EngineRegs &regs, uint32_t hi)
 {
@@ -61,6 +68,12 @@ uint64_t reg64(const EngineRegs &regs, uint32_t hi)
 bool program_enabled(const EngineRegs &regs, uint32_t index)
 {
     return index == kProgramVertexB || (regs[kPipeline0 + 0x10 * index] & 1);
+}
+
+/* Ampere program addresses (pipeline words 5 and 6) mean SM 8.x code. */
+bool program_is_sm80(const EngineRegs &regs, uint32_t index)
+{
+    return regs[kPipeline0 + 0x10 * index + 5] || regs[kPipeline0 + 0x10 * index + 6];
 }
 
 /* Where program @index starts: base plus offset of its header. Ampere
@@ -105,6 +118,37 @@ std::vector<uint64_t> read_program(GpuMemory &memory, uint64_t address)
         for (size_t i = std::max(old, kSphWords); i < code.size(); i++) {
             if (code[i] == kSelfBranchA || code[i] == kSelfBranchB) {
                 code.resize(i + 1);
+                return code;
+            }
+        }
+    }
+    return {};
+}
+
+/*
+ * The SM 8.x (Ampere) program at @address, from its header (@header_bytes
+ * long, 0 for compute) up to and including its end marker: a branch to
+ * itself (BRA -0x10) after the last EXIT.
+ */
+std::vector<uint64_t> read_program_sm80(GpuMemory &memory, uint64_t address, size_t header_bytes)
+{
+    constexpr uint64_t kPageSize = 0x1000;
+    constexpr size_t kMaxWords = 0x100000 / sizeof(uint64_t);
+
+    std::vector<uint64_t> code;
+    size_t next = header_bytes / sizeof(uint64_t);
+    while (code.size() < kMaxWords) {
+        const size_t old = code.size();
+        const uint64_t at = address + old * sizeof(uint64_t);
+        const uint64_t bytes = kPageSize - (at & (kPageSize - 1));
+        code.resize(old + bytes / sizeof(uint64_t));
+        if (!memory.read(at, &code[old], bytes)) {
+            return {};
+        }
+        for (; next + 1 < code.size(); next += 2) {
+            const Shader::Sm80::Inst inst{code[next], code[next + 1]};
+            if (inst.Opcode() == 0x947 && inst.BranchOffset() == -16) {
+                code.resize(next + 2);
                 return code;
             }
         }
@@ -162,7 +206,8 @@ class Environment final : public Shader::Environment {
 public:
     Environment(GpuMemory &memory, const EngineRegs &regs, const ConstBufferBindings &cbufs,
                 uint32_t program, const std::vector<uint64_t> &code, uint64_t base,
-                uint32_t start, std::vector<std::pair<uint32_t, uint32_t>> &texture_types,
+                uint32_t start, bool sm80,
+                std::vector<std::pair<uint32_t, uint32_t>> &texture_types,
                 std::vector<std::pair<uint64_t, uint32_t>> &cbuf_values)
         : memory_(memory), regs_(regs), cbufs_(cbufs), code_(code),
           program_base_(base), texture_types_(texture_types),
@@ -177,19 +222,28 @@ public:
         stage = kStages[program];
         cbuf_stage_ = program == kProgramVertexA ? 0 : program - 1;
         start_address = start;
+        if (sm80) {
+            /* SM 8.x: code_ starts at the base, instructions after the 0x80-byte header. */
+            is_sm80 = true;
+            start_address = kSm80HeaderBytes;
+        }
         for (uint32_t i = 0; i < gp_passthrough_mask.size(); i++) {
             gp_passthrough_mask[i] = regs[kPostVtgSkipMask + i];
         }
         local_memory_size_ = uint32_t(sph.LocalMemorySize()) +
                              sph.common3.shader_local_memory_crs_size;
+        if (sm80 && local_memory_size_ == 0) {
+            local_memory_size_ = kSm80DefaultLocalMemory;
+        }
         texture_bound_ = regs[kBindlessTextureSlot];
         is_proprietary_driver = texture_bound_ == 2;
     }
 
     u64 ReadInstruction(u32 address) override
     {
-        const uint64_t index = (uint64_t(address) - start_address) / sizeof(uint64_t);
-        if (address >= start_address && index < code_.size()) {
+        const uint64_t first = is_sm80 ? 0 : start_address;
+        const uint64_t index = (uint64_t(address) - first) / sizeof(uint64_t);
+        if (address >= first && index < code_.size()) {
             return code_[index];
         }
         uint64_t inst = 0;
@@ -253,6 +307,79 @@ private:
     uint32_t local_memory_size_ = 0;
     uint32_t texture_bound_ = 0;
     std::vector<std::pair<uint32_t, uint32_t>> &texture_types_;
+    std::vector<std::pair<uint64_t, uint32_t>> &cbuf_values_;
+};
+
+/* An SM 8.x compute program: no header, constant buffers from the QMD. */
+class ComputeEnvironment final : public Shader::Environment {
+public:
+    ComputeEnvironment(GpuMemory &memory, const ComputeConstBuffers &cbufs,
+                       const std::vector<uint64_t> &code, uint64_t base,
+                       std::array<uint32_t, 3> workgroup, uint32_t shared_memory_size,
+                       uint32_t local_memory_size,
+                       std::vector<std::pair<uint64_t, uint32_t>> &cbuf_values)
+        : memory_(memory), cbufs_(cbufs), code_(code), program_base_(base),
+          workgroup_(workgroup), shared_memory_size_(shared_memory_size),
+          local_memory_size_(local_memory_size ? local_memory_size : kSm80DefaultLocalMemory),
+          cbuf_values_(cbuf_values)
+    {
+        stage = Shader::Stage::Compute;
+        is_sm80 = true;
+        start_address = 0;
+        is_proprietary_driver = true;
+    }
+
+    u64 ReadInstruction(u32 address) override
+    {
+        const uint64_t index = address / sizeof(uint64_t);
+        if (index < code_.size()) {
+            return code_[index];
+        }
+        uint64_t inst = 0;
+        memory_.read(program_base_ + address, &inst, sizeof(inst));
+        return inst;
+    }
+
+    u32 ReadCbufValue(u32 cbuf_index, u32 cbuf_offset) override
+    {
+        uint32_t value = 0;
+        if (cbuf_index < cbufs_.size()) {
+            const ConstBufferBinding &b = cbufs_[cbuf_index];
+            if (cbuf_offset < b.size) {
+                memory_.read32(b.address + cbuf_offset, value);
+            }
+        }
+        cbuf_values_.emplace_back((uint64_t(cbuf_index) << 32) | cbuf_offset, value);
+        return value;
+    }
+
+    /* TODO: the compute engine's texture header pool. */
+    Shader::TextureType ReadTextureType(u32) override { return Shader::TextureType::Color2D; }
+    Shader::TexturePixelFormat ReadTexturePixelFormat(u32) override
+    {
+        return Shader::TexturePixelFormat::A8B8G8R8_UNORM;
+    }
+    bool IsTexturePixelFormatInteger(u32) override { return false; }
+    u32 ReadViewportTransformState() override { return 0; }
+    u32 TextureBoundBuffer() const override { return 0; }
+    u32 LocalMemorySize() const override { return local_memory_size_; }
+    u32 SharedMemorySize() const override { return shared_memory_size_; }
+    std::array<u32, 3> WorkgroupSize() const override { return workgroup_; }
+    bool HasHLEMacroState() const override { return false; }
+    std::optional<Shader::ReplaceConstant> GetReplaceConstBuffer(u32, u32) override
+    {
+        return std::nullopt;
+    }
+    void Dump(u64, u64) override {}
+
+private:
+    GpuMemory &memory_;
+    const ComputeConstBuffers &cbufs_;
+    const std::vector<uint64_t> &code_;
+    uint64_t program_base_;
+    std::array<uint32_t, 3> workgroup_;
+    uint32_t shared_memory_size_;
+    uint32_t local_memory_size_;
     std::vector<std::pair<uint64_t, uint32_t>> &cbuf_values_;
 };
 
@@ -400,7 +527,10 @@ const GraphicsPipeline *ShaderCache::get(GpuMemory &memory, const EngineRegs &re
         uint64_t program_base;
         uint32_t program_start;
         program_location(regs, i, program_base, program_start);
-        code.push_back(read_program(memory, program_base + program_start));
+        code.push_back(program_is_sm80(regs, i)
+                           ? read_program_sm80(memory, program_base + program_start,
+                                               kSm80HeaderBytes)
+                           : read_program(memory, program_base + program_start));
         if (code.back().empty()) {
             core_.log_once("gpu: shader: cannot read program %u at 0x%" PRIx64 "+0x%x", i,
                            program_base, program_start);
@@ -437,6 +567,84 @@ const GraphicsPipeline *ShaderCache::get(GpuMemory &memory, const EngineRegs &re
     variants.emplace(variants.begin());
     translate(entry, variants.front(), memory, regs, cbufs, topology, key);
     return variants.front().pipeline.get();
+}
+
+const ComputePipeline *ShaderCache::get_compute(GpuMemory &memory, uint64_t program,
+                                               const ComputeConstBuffers &cbufs,
+                                               std::array<uint32_t, 3> workgroup,
+                                               uint32_t shared_memory_size,
+                                               uint32_t local_memory_size)
+{
+    std::vector<uint64_t> code = read_program_sm80(memory, program, 0);
+    if (code.empty()) {
+        core_.log_once("gpu: shader: cannot read compute program at 0x%" PRIx64, program);
+        return nullptr;
+    }
+    uint64_t key = fnv1a(0xcbf29ce484222325ull, code.data(), code.size() * sizeof(uint64_t));
+    key = fnv1a(key, workgroup.data(), sizeof(workgroup));
+    key = fnv1a(key, &shared_memory_size, sizeof(shared_memory_size));
+    key = fnv1a(key, &local_memory_size, sizeof(local_memory_size));
+
+    ComputeEntry &entry = compute_cache_[key];
+    if (entry.translated && entry.code == code) {
+        bool valid = true;
+        for (const auto &[k, value] : entry.cbuf_values) {
+            uint32_t now = 0;
+            const uint32_t index = uint32_t(k >> 32);
+            const uint32_t offset = uint32_t(k);
+            if (index < cbufs.size() && offset < cbufs[index].size) {
+                memory.read32(cbufs[index].address + offset, now);
+            }
+            if (now != value) {
+                valid = false;
+                break;
+            }
+        }
+        if (valid) {
+            return entry.pipeline.get();
+        }
+    }
+    entry = {};
+    entry.code = std::move(code);
+    entry.translated = true;
+    if (core_.uses_msl()) {
+        core_.log_once("gpu: shader: unimplemented: compute on the MSL renderer");
+        return nullptr;
+    }
+    dump_code(key, 6, entry.code);
+
+    auto pipeline = std::make_unique<ComputePipeline>();
+    try {
+        ComputeEnvironment env(memory, cbufs, entry.code, program, workgroup, shared_memory_size,
+                               local_memory_size, entry.cbuf_values);
+        Shader::Maxwell::Flow::CFG cfg(env, flow_pool_, 8u);
+        Shader::IR::Program ir = Shader::Maxwell::TranslateProgram(
+            inst_pool_, block_pool_, env, cfg, host_info(false));
+        Shader::Backend::Bindings bindings;
+        pipeline->glsl = Shader::Backend::GLSL::EmitGLSL(profile(), Shader::RuntimeInfo{}, ir,
+                                                         bindings);
+        pipeline->info = ir.info;
+        pipeline->workgroup = workgroup;
+    } catch (const std::exception &e) {
+        core_.log_once("gpu: shader: translation of compute program %016" PRIx64 " failed: %s",
+                       key, e.what());
+        pipeline.reset();
+    }
+    inst_pool_.ReleaseContents();
+    block_pool_.ReleaseContents();
+    flow_pool_.ReleaseContents();
+    if (!pipeline) {
+        return nullptr;
+    }
+    pipeline->id = fnv1a(0x9e3779b97f4a7c15ull, pipeline->glsl.data(), pipeline->glsl.size());
+    core_.log_once("gpu: shader: translated compute program %016" PRIx64, key);
+    if (!dump_dir_.empty()) {
+        char name[64];
+        snprintf(name, sizeof(name), "/%016" PRIx64 ".comp", key);
+        std::ofstream(dump_dir_ + name) << pipeline->glsl;
+    }
+    entry.pipeline = std::move(pipeline);
+    return entry.pipeline.get();
 }
 
 bool ShaderCache::still_valid(const Dependencies &deps, GpuMemory &memory,
@@ -481,10 +689,16 @@ bool ShaderCache::translate(const Entry &entry, Variant &variant, GpuMemory &mem
             uint64_t base;
             uint32_t start;
             program_location(regs, i, base, start);
-            Environment env(memory, regs, cbufs, i, entry.code[i], base, start,
+            const bool sm80 = program_is_sm80(regs, i);
+            if (sm80) {
+                dump_code(key, i, entry.code[i]);
+            }
+            Environment env(memory, regs, cbufs, i, entry.code[i], base, start, sm80,
                             variant.deps.texture_types, variant.deps.cbuf_values);
+            /* SM 8.x instruction 0 is at Location 8 (see frontend/sm80/instruction.h). */
             Shader::Maxwell::Flow::CFG cfg(env, flow_pool_,
-                                           start + uint32_t(sizeof(Shader::ProgramHeader)));
+                                           sm80 ? 8u
+                                                : start + uint32_t(sizeof(Shader::ProgramHeader)));
             programs[i] = Shader::Maxwell::TranslateProgram(inst_pool_, block_pool_, env, cfg,
                                                             host_info(core_.uses_msl()));
             if (programs[i].info.requires_layer_emulation) {
@@ -532,14 +746,33 @@ bool ShaderCache::translate(const Entry &entry, Variant &variant, GpuMemory &mem
         pipeline->id = fnv1a(pipeline->id, pipeline->glsl[s].data(), pipeline->glsl[s].size());
     }
     core_.log_once("gpu: shader: translated pipeline %016" PRIx64, key);
-    if (!dump_dir_.empty()) {
-        dump(key, *pipeline);
-    } else if (const char *env = std::getenv("TEGRA_GPU_SHADER_DUMP_DIR"); env && *env) {
-        dump_dir_ = env;
+    if (!effective_dump_dir().empty()) {
         dump(key, *pipeline);
     }
     variant.pipeline = std::move(pipeline);
     return true;
+}
+
+const std::string &ShaderCache::effective_dump_dir()
+{
+    if (dump_dir_.empty()) {
+        if (const char *env = std::getenv("TEGRA_GPU_SHADER_DUMP_DIR"); env && *env) {
+            dump_dir_ = env;
+        }
+    }
+    return dump_dir_;
+}
+
+void ShaderCache::dump_code(uint64_t key, uint32_t program, const std::vector<uint64_t> &code)
+{
+    if (effective_dump_dir().empty()) {
+        return;
+    }
+    char name[64];
+    snprintf(name, sizeof(name), "/%016" PRIx64 ".p%u.sm80", key, program);
+    std::ofstream(dump_dir_ + name, std::ios::binary)
+        .write(reinterpret_cast<const char *>(code.data()),
+               std::streamsize(code.size() * sizeof(uint64_t)));
 }
 
 void ShaderCache::dump(uint64_t key, const GraphicsPipeline &pipeline) const

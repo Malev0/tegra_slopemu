@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <map>
 #include <optional>
 #include <span>
 #include <string>
@@ -16,6 +17,10 @@
 #include "shader_recompiler/frontend/maxwell/location.h"
 #include "shader_recompiler/frontend/maxwell/opcodes.h"
 #include "shader_recompiler/object_pool.h"
+
+namespace Shader::Sm80 {
+enum class Op;
+}
 
 namespace Shader::Maxwell::Flow {
 
@@ -137,6 +142,15 @@ private:
 
     AnalysisState AnalyzeInst(Block* block, FunctionId function_id, Location pc);
 
+    /// SM 7.0+ (128-bit instruction) analysis, see frontend/sm80/control_flow.cpp
+    AnalysisState AnalyzeInstSm80(Block* block, FunctionId function_id, Location pc);
+
+    /// Whether the SM80 code at instruction @index may reach a RET
+    AnalysisState AnalyzeGuardedFlowSm80(Block* block, FunctionId function_id, Location pc,
+                                         Sm80::Op op, IR::Condition guard, IR::Condition cond,
+                                         Location target);
+    bool Sm80CanReturn(u32 index);
+
     void AnalyzeCondInst(Block* block, FunctionId function_id, Location pc, EndClass insn_end_class,
                          IR::Condition cond);
 
@@ -159,6 +173,7 @@ private:
     Location program_start;
     bool exits_to_dispatcher{};
     Block* dispatch_block{};
+    std::map<u32, bool> sm80_can_return;
 };
 
 } // namespace Shader::Maxwell::Flow

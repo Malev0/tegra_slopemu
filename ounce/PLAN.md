@@ -758,8 +758,34 @@ Use only trusted inputs because the emulator enables native semihosting.
   kernel with [evt] logs and System/adraw IPC trace incl. translated reply
   handles `<=`). Older: home-gsv3fixed, home-homefixed, home-systrace,
   home-adraw.
-- **No pixels can be produced yet: shaders are SM8x (Ampere), the GPU
-  model only translates Maxwell.** Findings, in order:
+- **SM 8.x shaders now translate and HOME draws (first pixels).** The
+  vendored recompiler has an SM 8.x frontend (`frontend/sm80`: decoder
+  table, CFG builder into the Maxwell `Flow::CFG`, translator to yuzu IR;
+  uniform registers UR0-UR62 / UP0-UP6 are extra IR regs/preds, see
+  `sm80/instruction.h`). shader.cc picks it when pipeline words 5/6 are set
+  (`read_program_sm80` finds the end marker, BRA to itself, from 0x80);
+  compute.cc translates QMD programs (`ShaderCache::get_compute`) and runs
+  them as GL compute shaders (UBOs from the QMD cbufs, SSBOs tracked as in
+  3D, written ones copied back). Results:
+  - Snapshot `home-evt.snap`: all 3 HOME pipelines translate; 318180
+    non-black pixels (the console-with-Joy-Cons image, grey, with some
+    striping). Cold boot: 318077, 56 compute programs translate, 77 of 85
+    launched (channel, program) pairs run.
+  - The draws produced nothing until `gather_vertex_streams` learned the
+    Ampere vertex stream size (SET_VERTEX_STREAM_SIZE at word 0x180, 2 words
+    per stream; the 0x7c0 limit registers stay zero).
+  - Still failing: LDGSTS (0xfae, async global-to-shared copy, encoding
+    unknown) and HMMA (0x23c, tensor cores) in 17 compute programs; compute
+    textures/images are not gathered (none seen yet); many compute SSBO
+    descriptors track to cbuf words that are not addresses ("cannot read
+    storage buffer at 0x1"), so those buffers read as zero.
+  - Debug knobs: `T239_GPU_DRAW_LOG=1` (per-draw samples/clip/fragment
+    counts, GL state), `T239_GPU_DRAW_NOTESTS=1` (with DRAW_LOG: no depth,
+    cull, scissor), `T239_GPU_DRAW_DUMP=<dir>` (first 8 draws' inputs).
+    The shader dump dir now also gets raw SM 8.x code (`<key>.p<N>.sm80`,
+    p6 = compute) and compute GLSL (`<key>.comp`).
+- **Earlier: no pixels could be produced: shaders are SM8x (Ampere), the GPU
+  model only translated Maxwell.** Findings, in order:
   - The GL renderer is opt-in: run with `T239_GPU_GL=1` (log line
     `gpu: renderer NVIDIA ... (WGL)`). Without it draws are dropped.
   - Ampere 3D programs are at an absolute address, pipeline words 5/6

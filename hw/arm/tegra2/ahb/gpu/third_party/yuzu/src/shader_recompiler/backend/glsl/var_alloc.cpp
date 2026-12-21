@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <bit>
+#include <cmath>
 #include <string>
 #include <string_view>
 
@@ -80,6 +82,10 @@ std::string MakeImm(const IR::Value& value) {
     case IR::Type::U32:
         return std::format("{}u", value.U32());
     case IR::Type::F32:
+        if (std::isnan(value.F32())) {
+            // Keep the payload and sign; std::format writes "-nan" for negative NaNs
+            return std::format("utof({}u)", std::bit_cast<u32>(value.F32()));
+        }
         return FormatFloat(std::format("{}", value.F32()), IR::Type::F32);
     case IR::Type::U64:
         return std::format("{}ul", value.U64());
