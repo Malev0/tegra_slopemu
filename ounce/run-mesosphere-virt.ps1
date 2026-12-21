@@ -2,6 +2,8 @@
 param(
     [string]$Image = (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) "Ozone\mesosphere\out\qemu_virt_arm64_armv8a\debug\mesosphere-kips.bin"),
     [string]$Log = (Join-Path $PSScriptRoot "logs\mesosphere-virt.log"),
+    # QEMU binary, to compare builds.
+    [string]$Qemu = (Join-Path (Split-Path -Parent $PSScriptRoot) "build\qemu-system-aarch64.exe"),
     [string]$Msys = "C:\msys64\ucrt64\bin",
     [int]$Cpus = 4,
     [string]$Cpu = "max",
@@ -37,7 +39,7 @@ if ($Incoming) {
 }
 
 $repo = Split-Path -Parent $PSScriptRoot
-$qemu = (Resolve-Path -LiteralPath (Join-Path $repo "build\qemu-system-aarch64.exe")).Path
+$qemu = (Resolve-Path -LiteralPath $Qemu).Path
 $Image = (Resolve-Path -LiteralPath $Image).Path
 $Log = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Log)
 $logDir = Split-Path $Log

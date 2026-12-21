@@ -57,6 +57,7 @@ def run(repo, qemu, out):
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
+    out.mkdir(parents=True, exist_ok=True)
     with (out / "host1x-qemu.log").open("w") as err, subprocess.Popen([
         str(qemu),
         "-machine", "virt,virtualization=on,gic-version=2,num-spis=672,t239-memmap=on",
