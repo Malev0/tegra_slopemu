@@ -107,6 +107,7 @@ arm_ss.add(files(
   't239_host1x/t239_host1x_channel.c',
   't239_host1x/t239_vic.c',
   't239_ape/t239_ape.c',
+  't239_ape/t239_ape_audio.c',
   't239_virtual_input/t239_virtual_input.c',
 
   'ahb/host1x/core/cdma/cdma.c',

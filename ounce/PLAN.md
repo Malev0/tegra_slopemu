@@ -1016,6 +1016,42 @@ console answers, to replace our guesses. Its output is private.
    [Nintendo first-time setup](https://en-americas-support.nintendo.com/app/answers/detail/a_id/68482/~/nintendo-switch%C2%A02-first-time-setup)
    [Connector patent summary](https://ninpatentswatch.com/2026/07/20/switch-2-magnetic-connector-communications-and-terminals-detailed/)
 
+### Audio output path (2026-12-21)
+
+`hw/arm/tegra2/t239_ape/t239_ape_audio.c` models the AHUB crossbar, I2S,
+ADMAIF and ADMA; `t239_ape.c` models AMISC. Tested without firmware by
+`python ounce/tools/test_ape_audio.py`. Not yet confirmed in a full boot.
+
+- Blocks (Tegra186+ register layouts, one 64 KiB page each): AXBAR
+  0x0a000000, I2S1-6 0x0a020000-0x0a07ffff, ADMAIF 0x0a5c0000 (20 channels,
+  to memory +0x000, from memory +0x500, global +0xd00), ADMA 0x0a600000
+  (global) and 0x0a610000 (32 channels of 0x100). AdmaEot n is AGIC
+  interrupt 32 + n (audio's own interrupt table).
+- The ADSP firmware (AudioAdsp) owns the streams. Audio only probes the
+  blocks before it starts the ADSP. The driver submits one 960-byte buffer
+  (5 ms, 48 kHz 16-bit stereo) in "once" mode, and its end of transfer
+  handler clears INT_STATUS and calls back for the next. Without that
+  interrupt all audio stopped after one buffer.
+- Seen in a boot: ADMA 0 memory -> ADMAIF1 -> I2S3, ADMA 3 memory -> ADMAIF4
+  -> I2S4, ADMA 1 I2S3 -> ADMAIF2 -> memory (10 ms buffers). Both I2S clocks
+  are set to 1.536 MHz. I2S3 is taken to be the ALC5658 codec and I2S4 the
+  "front-end input" (FEI) processor: inferred from the driver names and the
+  capture directions, not proven. `-global t239-ape-audio.output-i2s=4`
+  makes the other one audible.
+- AMISC 0x4c/0x50 is the 31.25 MHz system counter, the ADSP's clock.
+- Sleep: audio sends the ADSP suspend messages 3 and 4, then polls AMISC
+  every 10 ms until ADSP_STATUS (0x14) has bits 31 and 30 set (L2 idle, L2
+  clock stopped), 0x60-0x74 read zero and no StandbyWfi interrupt arrived,
+  four times in a row; after 99 tries it calls Break(0). The ADSP kernel ends
+  its suspend by flushing L1 and L2, turning the data cache off and looping
+  on WFI on every core, so the model reports idle in that state.
+- HDMI audio (HDA, 0x03510000) still has no codec and no streams. Capture is
+  silent. The StandbyWfi interrupts are not raised.
+- Host output: the default QEMU audio backend, or `-audio dsound`, or
+  `-audiodev 'wav,id=a,path=x.wav,out.frequency=48000' -global
+  t239-ape-audio.audiodev=a`. `T239_TRACE_AUDIO=1` logs stream starts and
+  peaks. Snapshots from builds without this device need a cold boot.
+
 ### Historical audio notes
 
 Historical audio diagnostics for panic 0xc9c99. The current board
