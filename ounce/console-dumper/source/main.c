@@ -25,7 +25,7 @@ void __libnx_exception_handler(ThreadExceptionDump* ctx) {
 }
 
 static const Section kSections[] = {
-    {"svc",    "svcGetInfo/GetSystemInfo, own memory map",  "01_svc.txt",       sec_svc,    120},
+    {"svc",    "svcGetInfo, own memory map",  "01_svc.txt",       sec_svc,    120},
     {"fsproc", "FS process image + application map",       "02_fsproc.txt",    sec_fsproc, 300},
     {"spl",    "spl: config items",                         "03_spl.txt",       sec_spl,    60},
     {"fsp",    "fsp-srv getters, BIS sizes, GPT",           "04_fsp.txt",       sec_fsp,    60},
@@ -39,8 +39,8 @@ static const Section kSections[] = {
 // Run order: sm last, so a service lookup that blocks cannot stop the others.
 static const int kOrder[NSEC] = {0, 1, 2, 3, 5, 6, 7, 8, 4};
 
-typedef enum { St_NotRun, St_Ok, St_Partial, St_Failed, St_Crashed, St_Hung } Status;
-static const char* const kStatusName[] = {"not run", "OK", "PARTIAL", "FAILED", "CRASHED", "HUNG"};
+typedef enum { St_NotRun, St_Ok, St_Partial, St_Failed, St_Crashed, St_Hung, St_Running } Status;
+static const char* const kStatusName[] = {"not run", "OK", "PARTIAL", "FAILED", "CRASHED", "HUNG", "STARTED"};
 static struct { Status st; u32 ok, fail, skip, blocked; } g_res[NSEC];
 static bool g_sel[NSEC];
 
@@ -110,6 +110,9 @@ static void run_section(int i) {
     flog("# ounce-dumper %s section %s\n", DUMPER_VERSION, sec->id);
     beat();
     g_crashed = false;
+    // If the program dies inside the section, summary.txt keeps "STARTED" for it.
+    g_res[i].st = St_Running;
+    write_summary();
     g_running = i;
     if (setjmp(g_recover) == 0) {
         g_armed = true;

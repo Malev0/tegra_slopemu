@@ -17,6 +17,14 @@ static bool spl_open(Service* s, const char* name) {
     return R_SUCCEEDED(rc);
 }
 
+// A request the service rejects at the HIPC level closes the session: open a new
+// one, or every later item would only report 2001-0123.
+static bool reopen_if_closed(Service* s, const char* name, Result rc) {
+    if (rc != MAKERESULT(Module_Kernel, KernelError_ConnectionClosed)) return true;
+    serviceClose(s);
+    return spl_open(s, name);
+}
+
 void sec_spl(void) {
     static const char* const names[] = {"spl:", "spl:mig", "spl:fs", "spl:es", "spl:ssl", "spl:da", "spl:nv", "spl:gc", "spl:ldn", "spl:lrp"};
     bool did_items = false;
@@ -45,12 +53,13 @@ void sec_spl(void) {
                     flog("GetConfig item %u: value MASKED (DeviceId), rc %s\n", item, result_str(rc));
                 }
                 if (R_SUCCEEDED(rc)) count_ok(); else count_fail();
+                if (!reopen_if_closed(&s, names[k], rc)) break;
 
                 // The full-width value (SwitchBrew: GetConfig returns some items incompletely).
                 u8 buf[0x100];
                 memset(buf, 0, sizeof(buf));
                 SfDispatchParams p = {0};
-                p.buffer_attrs.attr0 = SfBufferAttr_HipcMapAlias | SfBufferAttr_Out;
+                p.buffer_attrs.attr0 = SfBufferAttr_HipcPointer | SfBufferAttr_Out;   // type 0xA
                 p.buffers[0].ptr = buf;
                 p.buffers[0].size = sizeof(buf);
                 rc = q_call("spl", &s, 5, "GetConfigWithBuffer", &in, sizeof(in), p, &rep, mask);
@@ -64,6 +73,7 @@ void sec_spl(void) {
                     flog("GetConfigWithBuffer item %u: MASKED\n", item);
                 }
                 if (R_SUCCEEDED(rc)) count_ok(); else count_fail();
+                if (!reopen_if_closed(&s, names[k], rc)) break;
                 beat();
             }
             did_items = true;

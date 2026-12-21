@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: ISC
-// Section 1: svcGetInfo / svcGetSystemInfo on ourselves, own memory map,
+// Section 1: svcGetInfo on ourselves, own memory map,
 // own resource limit. SwitchBrew documents InfoTypes 0-38 (29-33 tagged [S2]);
 // the VALUES on Switch 2 are what is collected here.
 #include "dump.h"
@@ -63,25 +63,9 @@ void sec_svc(void) {
     }
     dlog("svcGetInfo: %u values\n", g.ok);
 
-    set_step("svcGetSystemInfo sweep");
-    flog("# svcGetSystemInfo: id subtype handle -> rc value\n");
-    u32 si = 0;
-    for (u32 id = 0; id <= 40; id++) {
-        for (int sub = 0; sub <= 4; sub++) {
-            if (!gate("svc", 0x6F)) { count_fail(); return; }
-            u64 out = 0;
-            const Result rc = svcGetSystemInfo(&out, id, INVALID_HANDLE, (u64)sub);
-            if (R_SUCCEEDED(rc)) {
-                flog("GetSystemInfo id=%u sub=%d rc=0x0 value=0x%016lx\n", id, sub, out);
-                count_ok();
-                si++;
-            } else {
-                flog("GetSystemInfo id=%u sub=%d rc=%s\n", id, sub, result_str(rc));
-            }
-        }
-    }
-    dlog("svcGetSystemInfo: %u values\n", si);
-    if (!si) count_fail();
+    // svcGetSystemInfo is not called: on a retail console the first call ended the
+    // program (run of 2026-12-21), so homebrew does not have that SVC.
+    flog("svcGetSystemInfo: not called (not available to homebrew)\n");
 
     set_step("resource limit of this process");
     if (reslimit != INVALID_HANDLE) {

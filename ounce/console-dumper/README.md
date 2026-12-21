@@ -65,13 +65,13 @@ kept as confirm-on-Switch-2; (c) undocumented, kept.
 
 | # | Item | SwitchBrew page | What it says | Covers | Decision |
 |---|------|-----------------|--------------|--------|----------|
-| 1 | svcGetInfo / GetSystemInfo | SVC | InfoTypes 0-38 with subtypes; 29-33 `[S2]` (RemoteRegion Address/Size, RemoteMemoryUsage/Peak, ProcessPageSize); 35 absent; SystemInfo 0-2 | S1 + S2 names | (b) names known, values are not: sweep 0..40 kept |
+| 1 | svcGetInfo | SVC | InfoTypes 0-38 with subtypes; 29-33 `[S2]` (RemoteRegion Address/Size, RemoteMemoryUsage/Peak, ProcessPageSize); 35 absent; SystemInfo 0-2 | S1 + S2 names | (b) names known, values are not: sweep 0..40 kept |
 | 1 | own memory map | SVC | svcQueryMemory | S1 | (b) kept (layout of our process on S2) |
 | 2 | FS process image | none | nothing on S2 FS memory | - | (c) kept |
 | 2 | application map | none | - | - | (c) kept (map only) |
 | 3 | spl GetConfig | SPL_services | S2: 0 GenerateRandomBytes, 1 GetConfig, 2 DeviceId bytes, 3 IsDevelopment, 4 unknown u32, 5 GetConfigWithBuffer (full value) | S2 | command ids (a); item VALUES 0..64 undocumented: (b)/(c) kept via 1 and 5 |
 | 3 | spl other interfaces | SPL_services | spl:da (8000-8010, 5000), spl:nv (6000 none, 6001, 6002), spl:gc (no table), ssl 3000, ldn 7000-7005, lrp 12000-12001 | S2 | (a) not dumped (mostly crypto/keys) |
-| 4 | fsp-srv getters 27,612,631,640,1005,1011,1012,1021 | Filesystem_services | exist; 1021 GetFsVariant; no value tables | S1+S2 | (b) kept for values |
+| 4 | fsp-srv getters 27,612,631,1005,1011,1012,1021 | Filesystem_services | exist; 1021 GetFsVariant; no value tables | S1+S2 | (b) kept for values |
 | 4 | IDeviceOperator (SD/MMC/gamecard getters) | Filesystem_services | commands 0-117 and 400-402 **removed on S2**; 800 OpenStorageDeviceManager added | S2 | (a) dropped |
 | 4 | BIS sizes, GPT | Filesystem_services | IStorage Read/GetSize documented; S2 BIS ids/layout not | S1 | (c) kept |
 | 5 | sm service names | Services_API | S2-only name list; sm GetServiceHandle; no existence-check command documented | S2 names | (b) names from there + reference modules, existence probes kept |
@@ -130,6 +130,18 @@ codes, ncm/lr access, the application handle (needs an ldr:ro session in the gam
    ("official: 1"); SwitchBrew lists max 1 for spl:da and spl:gc. (Intentional slack, noted.)
 9. `libnx-ounce`'s `splSetConfig` (cmd 5) is not conditional on `__SWITCH2__` while SwitchBrew/libounce
    make 5 GetConfigWithBuffer on S2: do not rely on it.
+
+## Findings from the first console runs (1.0.0)
+
+- `svcGetSystemInfo` ended the program at its first call; 1.1.0 no longer calls it.
+- fsp-srv 640 never returned a reply and ended the run; 1.1.0 leaves it out.
+- spl GetConfigWithBuffer needs a type-0xA buffer; 1.0.0 sent another type, which closed the
+  session, so every later item only reported 2001-0123. 1.1.0 also reopens a closed session.
+- spl GetConfig(0) fails with 2026-0002.
+- Homebrew process: InfoTypes 29, 30, 37 and 38 are 0, 31 and 32 are not, 33 (page size) is 0x1000,
+  35 with handle 0 is 0 and 36 is 1 << 39.
+- FS's RELRO is permission-locked (attribute 0x10) and kaiHEN's reader refuses any attribute,
+  so the pointer tables are still missing.
 
 ## Keep the output private
 

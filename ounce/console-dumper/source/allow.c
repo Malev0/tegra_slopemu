@@ -27,7 +27,6 @@ static const AllowEntry kAllow[] = {
     E("svc", 0x30, "svcGetResourceLimitLimitValue",   "reads a resource limit's limit"),
     E("svc", 0x31, "svcGetResourceLimitCurrentValue", "reads a resource limit's current use"),
     E("svc", 0x7D, "svcGetResourceLimitPeakValue",    "reads a resource limit's peak use"),
-    E("svc", 0x6F, "svcGetSystemInfo",            "kernel system-info getter"),
     E("svc", 0x2D, "svcCancelSynchronization",    "only used by the watchdog on this program's own stuck thread"),
 
     // --- kaiHEN HEN homebrew session (ldr:ro -> GetHomebrewSession) ---------------------------
@@ -57,7 +56,6 @@ static const AllowEntry kAllow[] = {
     E("fsp-srv", 27,   "IsExFatSupported",            "bool getter"),
     E("fsp-srv", 612,  "GetFreeSpaceSizeForSaveData", "s64 getter for a save data space id"),
     E("fsp-srv", 631,  "IsSdCardAccessible",          "bool getter"),
-    E("fsp-srv", 640,  "IsSignedSystemPartitionOnSdCardValid", "bool getter"),
     E("fsp-srv", 1005, "GetGlobalAccessLogMode",      "u32 getter"),
     E("fsp-srv", 1011, "GetProgramIndexForAccessLog", "two u32 getters"),
     E("fsp-srv", 1012, "GetFsStackUsage",             "u32 getter for a stack type"),

@@ -13,7 +13,7 @@
 #include <string.h>
 #include <switch.h>
 
-#define DUMPER_VERSION "1.0.0"
+#define DUMPER_VERSION "1.1.0"
 #define OUT_ROOT       "sdmc:/ouncedump"   // The ONLY place this program creates files.
 
 // ---------------------------------------------------------------------------

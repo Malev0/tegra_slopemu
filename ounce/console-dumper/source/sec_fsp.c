@@ -7,6 +7,8 @@
 // SD/MMC operator getters are not collected; command 800 (OpenStorageDeviceManager,
 // S2) is undocumented and left out (see README).
 //
+// Command 640 is left out: the run of 2026-12-21 never got a reply to it.
+//
 // Left out on purpose: GetAndClear* (they clear), Open*FileSystem, calibration
 // BIS partitions 27/28 (PRODINFO: secrets), any Write/SetSize/Flush.
 #include "dump.h"
@@ -102,7 +104,7 @@ void sec_fsp(void) {
 
     set_step("fsp-srv getters");
     static const struct { u32 cmd; const char* name; } nullary[] = {
-        {27, "IsExFatSupported"}, {631, "IsSdCardAccessible"}, {640, "IsSignedSystemPartitionOnSdCardValid"},
+        {27, "IsExFatSupported"}, {631, "IsSdCardAccessible"},
         {1005, "GetGlobalAccessLogMode"}, {1011, "GetProgramIndexForAccessLog"}, {1021, "GetFsVariant"},
     };
     for (unsigned i = 0; i < sizeof(nullary) / sizeof(nullary[0]); i++) {
