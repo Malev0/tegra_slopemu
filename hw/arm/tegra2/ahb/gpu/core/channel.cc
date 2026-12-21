@@ -433,12 +433,13 @@ void Channel::semaphore(uint32_t control)
     case kSemAcqGeq:
     case kSemAcqAnd: {
         uint32_t current = 0;
-        memory_.read32(va, current);
-        const bool ok = operation == kSemAcquire ? current == payload
-                        : operation == kSemAcqGeq ? int32_t(current - payload) >= 0
-                        : (current & payload) != 0;
+        const bool ok = wait([&] {
+            memory_.read32(va, current);
+            return operation == kSemAcquire ? current == payload
+                   : operation == kSemAcqGeq ? int32_t(current - payload) >= 0
+                   : (current & payload) != 0;
+        });
         if (!ok) {
-            /* TODO: stall the channel until the semaphore is released. */
             log_unimp("host: semaphore acquire at 0x%llx not satisfied (0x%x vs 0x%x)",
                       (unsigned long long)va, current, payload);
         }
@@ -500,19 +501,19 @@ void Channel::semaphore_ampere(uint32_t control)
     case 4: /* ACQ_AND */
     case 5: { /* ACQ_NOR */
         uint64_t current = 0;
-        memory_.read(va, &current, wide ? 8 : 4);
         const uint64_t mask = wide ? ~0ULL : 0xffffffffULL;
-        bool ok;
-        switch (operation) {
-        case 0: ok = current == payload; break;
-        case 2: ok = wide ? int64_t(current - payload) >= 0
-                          : int32_t(uint32_t(current) - uint32_t(payload)) >= 0; break;
-        case 3: ok = ((current - payload) & mask) < ((mask >> 1) + 1); break;
-        case 4: ok = (current & payload) != 0; break;
-        default: ok = ((current | payload) & mask) == 0; break;
-        }
+        const bool ok = wait([&] {
+            memory_.read(va, &current, wide ? 8 : 4);
+            switch (operation) {
+            case 0: return current == payload;
+            case 2: return wide ? int64_t(current - payload) >= 0
+                                : int32_t(uint32_t(current) - uint32_t(payload)) >= 0;
+            case 3: return ((current - payload) & mask) < ((mask >> 1) + 1);
+            case 4: return (current & payload) != 0;
+            default: return ((current | payload) & mask) == 0;
+            }
+        });
         if (!ok) {
-            /* TODO: stall the channel until the semaphore is released. */
             log_once("host: semaphore acquire op %u at 0x%llx not satisfied (0x%llx vs 0x%llx)",
                      operation, (unsigned long long)va, (unsigned long long)current,
                      (unsigned long long)payload);
@@ -523,6 +524,23 @@ void Channel::semaphore_ampere(uint32_t control)
         log_unimp("host: sem_execute operation %u", operation);
         break;
     }
+}
+
+/* Stall this channel until @ready holds. False if the host gave up. */
+bool Channel::wait(const std::function<bool()> &ready)
+{
+    if (ready()) {
+        return true;
+    }
+    const TegraGpuHost &host = core_.host();
+    if (!host.wait) {
+        return false;
+    }
+    /* What came before the acquire is visible to the others. */
+    flush_pending();
+    return host.wait(host.opaque, id_, [](void *arg) {
+        return (*static_cast<const std::function<bool()> *>(arg))();
+    }, const_cast<std::function<bool()> *>(&ready));
 }
 
 void Channel::flush_pending()

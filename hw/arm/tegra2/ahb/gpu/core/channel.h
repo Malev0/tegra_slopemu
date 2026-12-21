@@ -9,6 +9,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <unordered_map>
 #include <vector>
@@ -44,6 +45,7 @@ public:
     void syncpt_incr(uint32_t id);
     /* Execute draws the engines held back. */
     void flush_pending();
+    bool wait(const std::function<bool()> &ready);
     bool mem_write(uint64_t va, const void *buf, size_t len);
     /* A semaphore release: whatever was rendered becomes visible in memory first. */
     bool release_write(uint64_t va, const void *buf, size_t len);

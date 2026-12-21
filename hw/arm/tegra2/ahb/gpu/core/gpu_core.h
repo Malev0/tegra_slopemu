@@ -38,6 +38,12 @@ typedef struct TegraGpuHost {
     uint64_t (*write_seq)(void *opaque, uint64_t addr, uint64_t len);
     void (*syncpt_incr)(void *opaque, uint32_t id);
     void (*log)(void *opaque, const char *msg);
+    /*
+     * Optional. Channel @id waits on a semaphore: run other channels until
+     * @ready(@arg) holds, which is only called while no other channel runs.
+     * Returns false if the wait was given up. Without it, acquires pass.
+     */
+    bool (*wait)(void *opaque, uint32_t id, bool (*ready)(void *arg), void *arg);
 } TegraGpuHost;
 
 #define TEGRA_GPU_ARCH_GM20B 0

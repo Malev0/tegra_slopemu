@@ -337,11 +337,20 @@ struct T239GpuState {
     SysBusDevice parent_obj;
 
     TegraGpuCore *core;
-    QemuThread worker;
     QemuMutex queue_lock;
     QemuCond queue_cond;
     QemuCond idle_cond;         /* the queue is empty and the worker idle */
-    bool worker_busy;           /* a submission is running, under queue_lock */
+    /*
+     * One submission runs at a time, on any of the workers. A worker whose
+     * channel waits on a semaphore gives up its turn; another one, started
+     * on demand, then runs the other channels. All under queue_lock.
+     */
+    bool worker_busy;           /* a submission is running */
+    bool drain;                 /* waits return at once, to empty the queue */
+    unsigned idle_workers;
+    unsigned waiting_channels;
+    unsigned wait_logs;
+    DECLARE_BITMAP(ch_active, NUM_CHIDS); /* taken by a worker: running or waiting */
     QSIMPLEQ_HEAD(, T239GpuSubmit) queue;
     T239Runlist runlists[GSP_RL_DOMAINS][GSP_RL_IDS];
     uint64_t runlist_seq;
@@ -828,6 +837,19 @@ static bool gsp_syncpoint_address(T239GpuState *s, uint64_t pdb, uint64_t va,
            (*pa - T239_HOST1X_SHIM_BASE) % T239_HOST1X_SHIM_STRIDE == 0;
 }
 
+/* The oldest submission of a channel that no worker holds. Under queue_lock. */
+static T239GpuSubmit *gpu_next_submit(T239GpuState *s)
+{
+    T239GpuSubmit *submit;
+
+    QSIMPLEQ_FOREACH(submit, &s->queue, next) {
+        if (!test_bit(submit->desc.id, s->ch_active)) {
+            return submit;
+        }
+    }
+    return NULL;
+}
+
 static void gsp_syncpoint_tick(void *opaque)
 {
     T239GpuState *s = opaque;
@@ -840,7 +862,7 @@ static void gsp_syncpoint_tick(void *opaque)
     timer_mod(s->gsp_sync_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + SCALE_MS);
 
     qemu_mutex_lock(&s->queue_lock);
-    busy = s->worker_busy || !QSIMPLEQ_EMPTY(&s->queue);
+    busy = s->worker_busy || gpu_next_submit(s);
     qemu_mutex_unlock(&s->queue_lock);
     if (busy) {
         return;
@@ -898,6 +920,60 @@ static void t239_gpu_vm_state_changed(void *opaque, bool running, RunState state
     }
 }
 
+static void *t239_gpu_worker(void *opaque);
+
+static void gpu_start_worker(T239GpuState *s)
+{
+    QemuThread thread;
+
+    s->idle_workers++;          /* until it takes its first submission */
+    qemu_thread_create(&thread, "t239-gpu", t239_gpu_worker, s, QEMU_THREAD_DETACHED);
+}
+
+/* The core's wait callback, on the worker that runs channel @id. */
+static bool t239_host_wait(void *opaque, uint32_t id, bool (*ready)(void *), void *arg)
+{
+    T239GpuState *s = opaque;
+    /* Guest time, so that a paused VM does not expire waits. */
+    int64_t deadline = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 2 * NANOSECONDS_PER_SECOND;
+    bool ok = false;
+
+    qemu_mutex_lock(&s->queue_lock);
+    s->waiting_channels++;
+    for (;;) {
+        s->worker_busy = false;
+        qemu_cond_broadcast(&s->idle_cond);
+        if (gpu_next_submit(s)) {
+            if (!s->idle_workers) {
+                gpu_start_worker(s);
+            }
+            qemu_cond_broadcast(&s->queue_cond);
+        }
+        /* The guest's CPUs release semaphores too, which nothing signals. */
+        do {
+            qemu_cond_timedwait(&s->idle_cond, &s->queue_lock, 1);
+        } while (s->worker_busy);
+        s->worker_busy = true;
+        qemu_mutex_unlock(&s->queue_lock);
+
+        ok = ready(arg);
+        qemu_mutex_lock(&s->queue_lock);
+        if (ok || s->drain) {
+            break;
+        }
+        if (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) > deadline) {
+            if (s->wait_logs < MAX_MISS_LOGS) {
+                s->wait_logs++;
+                qemu_log_mask(LOG_UNIMP, "t239-gpu: ch%u waited 2 s for a semaphore\n", id);
+            }
+            break;
+        }
+    }
+    s->waiting_channels--;
+    qemu_mutex_unlock(&s->queue_lock);
+    return ok;
+}
+
 static void *t239_gpu_worker(void *opaque)
 {
     T239GpuState *s = opaque;
@@ -909,15 +985,16 @@ static void *t239_gpu_worker(void *opaque)
         uint32_t chid;
         uint32_t put_le;
 
-        while (QSIMPLEQ_EMPTY(&s->queue)) {
+        while (s->worker_busy || !(submit = gpu_next_submit(s))) {
             qemu_cond_wait(&s->queue_cond, &s->queue_lock);
         }
-        submit = QSIMPLEQ_FIRST(&s->queue);
-        QSIMPLEQ_REMOVE_HEAD(&s->queue, next);
+        QSIMPLEQ_REMOVE(&s->queue, submit, T239GpuSubmit, next);
+        chid = submit->desc.id;
+        set_bit(chid, s->ch_active);
+        s->idle_workers--;
         s->worker_busy = true;
         qemu_mutex_unlock(&s->queue_lock);
 
-        chid = submit->desc.id;
         tegra_gpu_core_submit(s->core, &submit->desc, submit->get, submit->put);
         /* USERD GP_GET is what nvgpu and NVN read back. */
         put_le = cpu_to_le32(submit->put);
@@ -927,9 +1004,11 @@ static void *t239_gpu_worker(void *opaque)
 
         qemu_mutex_lock(&s->queue_lock);
         s->worker_busy = false;
-        if (QSIMPLEQ_EMPTY(&s->queue)) {
-            qemu_cond_broadcast(&s->idle_cond);
-        }
+        s->idle_workers++;
+        clear_bit(chid, s->ch_active);
+        /* Waiting channels look again, and other workers may take over. */
+        qemu_cond_broadcast(&s->idle_cond);
+        qemu_cond_broadcast(&s->queue_cond);
     }
     return NULL;
 }
@@ -1296,6 +1375,7 @@ static void t239_gpu_realize(DeviceState *dev, Error **errp)
             .write_seq = t239_host_write_seq,
             .syncpt_incr = t239_host_syncpt_incr,
             .log = t239_host_log,
+            .wait = t239_host_wait,
         };
         const char *dump = getenv("T239_GPU_SHADER_DUMP");
 
@@ -1311,7 +1391,7 @@ static void t239_gpu_realize(DeviceState *dev, Error **errp)
         qemu_cond_init(&s->queue_cond);
         qemu_cond_init(&s->idle_cond);
         QSIMPLEQ_INIT(&s->queue);
-        qemu_thread_create(&s->worker, "t239-gpu", t239_gpu_worker, s, QEMU_THREAD_DETACHED);
+        gpu_start_worker(s);
         qemu_add_vm_change_state_handler(t239_gpu_vm_state_changed, s);
     }
     memory_region_init_io(&s->iomem, OBJECT(dev), &t239_gpu_ops, s, "t239-gpu", GPU_SIZE);
@@ -1339,16 +1419,19 @@ static int t239_gpu_pre_save(void *opaque)
 
     /* The VM is stopped, so no doorbell adds work: let the worker finish. */
     qemu_mutex_lock(&s->queue_lock);
-    if (!QSIMPLEQ_EMPTY(&s->queue) || s->worker_busy) {
+    if (!QSIMPLEQ_EMPTY(&s->queue) || s->worker_busy || s->waiting_channels) {
         /* The worker may need the BQL (MMIO accesses). */
         bool had_bql = bql_locked();
 
         if (had_bql) {
             bql_unlock();
         }
-        while (!QSIMPLEQ_EMPTY(&s->queue) || s->worker_busy) {
+        /* A stopped CPU releases nothing: waiting channels go on. */
+        s->drain = true;
+        while (!QSIMPLEQ_EMPTY(&s->queue) || s->worker_busy || s->waiting_channels) {
             qemu_cond_wait(&s->idle_cond, &s->queue_lock);
         }
+        s->drain = false;
         qemu_mutex_unlock(&s->queue_lock);
         if (had_bql) {
             bql_lock();
