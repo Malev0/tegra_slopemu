@@ -45,7 +45,11 @@
 #include "migration/vmstate.h"
 #include "hw/core/cpu.h"
 #include "target/arm/cpu.h"
+#include "hw/qdev-properties.h"
+#include "qemu/timer.h"
 #include "t239_host1x.h"
+#include "t239_host1x_channel.h"
+#include "../t239_smmu/t239_smmu.h"
 
 #define NUM_SYNCPTS           T239_HOST1X_NUM_SYNCPTS
 #define NUM_WORDS             (NUM_SYNCPTS / 32)
@@ -59,6 +63,23 @@
 #define SYNC_SYNCPT           0x8080
 #define SYNC_INT_THRESH       0x9088
 
+/* Channel n's registers are at n * 0x100, see t239_host1x_channel.c. */
+#define NUM_CHANNELS          64
+#define CH_DMASTART           0x00
+#define CH_DMAPUT             0x08
+#define CH_DMAGET             0x10
+#define CH_DMACTRL            0x20
+#define CH_DMACTRL_STOP       (1u << 0)
+#define CH_DMACTRL_GET_RST    (1u << 1)
+#define CH_DMACTRL_INIT_GET   (1u << 2)
+
+/*
+ * Each VM owns four consecutive-by-eight SMMU streams (host1x and engine
+ * contexts), all attached to the client's one address space. VM0 only
+ * attaches the second.
+ */
+#define VM_SMMU_DEVICE(vm)    ((vm) ? 27 + (vm) : 35)
+
 #define MAX_WRITE_LOGS        256
 
 OBJECT_DECLARE_SIMPLE_TYPE(T239Host1xSyncState, T239_HOST1X_SYNC)
@@ -71,6 +92,8 @@ typedef struct T239Host1xSyncVm {
     uint32_t int_enable[NUM_WORDS];
     uint32_t int_status[NUM_WORDS];
     unsigned write_logs;
+    AddressSpace dma_as;
+    T239Host1xChannel *ch;    /* This VM's part of the state's channels */
     qemu_irq irq[T239_HOST1X_IRQS_PER_VM];
 } T239Host1xSyncVm;
 
@@ -79,10 +102,13 @@ struct T239Host1xSyncState {
 
     MemoryRegion shim;        /* syncpoint shim: T239_HOST1X_SHIM_STRIDE per syncpoint */
     unsigned shim_logs;
+    DeviceState *smmu;
+    QEMUTimer *resume;        /* Continues restored channels once the VM runs */
 
     uint32_t syncpt[NUM_SYNCPTS];
     uint32_t legacy_thresh[NUM_SYNCPTS]; /* Shared thresholds in version 1. */
     T239Host1xSyncVm vm[T239_HOST1X_NUM_VMS];
+    T239Host1xChannel ch[T239_HOST1X_NUM_VMS * NUM_CHANNELS];
 };
 
 static bool syncpt_reached(T239Host1xSyncVm *vm, unsigned id)
@@ -107,6 +133,22 @@ static bool host1x_trace(void)
         on = getenv("T239_TRACE_HOST1X") != NULL;
     }
     return on;
+}
+
+static uint64_t channel_reg64(T239Host1xSyncVm *vm, unsigned ch, unsigned reg)
+{
+    const uint32_t *regs = &vm->regs[(ch * 0x100 + reg) / 4];
+
+    return (uint64_t)regs[1] << 32 | regs[0];
+}
+
+static void channel_kick(T239Host1xSyncVm *vm, unsigned n)
+{
+    T239Host1xChannel *ch = &vm->ch[n];
+
+    if (vm->s->smmu && !(vm->regs[(n * 0x100 + CH_DMACTRL) / 4] & CH_DMACTRL_STOP)) {
+        t239_host1x_channel_run(ch, channel_reg64(vm, n, CH_DMAPUT));
+    }
 }
 
 /* Latches pending syncpoints into each VM's status and updates the lines. */
@@ -137,8 +179,41 @@ static void host1x_update(T239Host1xSyncState *s)
         for (unsigned line = 0; line < T239_HOST1X_IRQS_PER_VM; line++) {
             qemu_set_irq(vm->irq[line], (levels >> line) & 1);
         }
+        for (unsigned c = 0; c < NUM_CHANNELS; c++) {
+            if (vm->ch[c].waiting) {
+                channel_kick(vm, c);
+            }
+        }
     }
 }
+
+static uint32_t channel_syncpt_read(void *opaque, unsigned id)
+{
+    T239Host1xSyncVm *vm = opaque;
+
+    return id < NUM_SYNCPTS ? vm->s->syncpt[id] : 0;
+}
+
+static void channel_syncpt_incr(void *opaque, unsigned id)
+{
+    T239Host1xSyncVm *vm = opaque;
+
+    if (id >= NUM_SYNCPTS) {
+        return;
+    }
+    vm->s->syncpt[id]++;
+    if (vm->s->shim_logs < MAX_WRITE_LOGS) {
+        vm->s->shim_logs++;
+        qemu_log_mask(LOG_UNIMP, "t239-host1x-vm%u: channel incr syncpt %u -> %u\n",
+                      vm->index, id, vm->s->syncpt[id]);
+    }
+    host1x_update(vm->s);
+}
+
+static const T239Host1xChannelOps channel_ops = {
+    .syncpt_read = channel_syncpt_read,
+    .syncpt_incr = channel_syncpt_incr,
+};
 
 static uint64_t host1x_vm_read(void *opaque, hwaddr off, unsigned size)
 {
@@ -156,6 +231,9 @@ static uint64_t host1x_vm_read(void *opaque, hwaddr off, unsigned size)
     }
     if (off >= SYNC_CPU_INCR && off < SYNC_CPU_INCR + 4 * NUM_WORDS) {
         return 0;
+    }
+    if (off < NUM_CHANNELS * 0x100 && (off & 0xf8) == CH_DMAGET) {
+        return vm->ch[off / 0x100].get >> ((off & 4) * 8);
     }
     return vm->regs[off / 4];
 }
@@ -211,6 +289,17 @@ static void host1x_vm_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
             vm->write_logs++;
             qemu_log_mask(LOG_UNIMP, "t239-host1x-vm%u: write 0x%04" HWADDR_PRIx " = 0x%08x\n",
                           vm->index, off, (uint32_t)v);
+        }
+        if (off < NUM_CHANNELS * 0x100) {
+            unsigned c = off / 0x100;
+
+            if ((off & 0xff) == CH_DMACTRL && (v & CH_DMACTRL_GET_RST)) {
+                memset(&vm->ch[c].get, 0, sizeof(vm->ch[c]) - offsetof(T239Host1xChannel, get));
+                vm->ch[c].get = channel_reg64(vm, c, (v & CH_DMACTRL_INIT_GET) ? CH_DMAPUT
+                                                                             : CH_DMASTART);
+            } else if ((off & 0xff) == CH_DMACTRL || (off & 0xff) == CH_DMAPUT) {
+                channel_kick(vm, c);
+            }
         }
         return;
     }
@@ -287,6 +376,11 @@ static void t239_host1x_sync_reset(DeviceState *dev)
         memset(s->vm[n].regs, 0, APERTURE_SIZE);
         memset(s->vm[n].int_enable, 0, sizeof(s->vm[n].int_enable));
         memset(s->vm[n].int_status, 0, sizeof(s->vm[n].int_status));
+        for (unsigned c = 0; c < NUM_CHANNELS; c++) {
+            T239Host1xChannel *ch = &s->vm[n].ch[c];
+
+            memset(&ch->get, 0, sizeof(*ch) - offsetof(T239Host1xChannel, get));
+        }
     }
     host1x_update(s);
 }
@@ -306,8 +400,28 @@ static int t239_host1x_sync_post_load(void *opaque, int version_id)
                    sizeof(s->legacy_thresh));
         }
     }
+    if (version_id < 3) {
+        /* Channels were not run: take any queued commands from the page PUT is in. */
+        for (unsigned n = 0; n < T239_HOST1X_NUM_VMS; n++) {
+            for (unsigned c = 0; c < NUM_CHANNELS; c++) {
+                s->vm[n].ch[c].get = channel_reg64(&s->vm[n], c, CH_DMAPUT) & ~0xfffull;
+            }
+        }
+        timer_mod(s->resume, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+    }
     host1x_update(s);
     return 0;
+}
+
+static void t239_host1x_resume(void *opaque)
+{
+    T239Host1xSyncState *s = opaque;
+
+    for (unsigned n = 0; n < T239_HOST1X_NUM_VMS; n++) {
+        for (unsigned c = 0; c < NUM_CHANNELS; c++) {
+            channel_kick(&s->vm[n], c);
+        }
+    }
 }
 
 static const VMStateDescription vmstate_t239_host1x_vm = {
@@ -324,7 +438,7 @@ static const VMStateDescription vmstate_t239_host1x_vm = {
 
 static const VMStateDescription vmstate_t239_host1x_sync = {
     .name = "t239-host1x-sync",
-    .version_id = 2,
+    .version_id = 3,
     .minimum_version_id = 1,
     .post_load = t239_host1x_sync_post_load,
     .fields = (const VMStateField[]) {
@@ -341,6 +455,8 @@ static const VMStateDescription vmstate_t239_host1x_sync = {
         },
         VMSTATE_STRUCT_ARRAY(vm, T239Host1xSyncState, T239_HOST1X_NUM_VMS, 1,
                              vmstate_t239_host1x_vm, T239Host1xSyncVm),
+        VMSTATE_STRUCT_ARRAY(ch, T239Host1xSyncState, T239_HOST1X_NUM_VMS * NUM_CHANNELS, 3,
+                             vmstate_t239_host1x_channel, T239Host1xChannel),
         VMSTATE_END_OF_LIST()
     },
 };
@@ -356,6 +472,18 @@ static void t239_host1x_sync_realize(DeviceState *dev, Error **errp)
         vm->s = s;
         vm->index = n;
         vm->regs = g_malloc0(APERTURE_SIZE);
+        if (s->smmu) {
+            address_space_init(&vm->dma_as, t239_smmu_dma_region(s->smmu, VM_SMMU_DEVICE(n)),
+                               "t239-host1x-dma");
+        }
+        vm->ch = &s->ch[n * NUM_CHANNELS];
+        for (unsigned c = 0; c < NUM_CHANNELS; c++) {
+            vm->ch[c].ops = &channel_ops;
+            vm->ch[c].opaque = vm;
+            vm->ch[c].as = &vm->dma_as;
+            vm->ch[c].vm = n;
+            vm->ch[c].index = c;
+        }
         snprintf(name, sizeof(name), "t239-host1x-vm%u", n);
         memory_region_init_io(&vm->iomem, OBJECT(dev), &host1x_vm_ops, vm, name, APERTURE_SIZE);
         sysbus_init_mmio(SYS_BUS_DEVICE(dev), &vm->iomem);
@@ -366,6 +494,7 @@ static void t239_host1x_sync_realize(DeviceState *dev, Error **errp)
     memory_region_init_io(&s->shim, OBJECT(dev), &host1x_shim_ops, s, "t239-syncpt-shim",
                           T239_HOST1X_SHIM_SIZE);
     sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->shim);
+    s->resume = timer_new_ns(QEMU_CLOCK_VIRTUAL, t239_host1x_resume, s);
 }
 
 /*
@@ -412,6 +541,11 @@ static void host1x_set_debug_dump(Object *obj, Visitor *v, const char *name,
     }
 }
 
+static Property t239_host1x_sync_props[] = {
+    DEFINE_PROP_LINK("smmu", T239Host1xSyncState, smmu, TYPE_DEVICE, DeviceState *),
+    DEFINE_PROP_END_OF_LIST(),
+};
+
 static void t239_host1x_sync_class_init(ObjectClass *klass, void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
@@ -422,6 +556,7 @@ static void t239_host1x_sync_class_init(ObjectClass *klass, void *data)
     object_class_property_add(klass, "debug-incr", "uint32", NULL,
                               host1x_set_debug_incr, NULL, NULL);
 
+    device_class_set_props(dc, t239_host1x_sync_props);
     dc->realize = t239_host1x_sync_realize;
     dc->reset = t239_host1x_sync_reset;
     dc->desc = "T239 host1x syncpoints (per-VM apertures)";

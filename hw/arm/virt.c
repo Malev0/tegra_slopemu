@@ -2433,6 +2433,7 @@ static void create_t239_misc(VirtMachineState *vms, DeviceState *smmu)
         DeviceState *sync = qdev_new(TYPE_T239_HOST1X_SYNC);
 
         object_property_add_child(OBJECT(vms), "host1x-sync", OBJECT(sync));
+        object_property_set_link(OBJECT(sync), "smmu", OBJECT(smmu), &error_fatal);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(sync), &error_fatal);
         for (i = 0; i < T239_HOST1X_NUM_VMS; i++) {
             sysbus_mmio_map(SYS_BUS_DEVICE(sync), i,

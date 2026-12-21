@@ -925,6 +925,18 @@ Use only trusted inputs because the emulator enables native semihosting.
   file with any snapshot that should be restorable later.
 - The missing selection cursor was SM80 BRX. The jump table's bound may be in
   an earlier block than the branch.
+- Opening an applet over HOME makes adraw ask vi2 (message 0x84) to capture
+  HOME's last frame. vi2 does this with a VIC blit on host1x channel 19 of
+  its VM aperture (registers at 0x1300, Linux host1x08 layout). The model
+  ignored channels, so adraw never finished the layer transition and the
+  Account applet aborted: adraw command 0x51 starts a transition and 0x53
+  polls its state, 1 pending and 2 done.
+- t239_host1x_channel.c now runs channel commands (gathers, syncpoint waits
+  and increments) and t239_vic.c does the blit. Each VM n owns SMMU streams
+  27+n, 35+n, 43+n and 51+n. `tools/test_host1x.py` checks both in a second.
+  The Add User pages now render and take input.
+- The VIC model covers slot 0 with RGBA8, BGRA8 and RGBX8. Blending, YUV and
+  more slots are missing and log when used.
 
 ## Next steps, in order
 
@@ -932,7 +944,7 @@ Use only trusted inputs because the emulator enables native semihosting.
    Joy-Con 2 rail (I2C exchange, then USB) can come later.
    [Nintendo first-time setup](https://en-americas-support.nintendo.com/app/answers/detail/a_id/68482/~/nintendo-switch%C2%A02-first-time-setup)
    [Connector patent summary](https://ninpatentswatch.com/2026/07/20/switch-2-magnetic-connector-communications-and-terminals-detailed/)
-2. Follow the first-time setup from the license agreement to the HOME menu and
+2. Follow the first-time setup from Add User to the HOME menu and
    fix what blocks it. Translate the remaining compute programs (LDGSTS
    0xfae, HMMA 0x23c) if a visible feature needs them.
 3. Verify GPU acquire timing while HOME reuses buffers. The GPU currently
