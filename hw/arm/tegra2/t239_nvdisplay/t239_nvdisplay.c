@@ -26,6 +26,7 @@
 #include "exec/address-spaces.h"
 #include "sysemu/dma.h"
 #include "ui/console.h"
+#include "ui/pixel_ops.h"
 #include "tegra_block_linear.h"
 #include "t239_nvdisplay.h"
 #include "../t239_smmu/t239_smmu.h"
@@ -364,6 +365,7 @@ struct T239NvDisplayState {
 #define NVC67E_SET_SIZE_OUT             0x02a4
 #define NVC67E_FORMAT_A8R8G8B8          0xcf
 #define NVC67E_FORMAT_X8R8G8B8          0xe6
+#define NVC67E_FORMAT_R5G6B5            0xe8
 #define NVC67E_FORMAT_A8B8G8R8          0xd5
 #define NVC67E_FORMAT_X8B8G8R8          0xf9
 #define NV_DMA_KIND_BLOCKLINEAR         (1u << 20)
@@ -1104,9 +1106,10 @@ static void window_present(T239NvDisplayState *s, NvDisplayWindow *w,
     }
 }
 
-static void window_update(T239NvDisplayState *s, NvDisplayWindow *w,
-                          const NvDisplayImage *image, AddressSpace *as,
-                          bool interlocked, bool refresh)
+/* Fetch the image of a window into its pixel buffer. Returns false, with the
+ * last complete frame still in place, if it cannot be read or displayed. */
+static bool window_fetch(T239NvDisplayState *s, NvDisplayWindow *w,
+                         const NvDisplayImage *image, AddressSpace *as)
 {
     uint32_t width = image->size & 0xffff;
     uint32_t height = image->size >> 16;
@@ -1117,6 +1120,7 @@ static void window_update(T239NvDisplayState *s, NvDisplayWindow *w,
     unsigned channel = w - s->windows + 1;
     uint64_t base, limit;
     uint32_t flags;
+    unsigned bpp = sizeof(uint32_t);
     size_t row_bytes;
     bool swap_rb;
     bool opaque;
@@ -1124,6 +1128,103 @@ static void window_update(T239NvDisplayState *s, NvDisplayWindow *w,
     bool from_right = image->scan_direction & SCAN_FROM_RIGHT;
     bool from_bottom = image->scan_direction & SCAN_FROM_BOTTOM;
     size_t pixels;
+
+    switch (image->format) {
+    case NVC67E_FORMAT_A8R8G8B8:
+    case NVC67E_FORMAT_X8R8G8B8:
+        swap_rb = false;
+        break;
+    case NVC67E_FORMAT_A8B8G8R8:
+    case NVC67E_FORMAT_X8B8G8R8:
+        swap_rb = true;
+        break;
+    case NVC67E_FORMAT_R5G6B5:
+        swap_rb = false;
+        bpp = sizeof(uint16_t);
+        break;
+    default:
+        qemu_log_mask(LOG_UNIMP, "t239-nvdisplay: window %u format 0x%x"
+                      " unimplemented\n", channel - 1, image->format);
+        return false;
+    }
+
+    if (width > NVDISP_MAX_DIMENSION || height > NVDISP_MAX_DIMENSION ||
+        src_x >= width || src_y >= height) {
+        return false;
+    }
+
+    src_w = image->input_size ? image->input_size & 0xffff : width - src_x;
+    src_h = image->input_size ? image->input_size >> 16 : height - src_y;
+    dst_w = image->output_size ? image->output_size & 0xffff :
+            columns ? src_h : src_w;
+    dst_h = image->output_size ? image->output_size >> 16 :
+            columns ? src_w : src_h;
+    if (!src_w || !src_h || src_w > width - src_x || src_h > height - src_y ||
+        !dst_w || !dst_h || dst_w > NVDISP_MAX_DIMENSION ||
+        dst_h > NVDISP_MAX_DIMENSION) {
+        return false;
+    }
+
+    opaque = image->format == NVC67E_FORMAT_X8R8G8B8 ||
+             image->format == NVC67E_FORMAT_X8B8G8R8 ||
+             image->format == NVC67E_FORMAT_R5G6B5;
+    row_bytes = width * bpp;
+    /* Use the same stream that fetched the pushbuffer. Leave the last
+     * complete frame visible if any DMA read fails. */
+    if (!resolve_ctxdma(s, as, image->handle, channel, &base, &limit, &flags) ||
+        offset > limit - base ||
+        !read_window(s, image, as, base + offset, limit - base - offset + 1,
+                     height, row_bytes, flags & NV_DMA_KIND_BLOCKLINEAR)) {
+        return false;
+    }
+
+    pixels = (size_t)dst_w * dst_h;
+    if (pixels > w->pixel_capacity) {
+        w->pixels = g_renew(uint32_t, w->pixels, pixels);
+        w->pixel_capacity = pixels;
+    }
+    /* Nearest-neighbor sampling until the NVDisplay filter is modelled. */
+    for (uint32_t y = 0; y < dst_h; y++) {
+        uint32_t line = y * (columns ? src_w : src_h) / dst_h;
+        uint32_t *dst = w->pixels + y * dst_w;
+
+        for (uint32_t x = 0; x < dst_w; x++) {
+            uint32_t sample = x * (columns ? src_h : src_w) / dst_w;
+            uint32_t sx = columns ? line : sample;
+            uint32_t sy = columns ? sample : line;
+            uint32_t pixel;
+
+            sx = src_x + (from_right ? src_w - 1 - sx : sx);
+            sy = src_y + (from_bottom ? src_h - 1 - sy : sy);
+            if (bpp == sizeof(uint16_t)) {
+                pixel = lduw_le_p(s->scanout_buffer + sy * row_bytes +
+                                  sx * bpp);
+                pixel = rgb_to_pixel32(extract32(pixel, 11, 5) * 255 / 31,
+                                       extract32(pixel, 5, 6) * 255 / 63,
+                                       extract32(pixel, 0, 5) * 255 / 31);
+            } else {
+                pixel = ldl_le_p(s->scanout_buffer + sy * row_bytes +
+                                 sx * bpp);
+            }
+            if (swap_rb) {
+                pixel = ((pixel & 0xff) << 16) | (pixel & 0xff00ff00) |
+                        ((pixel >> 16) & 0xff);
+            }
+            dst[x] = opaque ? pixel | 0xff000000 : pixel;
+        }
+    }
+    w->width = dst_w;
+    w->height = dst_h;
+    return true;
+}
+
+static void window_update(T239NvDisplayState *s, NvDisplayWindow *w,
+                          const NvDisplayImage *image, AddressSpace *as,
+                          bool interlocked, bool refresh)
+{
+    uint32_t width = image->size & 0xffff;
+    uint32_t height = image->size >> 16;
+    unsigned channel = w - s->windows + 1;
 
     if (nvdisp_trace_windows() && !refresh) {
         uint64_t *last = s->update_key;
@@ -1147,84 +1248,15 @@ static void window_update(T239NvDisplayState *s, NvDisplayWindow *w,
         return;
     }
 
-    switch (image->format) {
-    case NVC67E_FORMAT_A8R8G8B8:
-    case NVC67E_FORMAT_X8R8G8B8:
-        swap_rb = false;
-        break;
-    case NVC67E_FORMAT_A8B8G8R8:
-    case NVC67E_FORMAT_X8B8G8R8:
-        swap_rb = true;
-        break;
-    default:
-        return;
+    if (window_fetch(s, w, image, as) && !refresh) {
+        w->shown = *image;
+        w->shown_as = as;
     }
-
-    if (width > NVDISP_MAX_DIMENSION || height > NVDISP_MAX_DIMENSION ||
-        src_x >= width || src_y >= height) {
-        return;
+    /* The hardware latches and releases every update, displayable or not: the
+     * driver counts the releases, so a missing one stalls all later frames. */
+    if (!refresh) {
+        window_present(s, w, image, as, interlocked);
     }
-
-    src_w = image->input_size ? image->input_size & 0xffff : width - src_x;
-    src_h = image->input_size ? image->input_size >> 16 : height - src_y;
-    dst_w = image->output_size ? image->output_size & 0xffff :
-            columns ? src_h : src_w;
-    dst_h = image->output_size ? image->output_size >> 16 :
-            columns ? src_w : src_h;
-    if (!src_w || !src_h || src_w > width - src_x || src_h > height - src_y ||
-        !dst_w || !dst_h || dst_w > NVDISP_MAX_DIMENSION ||
-        dst_h > NVDISP_MAX_DIMENSION) {
-        return;
-    }
-
-    opaque = image->format == NVC67E_FORMAT_X8R8G8B8 ||
-             image->format == NVC67E_FORMAT_X8B8G8R8;
-    row_bytes = width * sizeof(uint32_t);
-    /* Use the same stream that fetched the pushbuffer. Leave the last
-     * complete frame visible if any DMA read fails. */
-    if (!resolve_ctxdma(s, as, image->handle, channel, &base, &limit, &flags) ||
-        offset > limit - base ||
-        !read_window(s, image, as, base + offset, limit - base - offset + 1,
-                     height, row_bytes, flags & NV_DMA_KIND_BLOCKLINEAR)) {
-        return;
-    }
-
-    pixels = (size_t)dst_w * dst_h;
-    if (pixels > w->pixel_capacity) {
-        w->pixels = g_renew(uint32_t, w->pixels, pixels);
-        w->pixel_capacity = pixels;
-    }
-    /* Nearest-neighbor sampling until the NVDisplay filter is modelled. */
-    for (uint32_t y = 0; y < dst_h; y++) {
-        uint32_t line = y * (columns ? src_w : src_h) / dst_h;
-        uint32_t *dst = w->pixels + y * dst_w;
-
-        for (uint32_t x = 0; x < dst_w; x++) {
-            uint32_t sample = x * (columns ? src_h : src_w) / dst_w;
-            uint32_t sx = columns ? line : sample;
-            uint32_t sy = columns ? sample : line;
-            uint32_t pixel;
-
-            sx = src_x + (from_right ? src_w - 1 - sx : sx);
-            sy = src_y + (from_bottom ? src_h - 1 - sy : sy);
-            pixel = ldl_le_p(s->scanout_buffer + sy * row_bytes +
-                             sx * sizeof(uint32_t));
-
-            if (swap_rb) {
-                pixel = ((pixel & 0xff) << 16) | (pixel & 0xff00ff00) |
-                        ((pixel >> 16) & 0xff);
-            }
-            dst[x] = opaque ? pixel | 0xff000000 : pixel;
-        }
-    }
-    w->width = dst_w;
-    w->height = dst_h;
-    if (refresh) {
-        return;
-    }
-    w->shown = *image;
-    w->shown_as = as;
-    window_present(s, w, image, as, interlocked);
 }
 
 /* Scanout reads the surface every frame; pick up what was rendered into the
@@ -1255,7 +1287,7 @@ static void window_method(T239NvDisplayState *s, NvDisplayWindow *w,
     if (nvdisp_trace_winmeth()) {
         static unsigned n;
 
-        if (n < 3000) {
+        if (n < 200000) {
             n++;
             qemu_log("t239-nvdisplay: win %u method 0x%04x = 0x%08x\n",
                      (unsigned)(w - s->windows), method, data);
@@ -1339,6 +1371,10 @@ static void window_method(T239NvDisplayState *s, NvDisplayWindow *w,
 static void immediate_method(T239NvDisplayState *s, NvDisplayWindow *w,
                              uint32_t method, uint32_t data)
 {
+    if (nvdisp_trace_winmeth()) {
+        qemu_log("t239-nvdisplay: winim %u method 0x%04x = 0x%08x\n",
+                 (unsigned)(w - s->windows), method, data);
+    }
     switch (method) {
     case NVC67B_SET_POINT_OUT:
         w->pending_position = data;

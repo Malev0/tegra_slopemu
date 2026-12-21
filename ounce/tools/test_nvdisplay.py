@@ -224,11 +224,11 @@ def run_display_test(repo, qemu, out):
                 submit("core", (0x1080, 0), (0x200, 0))
                 check("nvdisplay-multi-reassign", frame(27, 21, True))
 
-                # Keep the previously latched frame while the next DMA fails.
+                # A failing DMA keeps the last frame, but the update still begins.
                 pte(leaf, (image + 0x1000) >> 12, 0)
                 put(phys + notify + 0x20, bytes(4))
                 submit("overlay", (0x200, 0))
-                assert get(phys + notify + 0x20, 4) == bytes(4)
+                assert struct.unpack("<I", get(phys + notify + 0x20, 4))[0] >> 30 == 1
                 check("nvdisplay-multi-dma-fault", frame(27, 21, True))
                 submit("overlay", (0x240, 0), (0x200, 0))
                 check("nvdisplay-multi-disable", frame())
@@ -331,6 +331,14 @@ def run_display_test(repo, qemu, out):
                 assert get(phys + notify + 0x80, 8) == bytes(8)
                 submit("position", (0x200, 3))
                 assert get(phys + notify + 0x80, 8) == struct.pack("<Q", 0x0123456789abcdef)
+
+                # An update that cannot be displayed (format 0x35, then an unknown
+                # surface) still latches and releases: the driver counts releases.
+                submit("overlay", (0x22c, 0x35), (0x214, 1), (0x23c, 0), (0x200, 1))
+                assert get(phys + notify + 0x80, 8) == struct.pack("<Q", 1)
+                submit("overlay", (0x22c, 0xcf), (0x240, 0x7777), (0x214, 2), (0x200, 1))
+                assert get(phys + notify + 0x80, 8) == struct.pack("<Q", 2)
+                submit("overlay", (0x240, overlay_handle))
 
                 # This context DMA is 256 bytes long. Slot 16 must leave it untouched.
                 put(phys + notify + 0x100, bytes(8))
