@@ -89,6 +89,7 @@
 #include "qemu/queue.h"
 #include "qemu/timer.h"
 #include "write_tracker.h"
+#include "sysemu/runstate.h"
 #include "../ahb/gpu/core/gpu_core.h"
 #include "t239_gpu.h"
 #include "../t239_host1x/t239_host1x.h"
@@ -889,6 +890,14 @@ static void gsp_set_syncpoints(T239GpuState *s, const uint8_t *cmd)
     timer_mod(s->gsp_sync_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + SCALE_MS);
 }
 
+/* A paused VM is inspected (gdb, memory dumps): show what the GPU rendered. */
+static void t239_gpu_vm_state_changed(void *opaque, bool running, RunState state)
+{
+    if (!running) {
+        tegra_gpu_flush_all();
+    }
+}
+
 static void *t239_gpu_worker(void *opaque)
 {
     T239GpuState *s = opaque;
@@ -1303,6 +1312,7 @@ static void t239_gpu_realize(DeviceState *dev, Error **errp)
         qemu_cond_init(&s->idle_cond);
         QSIMPLEQ_INIT(&s->queue);
         qemu_thread_create(&s->worker, "t239-gpu", t239_gpu_worker, s, QEMU_THREAD_DETACHED);
+        qemu_add_vm_change_state_handler(t239_gpu_vm_state_changed, s);
     }
     memory_region_init_io(&s->iomem, OBJECT(dev), &t239_gpu_ops, s, "t239-gpu", GPU_SIZE);
     sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem);

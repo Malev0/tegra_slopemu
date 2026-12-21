@@ -42,6 +42,7 @@
 #include "iomap.h"
 #include "tegra_trace.h"
 #include "write_tracker.h"
+#include "sysemu/runstate.h"
 
 #include "../../axi/mc/mc.h"
 #include "core/gpu_core.h"
@@ -189,6 +190,14 @@ static void tegra_gpu_host_syncpt_incr(void *opaque, uint32_t id)
         bql_lock();
         host1x_incr_syncpt(id);
         bql_unlock();
+    }
+}
+
+/* A paused VM is inspected (gdb, memory dumps): show what the GPU rendered. */
+static void tegra_gpu_vm_state_changed(void *opaque, bool running, RunState state)
+{
+    if (!running) {
+        tegra_gpu_flush_all();
     }
 }
 
@@ -457,6 +466,7 @@ static void tegra_gpu_priv_realize(DeviceState *dev, Error **errp)
     }
     tegra_gpu_core_set_shader_dump_dir(s->core, s->shader_dump_dir);
     tegra_gpu_core_set_trace(s->core, s->trace_methods);
+    qemu_add_vm_change_state_handler(tegra_gpu_vm_state_changed, s);
 
     if (s->async) {
         qemu_mutex_init(&s->queue_lock);

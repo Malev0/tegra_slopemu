@@ -30,6 +30,7 @@
 #include "registers/vertical_filtering.h"
 #include "window.h"
 #include "write_tracker.h"
+#include "gpu_flush.h"
 
 #include "host1x_priv.h"
 #include "../../../../axi/mc/mc.h"
@@ -329,6 +330,8 @@ bool refresh_window(display_window *win)
     uint32_t src_w = scan_column ? height : width;
     uint32_t src_h = scan_column ? width : height;
     WindowSource src = window_source(win, src_w, src_h, bpp);
+    /* The GPU writes its render targets back lazily; this sees writes by seq. */
+    tegra_gpu_flush_all();
     uint64_t seq = tegra_write_seq(win->dma_as, src.addr + src.begin, src.size);
 
     if (win->fetched && seq <= win->write_seq &&

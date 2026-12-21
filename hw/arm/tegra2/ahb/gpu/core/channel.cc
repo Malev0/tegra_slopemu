@@ -550,7 +550,7 @@ bool Channel::mem_write(uint64_t va, const void *buf, size_t len)
 bool Channel::release_write(uint64_t va, const void *buf, size_t len)
 {
     flush_pending();
-    core_.targets().flush();
+    core_.targets().flush_visible();
     return mem_write(va, buf, len);
 }
 

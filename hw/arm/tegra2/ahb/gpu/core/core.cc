@@ -14,14 +14,26 @@
 #include "metal/renderer.h"
 #endif
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <vector>
 
 /* From glib, which the QEMU binary links; the core includes no QEMU headers. */
 extern "C" void *g_malloc(size_t n_bytes);
 
 namespace tegra_gpu {
+
+namespace {
+
+/* Cores that exist, for tegra_gpu_flush_all() from other devices' threads. */
+std::mutex g_cores_mutex;
+std::vector<Core *> g_cores;
+
+} // namespace
 
 void Core::submit(const TegraGpuChannelDesc &desc, uint32_t get, uint32_t put)
 {
@@ -38,11 +50,12 @@ void Core::submit(const TegraGpuChannelDesc &desc, uint32_t get, uint32_t put)
         channel->memory().set_observer(&targets_);
     }
     channel->submit(desc.gpfifo_base, desc.gpfifo_entries, get, put);
-    targets_.flush();
+    targets_.flush_visible();
+    print_stats();
     if (renderer_) {
 #ifdef TEGRA_GPU_HAVE_GL
         if (gl_) {
-            gl_->run([this] {
+            gl_sync([this] {
                 renderer_->flush();
                 if (renderer_->capturing()) {
                     renderer_->end_capture();
@@ -55,13 +68,33 @@ void Core::submit(const TegraGpuChannelDesc &desc, uint32_t get, uint32_t put)
     }
 }
 
+void Core::print_stats()
+{
+    if (!stats_enabled_) {
+        return;
+    }
+    const uint64_t now = timestamp();
+    if (now - stats_last_ns_ < 1000000000ull) {
+        return;
+    }
+    const uint64_t cur[5] = { stats_.draws, stats_.flushes, stats_.bytes_read_back,
+                              stats_.bytes_uploaded, stats_.gl_waits };
+    log("gpu: stats/s: draws %llu flushes %llu read back %llu KiB uploaded %llu KiB gl waits %llu",
+        (unsigned long long)(cur[0] - stats_prev_[0]), (unsigned long long)(cur[1] - stats_prev_[1]),
+        (unsigned long long)((cur[2] - stats_prev_[2]) >> 10),
+        (unsigned long long)((cur[3] - stats_prev_[3]) >> 10),
+        (unsigned long long)(cur[4] - stats_prev_[4]));
+    std::copy(cur, cur + 5, stats_prev_);
+    stats_last_ns_ = now;
+}
+
 namespace {
 constexpr uint32_t kSnapshotVersion = 1;
 }
 
 void Core::save(SnapWriter &w) const
 {
-    /* Draws and render targets are written to memory at the end of a submission. */
+    /* Render targets were written to memory by the caller, see tegra_gpu_core_save(). */
     w.u32(kSnapshotVersion);
     w.u64(channels_.size());
     for (const auto &[id, channel] : channels_) {
@@ -109,6 +142,8 @@ bool Core::load(SnapReader &r)
 
 bool Core::init_gl(const std::string &drm_device)
 {
+    const char *stats = std::getenv("T239_GPU_STATS");
+    stats_enabled_ = stats && *stats && *stats != '0';
 #ifdef TEGRA_GPU_HAVE_METAL
     (void)drm_device;
     std::string metal_error;
@@ -127,7 +162,7 @@ bool Core::init_gl(const std::string &drm_device)
         return false;
     }
     log("gpu: renderer %s", gl_->description().c_str());
-    gl_->run([this] { renderer_ = gl::make_renderer(*this); });
+    gl_sync([this] { renderer_ = gl::make_renderer(*this); });
     uses_msl_ = false;
     return true;
 #else
@@ -141,9 +176,10 @@ bool Core::init_gl(const std::string &drm_device)
 
 Core::~Core()
 {
+    targets_.flush();
 #ifdef TEGRA_GPU_HAVE_GL
     if (gl_) {
-        gl_->run([this] { renderer_.reset(); });
+        gl_sync([this] { renderer_.reset(); });
     }
 #endif
     renderer_.reset();
@@ -154,10 +190,11 @@ bool Core::draw(DrawInput &input)
     if (!renderer_) {
         return false;
     }
+    stats_.draws++;
 #ifdef TEGRA_GPU_HAVE_GL
     if (gl_) {
         bool drawn = false;
-        gl_->run([&] { drawn = renderer_->draw(input); });
+        gl_sync([&] { drawn = renderer_->draw(input); });
         return drawn;
     }
 #endif
@@ -172,7 +209,7 @@ bool Core::dispatch(ComputeInput &input)
 #ifdef TEGRA_GPU_HAVE_GL
     if (gl_) {
         bool ran = false;
-        gl_->run([&] { ran = renderer_->dispatch(input); });
+        gl_sync([&] { ran = renderer_->dispatch(input); });
         return ran;
     }
 #endif
@@ -186,9 +223,12 @@ void Core::upload_target(uint64_t id, uint32_t format, const Surface &surface,
     if (!renderer_) {
         return;
     }
+    if (raw) {
+        stats_.bytes_uploaded += raw->size();
+    }
 #ifdef TEGRA_GPU_HAVE_GL
     if (gl_) {
-        gl_->run([&] { renderer_->upload_target(id, format, surface, raw); });
+        gl_sync([&] { renderer_->upload_target(id, format, surface, raw); });
         return;
     }
 #endif
@@ -203,11 +243,14 @@ bool Core::read_target(uint64_t id, const Surface &surface, std::vector<uint8_t>
 #ifdef TEGRA_GPU_HAVE_GL
     if (gl_) {
         bool ok = false;
-        gl_->run([&] { ok = renderer_->read_target(id, surface, raw); });
+        gl_sync([&] { ok = renderer_->read_target(id, surface, raw); });
+        stats_.bytes_read_back += ok ? raw.size() : 0;
         return ok;
     }
 #endif
-    return renderer_->read_target(id, surface, raw);
+    const bool ok = renderer_->read_target(id, surface, raw);
+    stats_.bytes_read_back += ok ? raw.size() : 0;
+    return ok;
 }
 
 void Core::clear_target(uint64_t id, const TargetClear &clear)
@@ -217,7 +260,7 @@ void Core::clear_target(uint64_t id, const TargetClear &clear)
     }
 #ifdef TEGRA_GPU_HAVE_GL
     if (gl_) {
-        gl_->run([&] { renderer_->clear_target(id, clear); });
+        gl_sync([&] { renderer_->clear_target(id, clear); });
         return;
     }
 #endif
@@ -232,7 +275,7 @@ bool Core::clear_depth_target(const DepthClear &clear)
 #ifdef TEGRA_GPU_HAVE_GL
     if (gl_) {
         bool ok = false;
-        gl_->run([&] { ok = renderer_->clear_depth_target(clear); });
+        gl_sync([&] { ok = renderer_->clear_depth_target(clear); });
         return ok;
     }
 #endif
@@ -246,7 +289,7 @@ void Core::drop_target(uint64_t id)
     }
 #ifdef TEGRA_GPU_HAVE_GL
     if (gl_) {
-        gl_->run([&] { renderer_->drop_target(id); });
+        gl_sync([&] { renderer_->drop_target(id); });
         return;
     }
 #endif
@@ -298,12 +341,32 @@ extern "C" {
 
 TegraGpuCore *tegra_gpu_core_new(const TegraGpuHost *host)
 {
-    return new TegraGpuCore{ Core(*host) };
+    auto *c = new TegraGpuCore{ Core(*host) };
+    std::lock_guard lock(tegra_gpu::g_cores_mutex);
+    tegra_gpu::g_cores.push_back(&c->core);
+    return c;
 }
 
 void tegra_gpu_core_free(TegraGpuCore *core)
 {
+    {
+        std::lock_guard lock(tegra_gpu::g_cores_mutex);
+        std::erase(tegra_gpu::g_cores, &core->core);
+    }
     delete core;
+}
+
+void tegra_gpu_flush_all(void)
+{
+    /* The core is not freed while this runs: devices live as long as the machine. */
+    std::vector<Core *> cores;
+    {
+        std::lock_guard lock(tegra_gpu::g_cores_mutex);
+        cores = tegra_gpu::g_cores;
+    }
+    for (Core *c : cores) {
+        c->targets().flush();
+    }
 }
 
 bool tegra_gpu_core_init_gl(TegraGpuCore *core, const char *drm_device)
@@ -344,6 +407,8 @@ void tegra_gpu_core_submit(TegraGpuCore *core, const TegraGpuChannelDesc *desc,
 size_t tegra_gpu_core_save(TegraGpuCore *core, uint8_t **out)
 {
     tegra_gpu::SnapWriter w;
+    /* Lazily written render targets are not part of the saved state. */
+    core->core.targets().flush();
     core->core.save(w);
     const size_t len = w.data().size();
     uint8_t *buf = static_cast<uint8_t *>(g_malloc(len));

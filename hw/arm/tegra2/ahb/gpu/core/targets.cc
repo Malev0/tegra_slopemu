@@ -9,7 +9,15 @@
 
 #include "core.h"
 
+#include <cstdlib>
+
 namespace tegra_gpu {
+
+RenderTargetCache::RenderTargetCache(Core &core) : core_(core)
+{
+    const char *e = std::getenv("T239_GPU_EAGER_WB");
+    eager_ = e && *e && *e != '0';
+}
 
 namespace {
 
@@ -21,6 +29,7 @@ constexpr uint64_t kMaxTargetBytes = 512ull << 20;
 uint64_t RenderTargetCache::acquire(GpuMemory &memory, const Surface &surface, uint32_t format,
                                     bool overwrite)
 {
+    std::lock_guard lock(mutex_);
     if (!core_.supports_target(format)) {
         return 0;
     }
@@ -86,9 +95,13 @@ bool RenderTargetCache::sync(Entry &e, bool overwrite)
 
 void RenderTargetCache::mark_dirty(uint64_t id)
 {
+    std::lock_guard lock(mutex_);
     for (Entry &e : entries_) {
         if (e.id == id) {
-            e.dirty = true;
+            if (!e.dirty) {
+                e.dirty = true;
+                dirty_count_++;
+            }
             return;
         }
     }
@@ -100,21 +113,27 @@ void RenderTargetCache::write_back(Entry &e)
         return;
     }
     e.dirty = false;
+    dirty_count_--;
+    core_.stats().flushes++;
     SurfaceWindow window;
     const Surface &s = e.surface;
-    busy_ = true;
-    const bool ok = window.load(*e.memory, s, s.width * s.bytes_per_pixel, 0, s.height,
+    /*
+     * Our own view: this may run on a thread other than the one that uses
+     * e.memory (its translation cache is not shared), and without observer
+     * it does not recurse into on_access.
+     */
+    GpuMemory memory = e.memory->clone();
+    const bool ok = window.load(memory, s, s.width * s.bytes_per_pixel, 0, s.height,
                                 !s.covers_all_bytes()) &&
                     core_.read_target(e.id, s, window.raw());
     if (ok) {
-        window.store(*e.memory);
+        window.store(memory);
         /* Our own write: memory now matches. */
-        e.memory->write_seq(e.begin, e.end - e.begin, e.seq);
+        memory.write_seq(e.begin, e.end - e.begin, e.seq);
     } else {
         core_.log_once("gpu: cannot write render target at 0x%llx",
                        (unsigned long long)s.address);
     }
-    busy_ = false;
 }
 
 void RenderTargetCache::drop(size_t index)
@@ -144,13 +163,32 @@ void RenderTargetCache::evict()
 
 void RenderTargetCache::flush()
 {
+    if (!dirty_count_.load(std::memory_order_relaxed)) {
+        return;
+    }
+    std::lock_guard lock(mutex_);
     for (Entry &e : entries_) {
         write_back(e);
     }
 }
 
+void RenderTargetCache::flush_visible()
+{
+    if (!dirty_count_.load(std::memory_order_relaxed)) {
+        return;
+    }
+    std::lock_guard lock(mutex_);
+    for (Entry &e : entries_) {
+        if (eager_ || e.surface.pitch_linear) {
+            write_back(e);
+        }
+    }
+}
+
 void RenderTargetCache::reset()
 {
+    std::lock_guard lock(mutex_);
+    dirty_count_ = 0;
     for (Entry &e : entries_) {
         core_.drop_target(e.id);
     }
@@ -159,6 +197,7 @@ void RenderTargetCache::reset()
 
 void RenderTargetCache::forget(GpuMemory &memory)
 {
+    std::lock_guard lock(mutex_);
     for (size_t i = entries_.size(); i-- > 0;) {
         if (entries_[i].memory == &memory) {
             drop(i);
@@ -168,6 +207,11 @@ void RenderTargetCache::forget(GpuMemory &memory)
 
 void RenderTargetCache::on_access(GpuMemory &memory, uint64_t va, size_t len, bool)
 {
+    /* Only dirty targets need anything; the count is only raised by this thread. */
+    if (!dirty_count_.load(std::memory_order_relaxed)) {
+        return;
+    }
+    std::lock_guard lock(mutex_);
     if (busy_) {
         return;
     }

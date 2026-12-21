@@ -37,6 +37,11 @@ public:
     bool big_page_64k() const { return big_page_64k_; }
 
     void set_observer(MemoryObserver *observer) { observer_ = observer; }
+    /*
+     * A view of the same address space with its own translation cache and
+     * no observer, for use from another thread than this one's.
+     */
+    GpuMemory clone() const { return GpuMemory(host_, pdb_, big_page_64k_, arch_); }
 
     bool read(uint64_t va, void *buf, size_t len);
     /* Like read(), but zero-fills unmapped pages and returns bytes read from mapped pages. */

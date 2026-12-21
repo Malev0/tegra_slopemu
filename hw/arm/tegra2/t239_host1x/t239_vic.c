@@ -33,6 +33,7 @@
 #include "sysemu/dma.h"
 #include "tegra_block_linear.h"
 #include "t239_vic.h"
+#include "gpu_flush.h"
 
 #define VIC_EXECUTE           0x300
 #define VIC_CONFIG_OFFSET     0x708
@@ -128,6 +129,8 @@ static void vic_execute(T239VicState *s, AddressSpace *as)
     uint32_t left, right, top, bottom, dst_w, dst_h;
     uint64_t src_x, src_y, step_x, step_y;
 
+    /* The GPU writes its render targets back lazily. */
+    tegra_gpu_flush_all();
     if (dma_memory_read(as, config, cfg, sizeof(cfg), attrs) != MEMTX_OK) {
         qemu_log_mask(LOG_GUEST_ERROR, "t239-vic: cannot read config 0x%" PRIx64 "\n", config);
         return;

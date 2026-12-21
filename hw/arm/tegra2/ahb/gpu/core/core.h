@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdarg>
 #include <cstdint>
 #include <memory>
@@ -26,6 +27,15 @@
 #endif
 
 namespace tegra_gpu {
+
+/* Cheap counters, printed once per second when T239_GPU_STATS=1. */
+struct Stats {
+    std::atomic<uint64_t> draws{ 0 };
+    std::atomic<uint64_t> flushes{ 0 }; /* render targets written back */
+    std::atomic<uint64_t> bytes_read_back{ 0 };
+    std::atomic<uint64_t> bytes_uploaded{ 0 };
+    std::atomic<uint64_t> gl_waits{ 0 }; /* synchronous hand-offs to the GL thread */
+};
 
 class Core {
 public:
@@ -70,9 +80,11 @@ public:
     void save(SnapWriter &w) const;
     bool load(SnapReader &r);
 
+    Stats &stats() { return stats_; }
+
     void syncpt_incr(uint32_t id)
     {
-        targets_.flush();
+        targets_.flush_visible();
         host_.syncpt_incr(host_.opaque, id);
     }
     uint64_t timestamp() const;
@@ -83,7 +95,21 @@ public:
     void log_once(const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 
 private:
+    void print_stats();
+#ifdef TEGRA_GPU_HAVE_GL
+    /* Run on the GL thread and wait. */
+    template <typename F> void gl_sync(F &&job)
+    {
+        stats_.gl_waits++;
+        gl_->run(std::forward<F>(job));
+    }
+#endif
+
     TegraGpuHost host_;
+    Stats stats_;
+    bool stats_enabled_ = false;
+    uint64_t stats_last_ns_ = 0;
+    uint64_t stats_prev_[5] = {};
     bool trace_ = false;
     std::unordered_map<uint32_t, std::unique_ptr<Channel>> channels_;
     std::unordered_set<std::string> logged_;

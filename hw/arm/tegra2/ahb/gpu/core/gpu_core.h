@@ -80,6 +80,14 @@ void tegra_gpu_core_submit(TegraGpuCore *core, const TegraGpuChannelDesc *desc,
                            uint32_t get, uint32_t put);
 
 /*
+ * Write every render target the GPU holds back to guest memory. Call before
+ * anything else reads memory the GPU may have rendered to: display scanout,
+ * VIC/2D blits, VM pause or snapshot. Callable from any thread; does not
+ * take the BQL.
+ */
+void tegra_gpu_flush_all(void);
+
+/*
  * Serialize the channels and engine state (not caches or renderer objects).
  * Allocates *out with g_malloc; the caller frees it. Call while no
  * submission is running.

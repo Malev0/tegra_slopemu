@@ -29,6 +29,7 @@
 #include "ui/pixel_ops.h"
 #include "tegra_block_linear.h"
 #include "t239_nvdisplay.h"
+#include "gpu_flush.h"
 #include "../t239_smmu/t239_smmu.h"
 
 /* Debug traces, all off by default; each env var is read once. */
@@ -963,6 +964,8 @@ static bool read_window(T239NvDisplayState *s, const NvDisplayImage *image,
                         AddressSpace *as, uint64_t addr, uint64_t available,
                         uint32_t height, size_t row_bytes, bool tiled)
 {
+    /* The GPU writes its render targets back lazily. */
+    tegra_gpu_flush_all();
     size_t linear_size = row_bytes * height;
     size_t stripe_bytes = 0;
     uint32_t stripe_rows = 1;

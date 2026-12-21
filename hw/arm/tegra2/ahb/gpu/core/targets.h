@@ -7,7 +7,9 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
+#include <mutex>
 #include <vector>
 
 #include "memory.h"
@@ -19,13 +21,31 @@ class Core;
 
 /*
  * Render targets stay on the renderer between draws. Their memory is
- * written only when something may look at it: an access by another engine,
- * a fence or semaphore release, the end of a submission. They are read
- * again only when their memory was written since.
+ * written only when something may look at it. They are read again only
+ * when their memory was written since.
+ *
+ * Write-back policy (lazy; T239_GPU_EAGER_WB=1 restores writing every dirty
+ * target at each semaphore release, syncpoint increment and submission end):
+ *  - always, before the GPU touches the range through another path
+ *    (on_access), a target is evicted or its channel goes away;
+ *  - always, when a display scanout, a VIC/2D blit or a VM pause or
+ *    snapshot is about to read guest memory (flush(), called through
+ *    tegra_gpu_flush_all());
+ *  - at fences, semaphore releases and the end of a submission (flush_visible())
+ *    only for targets a guest CPU may read without anything of ours seeing
+ *    it. There is no trap on CPU reads, so this is a conservative guess:
+ *    pitch linear targets (what drivers map to the CPU for readback and
+ *    capture) stay eager; block linear targets (swizzled, so the CPU would
+ *    need to de-swizzle them) are lazy.
+ * Everything not provably covered by the cases above is written back.
+ *
+ * Thread safety: other threads (display refresh, VM state changes) call
+ * flush() while the GPU worker uses the cache; everything is serialized by
+ * a mutex that is never held while waiting for the BQL.
  */
 class RenderTargetCache final : public MemoryObserver {
 public:
-    explicit RenderTargetCache(Core &core) : core_(core) {}
+    explicit RenderTargetCache(Core &core);
 
     /*
      * The renderer's id for @surface as a target of @format, with the
@@ -39,6 +59,8 @@ public:
 
     /* Write every changed target to memory. */
     void flush();
+    /* Write the changed targets a CPU may read at a fence, see above. */
+    void flush_visible();
     /* Drop every target without writing it back (memory was replaced). */
     void reset();
     /* Forget the targets in @memory, whose channel goes away. */
@@ -66,6 +88,9 @@ private:
     void evict();
 
     Core &core_;
+    std::recursive_mutex mutex_;
+    std::atomic<uint32_t> dirty_count_{ 0 };
+    bool eager_ = false; /* T239_GPU_EAGER_WB */
     std::vector<Entry> entries_;
     uint64_t next_id_ = 1;
     uint64_t use_ = 0;
