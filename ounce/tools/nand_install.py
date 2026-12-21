@@ -14,6 +14,8 @@ Content layout (see Ozone libstratosphere ncm_content_manager_impl.cpp / ncm_mak
   BuiltInUser uses MakeSha256HierarchicalContentFilePath_ForFat16KCluster with root "<User>:/Contents" and the
   base directory "/registered": USER:/Contents/registered/%08X/<content id hex>.nca where the %08X value is
   the first byte of SHA-256(raw 16 byte content id).
+  This tool stages them in USER:/Contents/pending/nca; the guest installer (boot_install_titles.cpp) moves them
+  once ncm has their content meta, because ns deletes registered contents without content meta when it starts.
   Contents that do not fit one FAT32 file use the FsLib concatenation layout: a directory with the archive
   attribute holding files 00, 01, ... of SPLIT_SIZE bytes each (the last one is shorter).
 
@@ -1302,9 +1304,17 @@ def copy_tree(sfs, scl, dfs, dcl):
 
 # ------------------------------------------------------------------------------------------ install
 
-def content_path(cid):
+STAGING_DIR = "/Contents/pending/nca"
+
+
+def registered_path(cid):
     h = hashlib.sha256(cid).digest()[0]
     return "/Contents/registered/%08X" % h, cid.hex() + ".nca"
+
+
+def content_path(cid):
+    # ns deletes registered contents without content meta at boot, so the guest installer moves them there.
+    return STAGING_DIR, cid.hex() + ".nca"
 
 
 def plan_package(pk):
@@ -1389,6 +1399,12 @@ def install_packages(img, nsps, keys, force=False, log=print, allow_live=False):
                     if dcl is None:
                         dcl = reg_cache[dpath] = fat.ensure_dir(dpath)
                     old = fat.lookup(dcl, fname)
+                    if old is None and not force:
+                        reg, _ = registered_path(cid)
+                        found = fat.resolve(reg + "/" + fname)
+                        if found is not None and fat.content_size(found[1]) == size:
+                            log("  %s already registered, skipping (use --force to replace)" % fname)
+                            continue
                     if old is not None:
                         if fat.content_size(old) == size and not force:
                             log("  %s already present, skipping (use --force to replace)" % fname)
@@ -1493,7 +1509,7 @@ def cmd_list(args):
                     print("%s%s  %d bytes%s" % ("  " * depth, e["name"], e["size"], verify_note(e, p)))
 
         def verify_note(e, p):
-            if not args.verify or not p.endswith(".nca") or "/registered/" not in p:
+            if not args.verify or not p.endswith(".nca") or not ("/registered/" in p or "/pending/nca/" in p):
                 return ""
             h = hashlib.sha256()
             for c in fat.iter_content(e):

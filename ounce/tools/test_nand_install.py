@@ -292,7 +292,7 @@ class TestInfoInstall(Base):
             self.assertEqual(f.read(1 * MiB + 1 * MiB), before)
             _, _, fat = ni.open_user(f)
             for cid, nca in self.ncas.items():
-                dpath = "/Contents/registered/%08X" % hashlib.sha256(bytes.fromhex(cid)).digest()[0]
+                dpath = "/Contents/pending/nca"
                 r = fat.resolve(dpath + "/" + cid + ".nca")
                 self.assertIsNotNone(r, cid)
                 e = r[1]
