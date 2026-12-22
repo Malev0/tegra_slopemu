@@ -82,7 +82,7 @@ static void t239_ape_add_mapping(void *opaque, uint64_t iova, uint64_t pa, uint6
     if (iova >= (1ULL << 32)) {
         return;
     }
-    if (s->rebuilds < 64) {
+    if (s->rebuilds < 1) {
         qemu_log_mask(LOG_GUEST_ERROR, "t239-ape:   ADSP 0x%08" PRIx64 "-0x%08" PRIx64 " -> 0x%" PRIx64 "\n",
                       iova, iova + size - 1, pa);
     }
@@ -167,8 +167,9 @@ static void t239_ape_dump_gic(GICState *g, const char *name)
         gic_irq_state *st = &g->irq_state[irq];
         if (st->enabled || st->pending || st->active) {
             qemu_log("  %s spi %d: en=%02x pend=%02x act=%02x lvl=%02x grp=%02x target=%02x "
-                     "prio=%02x\n", name, irq, st->enabled, st->pending, st->active, st->level,
-                     st->group, g->irq_target[irq], g->priority2[irq - 32]);
+                     "prio=%02x %s\n", name, irq, st->enabled, st->pending, st->active, st->level,
+                     st->group, g->irq_target[irq], g->priority2[irq - 32],
+                     st->edge_trigger ? "edge" : "level");
         }
     }
 }
@@ -686,14 +687,30 @@ static void t239_ape_realize(DeviceState *dev, Error **errp)
  * mailbox has a full and an empty interrupt line into the AGIC, gated by the
  * per-mailbox enables at +0x4 and +0x8. Audio never programs them and the
  * DSP enables full on the mailbox it receives on and empty on the one it
- * sends on. Full resets enabled (audio's receive path depends on it); empty
- * resets disabled, or idle send mailboxes would hold the host's
- * edge-triggered line high and hide full events.
+ * sends on. Both reset enabled: audio's receive path depends on full, and its
+ * send path on empty. When a mailbox is still full audio leaves the message
+ * queued and only looks at it again on the empty interrupt; without that the
+ * message waits for the next 5 s heartbeat.
  */
 #define HSP_SM_REGION   0x10000
 #define HSP_SM_STRIDE   0x8000
 #define HSP_AGIC_FULL   64
 #define HSP_AGIC_EMPTY  72
+
+/* T239_APE_TRACE_HSP=<file>: mailbox accesses and the host's interrupt line */
+static FILE *t239_ape_trace_hsp(void)
+{
+    static bool opened;
+    static FILE *file;
+
+    if (!opened) {
+        const char *path = getenv("T239_APE_TRACE_HSP");
+
+        opened = true;
+        file = path && *path ? fopen(path, "w") : NULL;
+    }
+    return file;
+}
 
 /* The host's AGIC line (IRQ 177): AGIC CPU interface 0's output. */
 static void t239_ape_host_line_update(T239ApeState *s)
@@ -701,12 +718,11 @@ static void t239_ape_host_line_update(T239ApeState *s)
     int level = s->agic_host_out;
 
     if (level != s->host_level) {
-        static unsigned logs;
+        FILE *trace = t239_ape_trace_hsp();
 
         s->host_level = level;
-        if (logs < 200 || getenv("T239_APE_TRACE_HSP")) {
-            logs++;
-            qemu_log("t239-ape: host mailbox interrupt %d at %" PRId64 " ms\n", level,
+        if (trace) {
+            fprintf(trace, "t239-ape: host mailbox interrupt %d at %" PRId64 " ms\n", level,
                      g_get_monotonic_time() / 1000);
         }
         qemu_set_irq(s->host_irq, level);
@@ -727,12 +743,13 @@ static void t239_ape_hsp_update(T239ApeState *s, unsigned n)
 
 static void t239_ape_hsp_log(T239ApeState *s, const char *op, hwaddr addr, uint64_t val)
 {
-    if (s->hsp_logs < 400 || getenv("T239_APE_TRACE_HSP")) {
-        s->hsp_logs++;
-        qemu_log("t239-hsp: %s +0x%05" HWADDR_PRIx " = 0x%08" PRIx64 " (%s cpu %d) at %" PRId64
-                 " ms\n", op, addr, val,
-                 current_cpu && current_cpu->cluster_index == 1 ? "adsp" : "host",
-                 current_cpu ? current_cpu->cpu_index : -1, g_get_monotonic_time() / 1000);
+    FILE *trace = t239_ape_trace_hsp();
+
+    if (trace) {
+        fprintf(trace, "t239-hsp: %s +0x%05" HWADDR_PRIx " = 0x%08" PRIx64 " (%s cpu %d) at %"
+                PRId64 " ms\n", op, addr, val,
+                current_cpu && current_cpu->cluster_index == 1 ? "adsp" : "host",
+                current_cpu ? current_cpu->cpu_index : -1, g_get_monotonic_time() / 1000);
     }
 }
 
@@ -931,7 +948,7 @@ static void t239_ape_reset(DeviceState *dev)
     for (unsigned n = 0; n < T239_APE_HSP_NUM_SM; n++) {
         s->hsp_sm[n] = 0;
         s->hsp_full_ie[n] = 1;
-        s->hsp_empty_ie[n] = 0;
+        s->hsp_empty_ie[n] = 1;
     }
 }
 
@@ -945,6 +962,14 @@ static int t239_ape_post_load(void *opaque, int version_id)
      * ADSP stream's tables, which the SMMU and RAM have loaded by now.
      */
     t239_ape_rebuild_dram(s);
+
+    /* Older snapshots have the empty interrupts of audio's mailboxes off. */
+    for (unsigned n = 0; n < T239_APE_HSP_NUM_SM; n++) {
+        if (!s->hsp_empty_ie[n]) {
+            s->hsp_empty_ie[n] = 1;
+            t239_ape_hsp_update(s, n);
+        }
+    }
     return 0;
 }
 

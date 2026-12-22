@@ -86,7 +86,6 @@ struct T239ApeState {
     uint32_t hsp_full_ie[T239_APE_HSP_NUM_SM];
     uint32_t hsp_empty_ie[T239_APE_HSP_NUM_SM];
     uint32_t hsp_common[0x400 / 4];
-    unsigned hsp_logs;
 
     qemu_irq host_irq;          /* AGIC CPU interface 0 -> host GIC */
     int agic_host_out;          /* the GIC model's own interface 0 output */
