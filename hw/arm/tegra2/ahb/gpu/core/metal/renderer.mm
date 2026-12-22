@@ -442,7 +442,11 @@ public:
 
     ~MetalRenderer() override
     {
+        std::lock_guard lock(command_mutex_);
         flush_cmd(true);
+        for (auto &[key, state] : kernels_) {
+            [state release];
+        }
         for (auto &[tid, t] : targets_) {
             [t.texture release];
         }
@@ -487,12 +491,14 @@ public:
 
     bool supports_target(uint32_t format) const override
     {
+        std::lock_guard lock(command_mutex_);
         return render_target_format(format).has_value();
     }
 
     void upload_target(uint64_t target_id, uint32_t format, const Surface &surface,
                        const std::vector<uint8_t> *raw) override
     {
+        std::lock_guard lock(command_mutex_);
         @autoreleasepool {
             const auto fmt = render_target_format(format);
             if (!fmt) {
@@ -534,6 +540,7 @@ public:
 
     bool read_target(uint64_t target_id, const Surface &surface, std::vector<uint8_t> &raw) override
     {
+        std::lock_guard lock(command_mutex_);
         @autoreleasepool {
             auto it = targets_.find(target_id);
             if (it == targets_.end() || !it->second.texture) {
@@ -558,6 +565,7 @@ public:
 
     void clear_target(uint64_t target_id, const TargetClear &c) override
     {
+        std::lock_guard lock(command_mutex_);
         @autoreleasepool {
             auto it = targets_.find(target_id);
             if (it == targets_.end() || !it->second.texture) {
@@ -602,6 +610,7 @@ public:
 
     bool clear_depth_target(const DepthClear &c) override
     {
+        std::lock_guard lock(command_mutex_);
         @autoreleasepool {
             DepthTarget *dt = get_depth_target(c.key, c.width, c.height, c.format);
             if (!dt || !dt->texture) {
@@ -632,6 +641,7 @@ public:
 
     void drop_target(uint64_t target_id) override
     {
+        std::lock_guard lock(command_mutex_);
         auto it = targets_.find(target_id);
         if (it != targets_.end()) {
             flush_cmd(true);
@@ -642,17 +652,123 @@ public:
 
     void flush() override
     {
+        std::lock_guard lock(command_mutex_);
         flush_cmd(true);
     }
 
     bool has_texture(uint64_t key, uint64_t seq) const override
     {
+        std::lock_guard lock(command_mutex_);
         auto it = textures_.find(key);
         return it != textures_.end() && it->second.seq >= seq;
     }
 
+    bool dispatch(ComputeInput &in) override
+    {
+        std::lock_guard lock(command_mutex_);
+        @autoreleasepool {
+            using namespace Shader::Backend::MSL;
+            if (!in.pipeline || in.uniform_buffers.size() > kStorageBufferBase ||
+                in.storage_buffers.size() > kScratchIndex - kStorageBufferBase) {
+                return false;
+            }
+            const auto &pipeline = *in.pipeline;
+            auto [it, fresh] = kernels_.try_emplace(pipeline.id, nil);
+            if (fresh) {
+                NSError *error = nil;
+                NSString *source = [NSString stringWithUTF8String:pipeline.glsl.c_str()];
+                id<MTLLibrary> lib = [device_ newLibraryWithSource:source options:nil error:&error];
+                id<MTLFunction> fn = [lib newFunctionWithName:@"main0"];
+                if (fn) {
+                    it->second = [device_ newComputePipelineStateWithFunction:fn error:&error];
+                }
+                [fn release];
+                [lib release];
+                if (!it->second) {
+                    core_.log_once("gpu: metal: compute compile failed %" PRIx64 ": %s",
+                                   pipeline.id, error ? error.localizedDescription.UTF8String : "no main0");
+                }
+            }
+            id<MTLComputePipelineState> state = it->second;
+            const auto &wg = pipeline.workgroup;
+            if (!state || uint64_t(wg[0]) * wg[1] * wg[2] > state.maxTotalThreadsPerThreadgroup ||
+                state.staticThreadgroupMemoryLength > device_.maxThreadgroupMemoryLength) {
+                return false;
+            }
+            if (!in.grid[0] || !in.grid[1] || !in.grid[2]) {
+                return true;
+            }
+            id<MTLBuffer> scratch = nil;
+            if (pipeline.scratch_per_group) {
+                NSUInteger bytes = pipeline.scratch_per_group;
+                for (uint32_t dim : in.grid) {
+                    if (bytes > device_.maxBufferLength / dim) {
+                        return false;
+                    }
+                    bytes *= dim;
+                }
+                scratch = [device_ newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+                if (!scratch) {
+                    return false;
+                }
+            }
+            // Complete prior draws before exposing compute writes to guest memory.
+            flush_cmd(true);
+            id<MTLCommandBuffer> cmd = [queue_ commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+            [enc setComputePipelineState:state];
+            if (scratch) {
+                [enc setBuffer:scratch offset:0 atIndex:kScratchIndex];
+                [scratch release]; // retained by the command buffer
+            }
+            std::vector<id<MTLBuffer>> storage;
+            for (size_t i = 0; i < in.uniform_buffers.size(); ++i) {
+                const auto &bytes = in.uniform_buffers[i];
+                auto slice = pool_.stage_shared(bytes.data(), bytes.size());
+                [enc setBuffer:slice.buffer offset:slice.offset atIndex:kUniformBufferBase + i];
+                pending_slices_.push_back(slice);
+            }
+            for (size_t i = 0; i < in.storage_buffers.size(); ++i) {
+                const auto &bytes = in.storage_buffers[i].data;
+                id<MTLBuffer> buf = pool_.acquire_shared(std::max<size_t>(4, bytes.size()));
+                if (!bytes.empty()) {
+                    std::memcpy(buf.contents, bytes.data(), bytes.size());
+                } else {
+                    std::memset(buf.contents, 0, 4);
+                }
+                storage.push_back(buf);
+                [enc setBuffer:buf offset:0 atIndex:kStorageBufferBase + i];
+            }
+            [enc dispatchThreadgroups:MTLSizeMake(in.grid[0], in.grid[1], in.grid[2])
+                 threadsPerThreadgroup:MTLSizeMake(wg[0], wg[1], wg[2])];
+            [enc endEncoding];
+            [cmd commit];
+            [cmd waitUntilCompleted];
+            const bool ok = cmd.status == MTLCommandBufferStatusCompleted;
+            for (size_t i = 0; i < storage.size(); ++i) {
+                auto &b = in.storage_buffers[i];
+                if (ok && b.written && !b.data.empty()) {
+                    std::memcpy(b.data.data(), [storage[i] contents], b.data.size());
+                }
+                pool_.recycle(storage[i]);
+            }
+            for (auto &slice : pending_slices_) {
+                pool_.release_slice(slice);
+            }
+            pending_slices_.clear();
+            if (!ok) {
+                core_.log_once("gpu: metal: dispatch failed %" PRIx64 ": %s", pipeline.id,
+                               cmd.error.localizedDescription.UTF8String);
+            } else if (std::getenv("T239_GPU_STATS")) {
+                core_.log_once("gpu: metal: completed compute kernel %" PRIx64, pipeline.id);
+            }
+            return ok;
+        }
+    }
+
     bool draw(DrawInput &in) override
     {
+        std::lock_guard lock(command_mutex_);
         @autoreleasepool {
             const auto prim = primitive_mode(in.call.topology);
             if (!prim) {
@@ -1776,6 +1892,10 @@ private:
         }
     }
 
+    // The display thread reads targets while guest channels submit draws.
+    // Hold through encoding, commit and recycling of all resources in the batch.
+    mutable std::mutex command_mutex_;
+    std::unordered_map<uint64_t, id<MTLComputePipelineState>> kernels_;
     Core &core_;
     id<MTLDevice> device_ = nil;
     id<MTLCommandQueue> queue_ = nil;

@@ -68,10 +68,10 @@ std::string SsboName(EmitContext& ctx, const IR::Value& binding) {
 
 // Barriers
 void EmitBarrier(EmitContext& ctx) {
-    ctx.Add("threadgroup_barrier(mem_flags::mem_threadgroup);");
+    ctx.Add("threadgroup_barrier(MSL_SHARED_FENCE);");
 }
 void EmitWorkgroupMemoryBarrier(EmitContext& ctx) {
-    ctx.Add("threadgroup_barrier(mem_flags::mem_threadgroup);");
+    ctx.Add("threadgroup_barrier(MSL_SHARED_FENCE);");
 }
 void EmitDeviceMemoryBarrier(EmitContext& ctx) {
     ctx.Add("threadgroup_barrier(mem_flags::mem_device);");
@@ -447,16 +447,16 @@ void EmitWriteGlobal128(EmitContext&, std::string_view, std::string_view) {}
 
 // Shared memory
 void EmitLoadSharedU8(EmitContext& ctx, IR::Inst& inst, std::string_view off) {
-    ctx.AddU32("{}=uint(((threadgroup uchar*)smem)[{}]);", inst, off);
+    ctx.AddU32("{}=uint(((MSL_SHARED uchar*)smem)[{}]);", inst, off);
 }
 void EmitLoadSharedS8(EmitContext& ctx, IR::Inst& inst, std::string_view off) {
-    ctx.AddU32("{}=uint(int(((threadgroup char*)smem)[{}]));", inst, off);
+    ctx.AddU32("{}=uint(int(((MSL_SHARED char*)smem)[{}]));", inst, off);
 }
 void EmitLoadSharedU16(EmitContext& ctx, IR::Inst& inst, std::string_view off) {
-    ctx.AddU32("{}=uint(((threadgroup ushort*)smem)[({})>>1]);", inst, off);
+    ctx.AddU32("{}=uint(((MSL_SHARED ushort*)smem)[({})>>1]);", inst, off);
 }
 void EmitLoadSharedS16(EmitContext& ctx, IR::Inst& inst, std::string_view off) {
-    ctx.AddU32("{}=uint(int(((threadgroup short*)smem)[({})>>1]));", inst, off);
+    ctx.AddU32("{}=uint(int(((MSL_SHARED short*)smem)[({})>>1]));", inst, off);
 }
 void EmitLoadSharedU32(EmitContext& ctx, IR::Inst& inst, std::string_view off) {
     ctx.AddU32("{}=smem[({})>>2];", inst, off);
@@ -469,10 +469,10 @@ void EmitLoadSharedU128(EmitContext& ctx, IR::Inst& inst, std::string_view off) 
                  inst, off, off, off, off);
 }
 void EmitWriteSharedU8(EmitContext& ctx, std::string_view off, std::string_view v) {
-    ctx.Add("((threadgroup uchar*)smem)[{}]=uchar({});", off, v);
+    ctx.Add("((MSL_SHARED uchar*)smem)[{}]=uchar({});", off, v);
 }
 void EmitWriteSharedU16(EmitContext& ctx, std::string_view off, std::string_view v) {
-    ctx.Add("((threadgroup ushort*)smem)[({})>>1]=ushort({});", off, v);
+    ctx.Add("((MSL_SHARED ushort*)smem)[({})>>1]=ushort({});", off, v);
 }
 void EmitWriteSharedU32(EmitContext& ctx, std::string_view off, std::string_view v) {
     ctx.Add("smem[({})>>2]={};", off, v);
@@ -488,7 +488,7 @@ void EmitWriteSharedU128(EmitContext& ctx, std::string_view off, std::string_vie
 // Atomics (shared & storage)
 #define DEFINE_SHARED_ATOMIC(Name, Fn) \
 void EmitSharedAtomic##Name(EmitContext& ctx, IR::Inst& inst, std::string_view off, std::string_view v) { \
-    ctx.AddU32("{}=atomic_" #Fn "_explicit((threadgroup atomic_uint*)&smem[({})>>2],{},memory_order_relaxed);", inst, off, v); \
+    ctx.AddU32("{}=atomic_" #Fn "_explicit((MSL_SHARED atomic_uint*)&smem[({})>>2],{},memory_order_relaxed);", inst, off, v); \
 }
 DEFINE_SHARED_ATOMIC(IAdd32, fetch_add)
 DEFINE_SHARED_ATOMIC(UMin32, fetch_min)
@@ -500,16 +500,16 @@ DEFINE_SHARED_ATOMIC(Exchange32, exchange)
 #undef DEFINE_SHARED_ATOMIC
 
 void EmitSharedAtomicSMin32(EmitContext& ctx, IR::Inst& inst, std::string_view off, std::string_view v) {
-    ctx.AddU32("{}=uint(atomic_fetch_min_explicit((threadgroup atomic_int*)&smem[({})>>2],int({}),memory_order_relaxed));", inst, off, v);
+    ctx.AddU32("{}=uint(atomic_fetch_min_explicit((MSL_SHARED atomic_int*)&smem[({})>>2],int({}),memory_order_relaxed));", inst, off, v);
 }
 void EmitSharedAtomicSMax32(EmitContext& ctx, IR::Inst& inst, std::string_view off, std::string_view v) {
-    ctx.AddU32("{}=uint(atomic_fetch_max_explicit((threadgroup atomic_int*)&smem[({})>>2],int({}),memory_order_relaxed));", inst, off, v);
+    ctx.AddU32("{}=uint(atomic_fetch_max_explicit((MSL_SHARED atomic_int*)&smem[({})>>2],int({}),memory_order_relaxed));", inst, off, v);
 }
 void EmitSharedAtomicInc32(EmitContext& ctx, IR::Inst& inst, std::string_view off, std::string_view) {
-    ctx.AddU32("{}=atomic_fetch_add_explicit((threadgroup atomic_uint*)&smem[({})>>2],1u,memory_order_relaxed);", inst, off);
+    ctx.AddU32("{}=atomic_fetch_add_explicit((MSL_SHARED atomic_uint*)&smem[({})>>2],1u,memory_order_relaxed);", inst, off);
 }
 void EmitSharedAtomicDec32(EmitContext& ctx, IR::Inst& inst, std::string_view off, std::string_view) {
-    ctx.AddU32("{}=atomic_fetch_sub_explicit((threadgroup atomic_uint*)&smem[({})>>2],1u,memory_order_relaxed);", inst, off);
+    ctx.AddU32("{}=atomic_fetch_sub_explicit((MSL_SHARED atomic_uint*)&smem[({})>>2],1u,memory_order_relaxed);", inst, off);
 }
 void EmitSharedAtomicExchange64(EmitContext&, IR::Inst&, std::string_view, std::string_view) { MslNotImplemented(); }
 void EmitSharedAtomicExchange32x2(EmitContext&, IR::Inst&, std::string_view, std::string_view) { MslNotImplemented(); }

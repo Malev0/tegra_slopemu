@@ -30,6 +30,7 @@ struct DetileParams {
     uint32_t bytes;       /* output bytes */
     uint32_t raw_size;
     uint32_t layer_bytes; /* raw bytes per layer */
+    uint32_t turing_color;
 };
 
 static NSString *const kDetilerMslSource = @R"(
@@ -46,6 +47,7 @@ struct DetileParams {
     uint bytes;
     uint raw_size;
     uint layer_bytes;
+    uint turing_color;
 };
 
 static inline uint raw_offset(constant DetileParams& p, uint x, uint y) {
@@ -53,8 +55,13 @@ static inline uint raw_offset(constant DetileParams& p, uint x, uint y) {
         return y * p.pitch + x;
     }
     uint shift = 9u + p.bh;
-    uint gob = (x & 15u) | ((y & 1u) << 4) | ((x & 16u) << 1) | ((y & 6u) << 5) |
-               ((x & 32u) << 3);
+    // Turing color swaps sector bits 5 and 6 relative to Maxwell.
+    uint gob = (x & 15u) | ((x & 32u) << 3);
+    if (p.turing_color) {
+        gob |= ((y & 3u) << 4) | ((x & 16u) << 2) | ((y & 4u) << 5);
+    } else {
+        gob |= ((y & 1u) << 4) | ((x & 16u) << 1) | ((y & 6u) << 5);
+    }
     return (y >> (3u + p.bh)) * (p.gobs_x << shift) + ((x >> 6) << shift) +
            (((y >> 3) & ((1u << p.bh) - 1u)) << 9) + gob;
 }
@@ -70,9 +77,15 @@ static inline void raw_position(constant DetileParams& p, uint off, thread uint&
     uint rem = off % block_size;
     uint in_block = rem & ((1u << shift) - 1u);
     uint gob = in_block & 511u;
-    x = ((rem >> shift) << 6) | (gob & 15u) | ((gob >> 1) & 16u) | ((gob >> 3) & 32u);
-    y = ((off / block_size) << (3u + p.bh)) + ((in_block >> 9) << 3) +
-        (((gob >> 4) & 1u) | ((gob >> 5) & 6u));
+    x = ((rem >> shift) << 6) | (gob & 15u) | ((gob >> 3) & 32u);
+    y = ((off / block_size) << (3u + p.bh)) | ((in_block >> 9) << 3);
+    if (p.turing_color) {
+        x |= (gob >> 2) & 16u;
+        y |= ((gob >> 4) & 3u) | ((gob >> 5) & 4u);
+    } else {
+        x |= (gob >> 1) & 16u;
+        y |= ((gob >> 4) & 1u) | ((gob >> 5) & 6u);
+    }
 }
 
 static inline uint byte_at(device const uint* buf, uint index) {
@@ -165,6 +178,7 @@ void Detiler::dispatch(id<MTLCommandBuffer> cmd_buf, const Surface &s, uint32_t 
     const uint32_t row = s.width * s.bytes_per_pixel;
     DetileParams params{};
     params.mode = mode;
+    params.turing_color = s.turing_color;
     params.row = row;
     params.height = s.height;
     params.pitch = s.pitch_linear ? s.pitch : 0;

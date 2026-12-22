@@ -786,10 +786,6 @@ const ComputePipeline *ShaderCache::get_compute(GpuMemory &memory, uint64_t prog
     entry = {};
     entry.code = code;
     entry.translated = true;
-    if (core_.uses_msl()) {
-        core_.log_once("gpu: shader: unimplemented: compute on the MSL renderer");
-        return nullptr;
-    }
     dump_code(key, 6, *entry.code);
 
     const int64_t begin = t239_perf_begin();
@@ -822,12 +818,16 @@ const ComputePipeline *ShaderCache::get_compute(GpuMemory &memory, uint64_t prog
                                local_memory_size, entry.cbuf_values, outside);
         Shader::Maxwell::Flow::CFG cfg(env, flow_pool_, 8u);
         Shader::IR::Program ir = Shader::Maxwell::TranslateProgram(
-            inst_pool_, block_pool_, env, cfg, host_info(false));
+            inst_pool_, block_pool_, env, cfg, host_info(core_.uses_msl()));
         Shader::Backend::Bindings bindings;
-        pipeline->glsl = Shader::Backend::GLSL::EmitGLSL(profile(), Shader::RuntimeInfo{}, ir,
-                                                         bindings);
+        pipeline->glsl = core_.uses_msl()
+            ? Shader::Backend::MSL::EmitMSL(profile(), Shader::RuntimeInfo{}, ir, bindings)
+            : Shader::Backend::GLSL::EmitGLSL(profile(), Shader::RuntimeInfo{}, ir, bindings);
         pipeline->info = ir.info;
         pipeline->workgroup = workgroup;
+        if (core_.uses_msl() && ir.shared_memory_size > Shader::Backend::MSL::kNativeSharedBytes) {
+            pipeline->scratch_per_group = (ir.shared_memory_size + 3u) & ~3u;
+        }
     } catch (const std::exception &e) {
         core_.log_once("gpu: shader: translation of compute program %016" PRIx64 " failed: %s",
                        key, e.what());
