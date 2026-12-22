@@ -160,6 +160,48 @@ std::vector<uint64_t> read_program_sm80(GpuMemory &memory, uint64_t address, siz
     return {};
 }
 
+/*
+ * The same for a program without the end marker, which Mesa's compiler (homebrew
+ * with Vulkan) does not write: up to the first unconditional EXIT or branch
+ * that no earlier branch jumps over.
+ */
+std::vector<uint64_t> read_unmarked_program_sm80(GpuMemory &memory, uint64_t address,
+                                                 size_t header_bytes)
+{
+    constexpr uint64_t kPageSize = 0x1000;
+    constexpr size_t kMaxWords = 0x100000 / sizeof(uint64_t);
+
+    std::vector<uint64_t> code;
+    size_t next = header_bytes / sizeof(uint64_t);
+    int64_t furthest = 0; /* word that a branch or a join so far leads to */
+    while (code.size() < kMaxWords) {
+        const size_t old = code.size();
+        const uint64_t at = address + old * sizeof(uint64_t);
+        const uint64_t bytes = kPageSize - (at & (kPageSize - 1));
+        code.resize(old + bytes / sizeof(uint64_t));
+        if (!memory.read(at, &code[old], bytes)) {
+            return {};
+        }
+        for (; next + 1 < code.size(); next += 2) {
+            const Shader::Sm80::Inst inst{code[next], code[next + 1]};
+            const int op = inst.AluOp();
+            const bool branch = op == 0x147;
+
+            if (branch || op == 0x145 /* BSSY */) {
+                furthest = std::max(furthest, int64_t(next) + 2 + inst.BranchOffset() / 8);
+            }
+            const bool always = inst.Pred() == 7 && !inst.PredInv() &&
+                                ((inst.hi >> (87 - 64)) & 0xf) == 7;
+            if (((branch && inst.Opcode() == 0x947) || inst.Opcode() == 0x94d) && always &&
+                furthest <= int64_t(next)) {
+                code.resize(next + 2);
+                return code;
+            }
+        }
+    }
+    return {};
+}
+
 /* The 3D engine's. */
 TexturePools texture_pools(const EngineRegs &regs)
 {
@@ -209,6 +251,12 @@ bool read_cbuf(GpuMemory &memory, const ConstBufferBindings &cbufs, uint32_t sta
         return false;
     }
     const ConstBufferBinding &b = cbufs[stage][index];
+    if (b.root) {
+        if (offset / 4 < kRootTableBytes / 4) {
+            value = b.root[offset / 4];
+        }
+        return true;
+    }
     return offset >= b.size || memory.read32(b.address + offset, value);
 }
 
@@ -726,8 +774,11 @@ ShaderCache::Program ShaderCache::find_program(GpuMemory &memory, uint64_t addre
     }
 
     const auto read = [&] {
-        return sm80 ? read_program_sm80(memory, address, header_bytes)
-                    : read_program(memory, address);
+        if (!sm80) {
+            return read_program(memory, address);
+        }
+        std::vector<uint64_t> marked = read_program_sm80(memory, address, header_bytes);
+        return marked.empty() ? read_unmarked_program_sm80(memory, address, header_bytes) : marked;
     };
     /* The length first, then write_seq, then the code that is kept: no write goes unnoticed. */
     const size_t words = read().size();

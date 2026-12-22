@@ -76,6 +76,7 @@ public:
     std::pair<IR::U32, IR::U32> Src12();
     IR::F32 FSrcA();
     IR::F32 FSrcB();
+    IR::F32 HalfSrcB();
     IR::F32 FAbsNeg(const IR::F32& value, bool abs, bool neg) {
         return IR::F32{ir.FPAbsNeg(value, abs, neg)};
     }

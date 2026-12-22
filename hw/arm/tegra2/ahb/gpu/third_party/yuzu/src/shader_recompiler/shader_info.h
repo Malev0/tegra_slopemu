@@ -235,7 +235,7 @@ using ImageDescriptors = std::vector<ImageDescriptor>;
 
 struct Info {
     static constexpr size_t MAX_INDIRECT_CBUFS{14};
-    static constexpr size_t MAX_CBUFS{18};
+    static constexpr size_t MAX_CBUFS{32};
     static constexpr size_t MAX_SSBOS{32};
 
     bool uses_workgroup_id{};

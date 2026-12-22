@@ -99,7 +99,8 @@ void Core::print_stats()
 }
 
 namespace {
-constexpr uint32_t kSnapshotVersion = 1;
+/* 2: 32 constant buffers per stage instead of 18 */
+constexpr uint32_t kSnapshotVersion = 2;
 }
 
 void Core::save(SnapWriter &w) const
@@ -118,7 +119,8 @@ void Core::save(SnapWriter &w) const
 
 bool Core::load(SnapReader &r)
 {
-    if (r.u32() != kSnapshotVersion) {
+    r.version = r.u32();
+    if (r.version < 1 || r.version > kSnapshotVersion) {
         return false;
     }
     std::unordered_map<uint32_t, std::unique_ptr<Channel>> loaded;

@@ -68,6 +68,7 @@ public:
     bool ok() const { return ok_; }
     void fail() { ok_ = false; }
     size_t left() const { return size_t(end_ - p_); }
+    uint32_t version = 0; /* of the saved GPU state */
 
     uint8_t u8()
     {

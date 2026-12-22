@@ -349,10 +349,11 @@ void Visitor::FRND() {
 void Visitor::F2I() {
     // Destination size at 75-76, source size at 84-85, signed destination at 72
     const int dst_size{inst.Field(75, 2)};
-    if (dst_size > 2 || inst.Field(84, 2) != 2) {
-        Unsupported("64-bit or 16-bit float conversion");
+    const int src_size{inst.Field(84, 2)};
+    if (dst_size > 2 || (src_size != 1 && src_size != 2)) {
+        Unsupported("64-bit float conversion");
     }
-    IR::F32 src{RoundMode(ir, FSrcB(), inst.Field(78, 2))};
+    IR::F32 src{RoundMode(ir, src_size == 1 ? HalfSrcB() : FSrcB(), inst.Field(78, 2))};
     const bool is_signed{inst.Bit(72)};
     if (!is_signed) {
         // Negative float to uint conversion is undefined on the host
@@ -372,8 +373,9 @@ void Visitor::I2F() {
     // Destination size at 75-76, source size at 84-85 (log2 of bytes), byte/half select at
     // 60-61, signed source at 74
     const int src_size{inst.Field(84, 2)};
-    if (inst.Field(75, 2) != 2 || src_size > 2) {
-        Unsupported("64-bit or 16-bit conversion");
+    const int dst_size{inst.Field(75, 2)};
+    if ((dst_size != 1 && dst_size != 2) || src_size > 2) {
+        Unsupported("64-bit conversion");
     }
     const bool is_signed{inst.Bit(74)};
     IR::U32 src{SlotB()};
@@ -382,7 +384,12 @@ void Visitor::I2F() {
         src = ir.BitFieldExtract(src, Imm(static_cast<u32>(inst.Field(60, 2)) * bits), Imm(bits),
                                  is_signed);
     }
-    SetRF(inst.Dest(), IR::F32{ir.ConvertIToF(32, 32, is_signed, src)});
+    const IR::F32 res{ir.ConvertIToF(32, 32, is_signed, src)};
+    if (dst_size == 1) {
+        SetR(inst.Dest(), ir.PackHalf2x16(ir.CompositeConstruct(res, ImmF(0.0f))));
+    } else {
+        SetRF(inst.Dest(), res);
+    }
 }
 
 /// I2FP.F32.S32/U32, signed source at bit 74
@@ -390,19 +397,27 @@ void Visitor::I2FP() {
     SetRF(inst.Dest(), IR::F32{ir.ConvertIToF(32, 32, inst.Bit(74), SlotB())});
 }
 
+/// Slot B as one FP16 value: the high half with bit 60 (.H1), absolute 62 and negate 63.
+IR::F32 Visitor::HalfSrcB() {
+    if (SlotBIsImm()) {
+        return HalfUnpack(ir, SlotB(), 0)[0];
+    }
+    const size_t half{inst.Bit(60) ? 1U : 0U};
+    return FAbsNeg(HalfUnpack(ir, SlotB(), 0)[half], inst.Bit(62), inst.Bit(63));
+}
+
 void Visitor::F2F() {
     const int dst_size{inst.Field(75, 2)};
     const int src_size{inst.Field(84, 2)};
-    const IR::U32 src{SlotB()};
     if (dst_size == 1 && src_size == 2) {
         // F32 to F16, in the low half
         SetR(inst.Dest(),
-             ir.PackHalf2x16(ir.CompositeConstruct(ir.BitCast<IR::F32>(src), ImmF(0.0f))));
+             ir.PackHalf2x16(ir.CompositeConstruct(FSrcB(), ImmF(0.0f))));
     } else if (dst_size == 2 && src_size == 1) {
-        // F16 (low half) to F32
-        SetRF(inst.Dest(), IR::F32{ir.CompositeExtract(ir.UnpackHalf2x16(src), 0)});
+        // One half to F32
+        SetRF(inst.Dest(), HalfSrcB());
     } else if (dst_size == 2 && src_size == 2) {
-        SetR(inst.Dest(), src);
+        SetRF(inst.Dest(), FSrcB());
     } else {
         Unsupported("size");
     }

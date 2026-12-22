@@ -38,6 +38,14 @@ enum : uint32_t {
     kRemapComponents = 0x1c2,
     kDstBlockSize = 0x1c3, /* then width, height, depth, layer, origin */
     kSrcBlockSize = 0x1ca,
+    /*
+     * Pascal and later: the origins with 32 bits each. The older methods,
+     * with 16, set the same ones.
+     */
+    kSrcOriginX = 0x1d1,
+    kSrcOriginY = 0x1d2,
+    kDstOriginX = 0x1d3,
+    kDstOriginY = 0x1d4,
 };
 
 enum : uint32_t {
@@ -78,6 +86,12 @@ protected:
                 copy(value);
             }
             release_semaphore(value);
+        } else if (method == kSrcBlockSize + kTexOrigin) {
+            set_reg(kSrcOriginX, value & 0xffff);
+            set_reg(kSrcOriginY, value >> 16);
+        } else if (method == kDstBlockSize + kTexOrigin) {
+            set_reg(kDstOriginX, value & 0xffff);
+            set_reg(kDstOriginY, value >> 16);
         }
     }
 
@@ -106,8 +120,8 @@ private:
             s.height = reg(tex + kTexHeight);
             s.block_height_log2 = (reg(tex + kTexBlockSize) >> 4) & 0xf;
             s.turing_color = channel_.turing_color(address);
-            side.x = reg(tex + kTexOrigin) & 0xffff;
-            side.y = reg(tex + kTexOrigin) >> 16;
+            side.x = reg(tex == kSrcBlockSize ? kSrcOriginX : kDstOriginX);
+            side.y = reg(tex == kSrcBlockSize ? kSrcOriginY : kDstOriginY);
         }
         return side;
     }

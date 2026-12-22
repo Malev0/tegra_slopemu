@@ -33,6 +33,13 @@ namespace {
 
 /* Word offsets. */
 enum : uint32_t {
+    /* Turing and later: a whole draw in one method, state from the two before it. */
+    kDrawControlA = 0x98, /* topology 3:0, instances 9, no base vertex 10 / instance 11 */
+    kDrawControlB = 0x99, /* instance count */
+    kDrawIndicesFirst = 0x9a,
+    kDrawIndicesCount = 0x9b,
+    kDrawVerticesFirst = 0x9c,
+    kDrawVerticesCount = 0x9d,
     kSyncptAction = 0xb2,
     kVertexBufferFirst = 0x35d,
     kVertexBufferCount = 0x35e,
@@ -51,6 +58,9 @@ enum : uint32_t {
     kIndexBufferCount = 0x5f8,
     kIndexBuffer32First = 0x5f9,
     kIndexBuffer8Subsequent = 0x5fe,
+    kRootTableVisibility0 = 0x90, /* 8 tables, 4 bits for each binding group */
+    kRootTableSelector = 0x141,   /* table 2:0, byte offset 15:8 */
+    kLoadRootTable = 0x142,
     kRenderTarget0 = 0x200, /* 8 targets, 0x10 words each */
     kClearRect = 0x35b,
     kClearColor = 0x360,
@@ -59,6 +69,8 @@ enum : uint32_t {
     kScissor0 = 0x380,
     kZeta = 0x3f8,
     kClearControl = 0x43e,
+    kTopologyControl = 0x652, /* bit 0: kTopology replaces what draws ask for */
+    kTopology = 0x65c,
     kRtControl = 0x487,
     kSamplerBinding = 0x48d,
     kRenderEnableA = 0x554, /* address high, low, mode */
@@ -143,7 +155,14 @@ protected:
             bind_const_buffer((method - kBindGroup0) / 8, value);
             return;
         }
+        if (method >= kRootTableVisibility0 && method < kRootTableVisibility0 + kNumRootTables) {
+            show_root_table(method - kRootTableVisibility0);
+            return;
+        }
         switch (method) {
+        case kLoadRootTable:
+            load_root_table(value);
+            break;
         case kDrawBegin:
             draw_begin(value);
             break;
@@ -159,6 +178,12 @@ protected:
         case kVertexArrayInstanceFirst:
         case kVertexArrayInstanceSubsequent:
             draw_array_instanced(value, method == kVertexArrayInstanceSubsequent);
+            break;
+        case kDrawIndicesCount:
+        case kDrawVerticesCount:
+            if (one_method_draws()) {
+                draw_whole(method == kDrawIndicesCount);
+            }
             break;
         case kDrawInlineIndex:
             push_inline_indices(value, 32, 1);
@@ -257,6 +282,11 @@ protected:
                 w.u32(const_buffers_[st][i].size);
             }
         }
+        for (const auto &table : root_tables_) {
+            for (uint32_t v : table) {
+                w.u32(v);
+            }
+        }
     }
 
     bool load_private(SnapReader &r) override
@@ -283,9 +313,17 @@ protected:
         r.vec32(pending_.inline_indices, size_t(1) << 28);
         r.vec32(inline_indices_, size_t(1) << 28);
         for (uint32_t st = 0; st < kNumStages; st++) {
-            for (uint32_t i = 0; i < kNumConstBuffers; i++) {
+            for (uint32_t i = 0; i < (r.version < 2 ? 18 : kNumConstBuffers); i++) {
                 const_buffers_[st][i].address = r.u64();
                 const_buffers_[st][i].size = r.u32();
+            }
+        }
+        if (r.version >= 2) {
+            for (uint32_t i = 0; i < kNumRootTables; i++) {
+                for (uint32_t &v : root_tables_[i]) {
+                    v = r.u32();
+                }
+                show_root_table(i);
             }
         }
         if (!reg(kRenderEnableC) && !reg64(kRenderEnableA)) {
@@ -345,7 +383,8 @@ private:
     /* Methods that act when written, whatever the value. */
     static bool is_action(uint32_t method)
     {
-        return (method >= kCbData0 && method < kCbData0 + 16) ||
+        return method == kLoadRootTable || method == kDrawIndicesCount || method == kDrawVerticesCount ||
+               (method >= kCbData0 && method < kCbData0 + 16) ||
                (method >= kFirstEngineMethod && method < kFirstEngineMethod + 0x10) ||
                (method >= kIndexBuffer32First && method <= kIndexBuffer8Subsequent) ||
                method == kVertexArrayInstanceFirst || method == kVertexArrayInstanceSubsequent ||
@@ -360,6 +399,61 @@ private:
      * until it is clear how many instances follow, and executes once with
      * all of them, as Ryujinx's DrawManager does.
      */
+    bool one_method_draws() const
+    {
+        return class_id() >= 0xc597;
+    }
+
+    void draw_whole(bool indexed)
+    {
+        const uint32_t control = reg(kDrawControlA);
+        DrawCall call;
+
+        call.topology = Topology(control & 0xf);
+        call.instance_count = (control & (1u << 9)) ? reg(kDrawControlB) : 1;
+        call.base_vertex = (control & (1u << 10)) ? 0 : reg(kGlobalBaseVertex);
+        call.base_instance = (control & (1u << 11)) ? 0 : reg(kGlobalBaseInstance);
+        call.indexed = indexed;
+        if (indexed) {
+            set_index_buffer(call, reg(kDrawIndicesFirst), reg(kDrawIndicesCount));
+        } else {
+            call.first = reg(kDrawVerticesFirst);
+            call.count = reg(kDrawVerticesCount);
+        }
+        if (call.count && call.instance_count) {
+            draw(call);
+        }
+    }
+
+    /* The topology a draw uses: its own, or the separate state (D3D numbering). */
+    Topology draw_topology(Topology own) const
+    {
+        if (!(reg(kTopologyControl) & 1)) {
+            return own;
+        }
+        switch (const uint32_t v = reg(kTopology) & 0xffff) {
+        case 1:
+        case 0x1001:
+            return Topology::Points;
+        case 2:
+        case 0x100f:
+            return Topology(1); /* lines */
+        case 3 ... 5:
+        case 0xa ... 0xe:
+            return Topology(v);
+        case 0x1010:
+            return Topology(3); /* line strip */
+        case 0x1012:
+            return Topology(4); /* triangles */
+        case 0x1013:
+            return Topology(5); /* triangle strip */
+        case 0x1015:
+            return Topology(6); /* triangle fan */
+        default:
+            return own;
+        }
+    }
+
     void draw_begin(uint32_t value)
     {
         const uint32_t instance_id = (value >> 26) & 3;
@@ -465,11 +559,18 @@ private:
         draw_mode_ = DrawMode::InlineIndex;
     }
 
-    void draw(const DrawCall &call)
+    void draw(const DrawCall &requested)
     {
         if (!render_enabled_) {
             return;
         }
+        DrawCall separate;
+        const Topology topology = draw_topology(requested.topology);
+        if (topology != requested.topology) {
+            separate = requested;
+            separate.topology = topology;
+        }
+        const DrawCall &call = topology != requested.topology ? separate : requested;
         uint32_t stages = 0;
         for (uint32_t i = 0; i < 6; i++) {
             if (reg(kPipeline0 + 0x10 * i) & 1) {
@@ -1073,6 +1174,11 @@ private:
                                                        info.constant_buffer_used_sizes[desc.index])));
                 const ConstBufferBinding &b = const_buffers_[stage][desc.index + k];
                 /* The rest of the buffer stays zero; the shader never reads it. */
+                if (b.root) {
+                    std::memcpy(data.data(), b.root,
+                                std::min<size_t>(kRootTableBytes, data.size()));
+                    continue;
+                }
                 const uint32_t size = std::min({ b.size, kUniformBufferSize, used });
                 if (b.address && size) {
                     const size_t mapped = channel_.memory().read_partial(b.address, data.data(), size);
@@ -1156,6 +1262,9 @@ private:
             return 0;
         }
         const ConstBufferBinding &b = const_buffers_[stage][index];
+        if (b.root) {
+            return offset / 4 < kRootTableBytes / 4 ? b.root[offset / 4] : 0;
+        }
         if (offset + 4 <= b.size) {
             channel_.memory().read32(b.address + offset, value);
         }
@@ -1327,8 +1436,31 @@ private:
             b.address = reg64(kCbAddressHigh);
             b.size = reg(kCbSize);
         } else {
-            b = {};
+            b.address = 0;
+            b.size = 0;
         }
+    }
+
+    /*
+     * Turing and later keep eight small constant buffers in the GPU, which the
+     * stages they are visible to read as the last eight constant buffers.
+     */
+    void show_root_table(uint32_t table)
+    {
+        const uint32_t groups = reg(kRootTableVisibility0 + table);
+        for (uint32_t stage = 0; stage < kNumStages; stage++) {
+            const bool visible = (groups >> (4 * stage)) & 3;
+            const_buffers_[stage][kFirstRootTableSlot + table].root =
+                visible ? root_tables_[table] : nullptr;
+        }
+    }
+
+    void load_root_table(uint32_t value)
+    {
+        const uint32_t selector = reg(kRootTableSelector);
+        const uint32_t offset = (selector >> 8) & 0xff;
+        root_tables_[selector & 7][offset / 4] = value;
+        set_reg(kRootTableSelector, (selector & ~0xff00u) | ((offset + 4) & 0xff) << 8);
     }
 
     float reg_float(uint32_t method) const
@@ -1612,6 +1744,7 @@ private:
     std::vector<uint64_t> check_runs_;
     std::unordered_map<uint64_t, std::pair<uint64_t, uint64_t>> checked_textures_; /* seq, hash */
     ConstBufferBindings const_buffers_;
+    uint32_t root_tables_[kNumRootTables][kRootTableBytes / 4] = {};
     /* The draws log_draw() has seen: (topology and flags, format), programs. */
     std::set<std::pair<std::pair<uint64_t, uint32_t>, uint32_t>> logged_draws_;
 };

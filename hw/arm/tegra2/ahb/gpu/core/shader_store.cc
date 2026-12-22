@@ -23,7 +23,7 @@ namespace {
  * then update this.
  */
 #if defined(__GLIBCXX__) && defined(__x86_64__)
-static_assert(sizeof(Shader::Info) == 728, "Shader::Info changed, see above");
+static_assert(sizeof(Shader::Info) == 784, "Shader::Info changed, see above");
 #endif
 
 /* The byte ranges of Shader::Info around its map and before its vectors. */

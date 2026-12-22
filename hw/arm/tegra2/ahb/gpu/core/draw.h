@@ -38,12 +38,17 @@ enum : uint32_t {
 };
 
 constexpr uint32_t kNumStages = 5;
-constexpr uint32_t kNumConstBuffers = 18;
+/* All that BIND_GROUP can select. NVN uses the first 18, Mesa also the last one. */
+constexpr uint32_t kNumConstBuffers = 32;
 
 struct ConstBufferBinding {
     uint64_t address = 0;
     uint32_t size = 0;
+    const uint32_t *root = nullptr; /* a root table in the GPU, in place of memory */
 };
+constexpr uint32_t kNumRootTables = 8;
+constexpr uint32_t kRootTableBytes = 256;
+constexpr uint32_t kFirstRootTableSlot = kNumConstBuffers - kNumRootTables;
 using ConstBufferBindings = ConstBufferBinding[kNumStages][kNumConstBuffers];
 
 struct DrawCall {

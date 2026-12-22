@@ -148,7 +148,7 @@ public:
     /* Per-stage parameter declarations collected for main0(...). */
     std::vector<std::string> entry_params;
     /* Mapping from Maxwell cbuf index -> local parameter name. */
-    std::array<std::string, 18> cbuf_names{};
+    std::array<std::string, 32> cbuf_names{};
     /* Local SSBO parameter names. */
     std::vector<std::string> ssbo_names;
 
