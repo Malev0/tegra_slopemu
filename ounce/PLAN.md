@@ -5,6 +5,30 @@ system modules run unmodified; the pieces we don't have (kernel, secure monitor,
 the other boot-package modules) are replaced Atmosphère-style by faithful
 reimplementations (Ozone / Mesosphère / stratosphere, plus our own FS).
 
+## TOTK status (2026-12-22, latest): playable, slow
+
+The game reaches its title menu, loads an autosave and runs in game with the
+right picture: moving, turning the camera, HUD, lighting. What it took:
+- **Image cache** (`gpu/core/images.*`, `gpu/core/gl/image_store.*`): render
+  targets, depth, textures, storage images and copies share one set of host
+  textures, keyed by address space, address and layout. Guest memory is read
+  and written only when a CPU or another engine touches an image.
+- Shader opcodes 0x01d (PLOP3_SIGN) and 0x38a (ATOMG).
+
+Save point: `logs/totk.snap` (10 GB guest, 8 cores) with `nand/totk.img`, in
+the cave under the castle, card inserted. **Restoring it is not tested yet.**
+
+Open:
+1. Some launches stall at the Nintendo Switch logo. In the audio module, one
+   thread holds a lock and waits forever for an ADSP reply (send at 0x75000,
+   called from 0x17f340); the game waits for that lock. On a stall, set
+   `dump-state` on the t239-ape device with qom-set to log the mailboxes,
+   both interrupt controllers and the ADSP cores.
+2. Performance: measure the cave scene with `T239_PERF`, then the largest cost.
+3. "cannot use target" for 0xa9b96200-0xa9b97e00, and one GL error 0x502.
+4. Not implemented: depth bounds, alpha test, quads, more than one viewport,
+   compute programs with global memory pointers not from a constant buffer.
+
 ## TOTK status (2026-12-22, later): first frames
 
 The game shows "The Legend of Zelda", its loading icon and starts its full
