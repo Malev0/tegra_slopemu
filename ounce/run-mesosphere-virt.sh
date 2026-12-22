@@ -16,9 +16,13 @@ SHOW_DISPLAY="${SHOW_DISPLAY:-0}"
 EXTRA="${EXTRA:-}"
 QMP_PORT="${QMP_PORT:-4444}"
 CALLER_DIR=$PWD
+PAYLOAD_ELF=
+SD_IMAGE=
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --payload-elf)  PAYLOAD_ELF="$2"; shift 2 ;;
+        --sd-image)     SD_IMAGE="$2"; shift 2 ;;
         --image)        IMAGE="$2"; shift 2 ;;
         --log)          LOG="$2"; shift 2 ;;
         --cpus)         CPUS="$2"; shift 2 ;;
@@ -53,7 +57,6 @@ QEMU_ARGS=(
     -cpu "$CPU,cntfrq=$CNTFRQ"
     -smp "$CPUS"
     -m 4G
-    -kernel "$IMAGE"
     -semihosting-config "enable=on,target=native,userspace=on"
     -nic none
     -L "$REPO/pc-bios"
@@ -79,5 +82,37 @@ if [[ ! -f "$SCRIPT_DIR/ounce-hostfs.cfg" ]]; then
 fi
 
 cd "$SCRIPT_DIR"
+if [[ -n $PAYLOAD_ELF ]]; then
+    # T239 IPL contract: linked at 0x80200000, FDT passed in x0.
+    # Use virt raw startup so auxiliary CPUs start as in direct Horizon boot.
+    [[ $PAYLOAD_ELF == /* ]] || PAYLOAD_ELF="$CALLER_DIR/$PAYLOAD_ELF"
+    [[ -n $SD_IMAGE ]] || { echo "--payload-elf requires --sd-image" >&2; exit 2; }
+    [[ $SD_IMAGE == /* ]] || SD_IMAGE="$CALLER_DIR/$SD_IMAGE"
+    [[ -f $SD_IMAGE && -w $SD_IMAGE && -f $PAYLOAD_ELF ]] || exit 2
+    work=$(mktemp -d "${TMPDIR:-/tmp}/t239-boot.XXXXXXXX")
+    trap 'rm -f "$work"/{entry.bin,sd.img,mesosphere-kips.bin,ounce-hostfs.cfg,romfs,dtb}; rmdir "$work"' EXIT
+    ln -s "$SD_IMAGE" "$work/sd.img"
+    ln -s "$IMAGE" "$work/mesosphere-kips.bin"
+    for item in ounce-hostfs.cfg romfs dtb; do
+        ln -s "$SCRIPT_DIR/$item" "$work/$item"
+    done
+    cd "$work"
+    python3 - "$PAYLOAD_ELF" <<'PYTHON'
+import struct, sys
+with open(sys.argv[1], "rb") as f:
+    header = f.read(32)
+if (len(header) != 32 or header[:6] != b"\x7fELF\x02\x01" or
+        struct.unpack_from("<H", header, 18)[0] != 183 or
+        struct.unpack_from("<Q", header, 24)[0] != 0x80200000):
+    sys.exit("Expected a little-endian AArch64 ELF with entry 0x80200000")
+offset = (0x80200000 - 0x84000000) // 4
+with open("entry.bin", "xb") as f:
+    f.write(struct.pack("<I60x", 0x14000000 | (offset & 0x03ffffff)))
+PYTHON
+    QEMU_ARGS+=(-device "loader,file=$PAYLOAD_ELF" -kernel "$work/entry.bin")
+else
+    [[ -z $SD_IMAGE ]] || { echo "--sd-image requires --payload-elf" >&2; exit 2; }
+    QEMU_ARGS+=(-kernel "$IMAGE")
+fi
 # shellcheck disable=SC2086
 exec "$QEMU" "${QEMU_ARGS[@]}" $EXTRA 2>&1 | tee "$LOG"
