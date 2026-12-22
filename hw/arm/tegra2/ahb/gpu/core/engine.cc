@@ -43,6 +43,17 @@ protected:
         i2m_.write(*this, method, value);
     }
 
+    size_t on_write_run(uint32_t method, const uint32_t *data, size_t count, bool increment,
+                        uint32_t shadow_control) override
+    {
+        const size_t n = i2m_.run_length(method, count, increment);
+        if (n) {
+            store_run(method, data, n, increment, shadow_control);
+            i2m_.load_run(data, n);
+        }
+        return n;
+    }
+
     void save_private(SnapWriter &w) const override { i2m_.save(w); }
     bool load_private(SnapReader &r) override { return i2m_.load(r); }
 

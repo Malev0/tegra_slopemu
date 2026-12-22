@@ -7,6 +7,8 @@
 
 #pragma once
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -33,6 +35,18 @@ public:
 
     /* Handles @method of @engine, returns false if it is not an I2M method. */
     bool write(const Engine &engine, uint32_t method, uint32_t value);
+
+    /* How many of @count words written to @method as a run are inline data that is expected. */
+    size_t run_length(uint32_t method, size_t count, bool increment) const
+    {
+        if (method != kLoadInlineData || increment || !active_ ||
+            data_.size() >= expected_words_) {
+            return 0;
+        }
+        return std::min(count, expected_words_ - data_.size());
+    }
+    /* That many words of inline data, at once. */
+    void load_run(const uint32_t *data, size_t n);
 
     void save(SnapWriter &w) const;
     bool load(SnapReader &r);

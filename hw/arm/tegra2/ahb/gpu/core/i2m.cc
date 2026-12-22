@@ -56,6 +56,14 @@ bool InlineToMemory::write(const Engine &engine, uint32_t method, uint32_t value
     }
 }
 
+void InlineToMemory::load_run(const uint32_t *data, size_t n)
+{
+    data_.insert(data_.end(), data, data + n);
+    if (data_.size() >= expected_words_) {
+        finish();
+    }
+}
+
 void InlineToMemory::save(SnapWriter &w) const
 {
     w.boolean(active_);

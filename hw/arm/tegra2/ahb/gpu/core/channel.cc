@@ -183,8 +183,13 @@ void Channel::process_segment(uint64_t va, uint32_t words)
         return;
     }
 
-    for (uint32_t word : buf) {
+    for (size_t i = 0; i < buf.size(); i++) {
+        const uint32_t word = buf[i];
         if (dma_.count != 0) {
+            if (const size_t n = data_run(&buf[i], buf.size() - i)) {
+                i += n - 1;
+                continue;
+            }
             call_method(dma_.subchannel, dma_.method, word, dma_.count == 1);
             if (!dma_.non_incrementing) {
                 dma_.method++;
@@ -227,6 +232,27 @@ void Channel::process_segment(uint64_t va, uint32_t words)
             break;
         }
     }
+}
+
+size_t Channel::data_run(const uint32_t *data, size_t words)
+{
+    Engine *engine = subchannels_[dma_.subchannel];
+    const uint32_t method = dma_.method;
+
+    /* Not the first word of an increment-once run, and every word is traced. */
+    if (dma_.count < 2 || words < 2 || (dma_.increment_once && !dma_.non_incrementing) ||
+        !engine || core_.trace() || method < kFirstEngineMethod || method >= kFirstMacroMethod ||
+        (ampere() && MmeTu104::is_dma_method(method))) {
+        return 0;
+    }
+    const bool increment = !dma_.non_incrementing;
+    const size_t n = engine->write_run(method, data, std::min<size_t>(words, dma_.count),
+                                       increment, host_regs_[kSetMmeShadowRamControl]);
+    if (increment) {
+        dma_.method += n;
+    }
+    dma_.count -= n;
+    return n;
 }
 
 void Channel::call_method(uint32_t subchannel, uint32_t method, uint32_t value, bool last_call)
@@ -563,6 +589,17 @@ bool Channel::mem_write(uint64_t va, const void *buf, size_t len)
         return false;
     }
     return true;
+}
+
+void Channel::mem_write_words(uint64_t va, const uint32_t *words, size_t n)
+{
+    if (n > 1 && memory_.write(va, words, n * sizeof(uint32_t))) {
+        return;
+    }
+    /* One, or part is unmapped: write and report word by word. */
+    for (size_t i = 0; i < n; i++) {
+        mem_write(va + i * sizeof(uint32_t), &words[i], sizeof(uint32_t));
+    }
 }
 
 bool Channel::release_write(uint64_t va, const void *buf, size_t len)

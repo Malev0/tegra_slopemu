@@ -8,6 +8,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 
@@ -63,8 +64,21 @@ public:
             value = shadow_[method];
         }
         before_write(method, value);
-        regs_[method] = value;
+        set_reg(method, value);
         on_write(method, value);
+    }
+    /*
+     * Take the first words of a run of data to @method (and on, if
+     * @increment) at once, with the effect of write() on each. Returns how
+     * many it took, 0 to have them written one by one.
+     */
+    size_t write_run(uint32_t method, const uint32_t *data, size_t count, bool increment,
+                     uint32_t shadow_control)
+    {
+        if (shadow_control == kShadowReplay) {
+            return 0; /* the data is replaced by the shadow's */
+        }
+        return on_write_run(method, data, count, increment, shadow_control);
     }
     uint32_t reg(uint32_t method) const { return regs_[method]; }
     const EngineRegs &regs() const { return regs_; }
@@ -94,14 +108,41 @@ protected:
     /* Before @value is stored in the registers. */
     virtual void before_write(uint32_t method, uint32_t value) { (void)method; (void)value; }
     virtual void on_write(uint32_t method, uint32_t value) { (void)method; (void)value; }
+    virtual size_t on_write_run(uint32_t method, const uint32_t *data, size_t count,
+                                bool increment, uint32_t shadow_control)
+    {
+        (void)method; (void)data; (void)count; (void)increment; (void)shadow_control;
+        return 0;
+    }
+    /* What write() does to the registers, for the @n words of a run. */
+    void store_run(uint32_t method, const uint32_t *data, size_t n, bool increment,
+                   uint32_t shadow_control)
+    {
+        const bool track = shadow_control == kShadowTrack ||
+                           shadow_control == kShadowTrackWithFilter;
+        for (size_t i = 0; i < n; i++) {
+            const uint32_t m = increment ? method + i : method;
+            if (track) {
+                shadow_[m] = data[i];
+            }
+            set_reg(m, data[i]);
+        }
+    }
 
     /* Private state beyond the registers. */
     virtual void save_private(SnapWriter &w) const { (void)w; }
     virtual bool load_private(SnapReader &r) { (void)r; return true; }
 
-    void set_reg(uint32_t method, uint32_t value) { regs_[method] = value; }
+    void set_reg(uint32_t method, uint32_t value)
+    {
+        regs_[method] = value;
+    }
     /* A reset value, in the registers and their shadow copy. */
-    void set_default(uint32_t method, uint32_t value) { regs_[method] = shadow_[method] = value; }
+    void set_default(uint32_t method, uint32_t value)
+    {
+        set_reg(method, value);
+        shadow_[method] = value;
+    }
 
     uint64_t reg64(uint32_t hi_method) const
     {

@@ -122,7 +122,7 @@ protected:
             return;
         }
         if (method >= kCbData0 && method < kCbData0 + 16) {
-            const_buffer_data(value);
+            const_buffer_data(&value, 1);
             return;
         }
         if (method >= kBindGroup0 && method < kBindGroup0 + 8 * kNumStages &&
@@ -177,6 +177,32 @@ protected:
         default:
             break;
         }
+    }
+
+    size_t on_write_run(uint32_t method, const uint32_t *data, size_t count, bool increment,
+                        uint32_t shadow_control) override
+    {
+        if (const size_t n = i2m_.run_length(method, count, increment)) {
+            /* As before_write(): a value that changes the register ends a held draw. */
+            const uint32_t old = reg(method);
+            if (std::any_of(data, data + n, [old](uint32_t v) { return v != old; })) {
+                draw_deferred();
+            }
+            store_run(method, data, n, increment, shadow_control);
+            i2m_.load_run(data, n);
+            return n;
+        }
+        if (method < kCbData0 || method >= kCbData0 + 16) {
+            return 0;
+        }
+        const size_t n = increment ? std::min<size_t>(count, kCbData0 + 16 - method) : count;
+        if (reg(kCbOffset) + 4ull * n > UINT32_MAX) {
+            return 0; /* the offset wraps: word by word */
+        }
+        draw_deferred();
+        store_run(method, data, n, increment, shadow_control);
+        const_buffer_data(data, n);
+        return n;
     }
 
     void flush_pending() override { draw_deferred(); }
@@ -899,15 +925,20 @@ private:
     }
 
     /* Write into the constant buffer being updated and advance the offset. */
-    void const_buffer_data(uint32_t value)
+    void const_buffer_data(const uint32_t *values, size_t n)
     {
-        const uint32_t offset = reg(kCbOffset);
-        if (offset + 4 > reg(kCbSize)) {
-            channel_.log_unimp("3d: constant buffer update past its size");
-        } else {
-            channel_.mem_write(reg64(kCbAddressHigh) + offset, &value, sizeof(value));
+        const uint32_t offset = reg(kCbOffset), size = reg(kCbSize);
+        /* How many of the words end within the size. */
+        const size_t fit = n == 1 ? (offset + 4 <= size ? 1 : 0)
+                           : offset < size ? std::min<size_t>(n, (size - offset) / 4)
+                                           : 0;
+        if (fit) {
+            channel_.mem_write_words(reg64(kCbAddressHigh) + offset, values, fit);
         }
-        set_reg(kCbOffset, offset + 4);
+        if (fit < n) {
+            channel_.log_unimp("3d: constant buffer update past its size");
+        }
+        set_reg(kCbOffset, offset + uint32_t(4 * n));
     }
 
     void bind_const_buffer(uint32_t stage, uint32_t value)
