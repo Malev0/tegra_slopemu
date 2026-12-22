@@ -10,6 +10,7 @@
 #include "semihosting/host-dir.h"
 
 #define LIST_NAME "/.dirlist"
+#define TIMES_NAME "/.filetimes"
 
 static char *list_directory(const char *path)
 {
@@ -36,6 +37,32 @@ static char *list_directory(const char *path)
         }
     }
     return g_string_free(text, FALSE);
+}
+
+/* Local time as a PC writes it to an SD card: seconds since 1970 on its clock. */
+static int64_t local_seconds(int64_t utc)
+{
+    g_autoptr(GDateTime) time = g_date_time_new_from_unix_local(utc);
+
+    return time ? utc + g_date_time_get_utc_offset(time) / G_USEC_PER_SEC : utc;
+}
+
+/* When a file was created, modified and read. */
+static char *file_times(const char *path)
+{
+    GStatBuf st;
+    int64_t created;
+
+    if (g_stat(path, &st) || !S_ISREG(st.st_mode)) {
+        return NULL;
+    }
+    created = st.st_ctime;
+#ifndef _WIN32
+    created = MIN(created, (int64_t)st.st_mtime); /* the last change of the inode */
+#endif
+    return g_strdup_printf("%" PRId64 " %" PRId64 " %" PRId64 "\n",
+                           local_seconds(created), local_seconds(st.st_mtime),
+                           local_seconds(st.st_atime));
 }
 
 /* A file that goes away when it is closed. */
@@ -68,6 +95,16 @@ int host_dir_open(const char *path, int flags, mode_t mode)
     if (g_str_has_suffix(path, LIST_NAME)) {
         g_autofree char *dir = g_strndup(path, strlen(path) - strlen(LIST_NAME));
         g_autofree char *text = list_directory(dir);
+
+        if (!text) {
+            errno = ENOENT;
+            return -1;
+        }
+        return open_temporary(text);
+    }
+    if (g_str_has_suffix(path, TIMES_NAME)) {
+        g_autofree char *file = g_strndup(path, strlen(path) - strlen(TIMES_NAME));
+        g_autofree char *text = file_times(file);
 
         if (!text) {
             errno = ENOENT;
