@@ -87,6 +87,7 @@ public:
     /* Drop every translation. */
     void clear()
     {
+        programs_.clear();
         cache_.clear();
         compute_cache_.clear();
     }
@@ -105,13 +106,40 @@ private:
         Dependencies deps;
         std::shared_ptr<GraphicsPipeline> pipeline; /* nullptr if translation failed; shared with queued draws */
     };
+    using Code = std::shared_ptr<const std::vector<uint64_t>>;
+    /* A program's code as last read, so that it is not hashed for every draw. */
+    struct ProgramKey {
+        uint64_t pdb, address;
+        uint32_t header_bytes;
+        bool sm80;
+        bool operator==(const ProgramKey &) const = default;
+    };
+    struct ProgramKeyHash {
+        size_t operator()(const ProgramKey &k) const
+        {
+            return size_t((k.address ^ (k.pdb << 7) ^ k.header_bytes ^ (uint64_t(k.sm80) << 62)) *
+                          0x9e3779b97f4a7c15ull);
+        }
+    };
+    struct Program {
+        Code code;
+        uint64_t hash = 0; /* of the code */
+        /* write_seq of the code and where it was mapped, as of before it was read. */
+        uint64_t seq = 0;
+        std::vector<uint64_t> pages;
+    };
+    static constexpr size_t kMaxPrograms = 4096;
+
+    /* The program at @address, see read_program(); nullptr code if it cannot be read. */
+    Program find_program(GpuMemory &memory, uint64_t address, bool sm80, uint32_t header_bytes);
+
     /*
      * The same code translates differently depending on what it read, e.g.
      * the type of a texture: keep a translation per combination seen, most
      * recent first.
      */
     struct Entry {
-        std::vector<std::vector<uint64_t>> code;
+        std::array<Code, 6> code; /* per program, null if disabled */
         std::vector<Variant> variants;
     };
     static constexpr size_t kMaxVariants = 32;
@@ -128,9 +156,11 @@ private:
 
     Core &core_;
     std::string dump_dir_;
+    std::unordered_map<ProgramKey, Program, ProgramKeyHash> programs_;
+    std::vector<uint64_t> scratch_code_, scratch_pages_;
     std::unordered_map<uint64_t, Entry> cache_;
     struct ComputeEntry {
-        std::vector<uint64_t> code;
+        Code code;
         std::vector<std::pair<uint64_t, uint32_t>> cbuf_values; /* index/offset, value */
         std::shared_ptr<ComputePipeline> pipeline; /* nullptr if translation failed; shared with queued dispatches */
         bool translated = false;

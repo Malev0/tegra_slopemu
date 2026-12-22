@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <vector>
 
 #include "gpu_core.h"
 
@@ -51,8 +52,13 @@ public:
     /*
      * A number that grows when [va, va + len) is written by anyone, see
      * TegraGpuHost::write_seq. Counts as a read for the observer.
+     *
+     * It follows the physical pages, not the mapping: a caller that must
+     * notice a remap also compares @pages, which gets the physical address
+     * of each piece of the range.
      */
-    bool write_seq(uint64_t va, size_t len, uint64_t &seq);
+    bool write_seq(uint64_t va, size_t len, uint64_t &seq,
+                   std::vector<uint64_t> *pages = nullptr);
 
     bool read32(uint64_t va, uint32_t &out) { return read(va, &out, sizeof(out)); }
     bool write32(uint64_t va, uint32_t value) { return write(va, &value, sizeof(value)); }

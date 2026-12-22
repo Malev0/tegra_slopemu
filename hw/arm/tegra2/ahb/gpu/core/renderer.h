@@ -119,7 +119,7 @@ struct DrawInput {
     const GraphicsPipeline *pipeline = nullptr;
     /* Keeps @pipeline alive while the draw is queued. */
     std::shared_ptr<const GraphicsPipeline> pipeline_owner;
-    EngineRegs regs{};
+    RegsSnapshot regs;
     DrawCall call;
     /* Indices from the first one drawn, in call.index_format. */
     std::vector<uint8_t> indices;

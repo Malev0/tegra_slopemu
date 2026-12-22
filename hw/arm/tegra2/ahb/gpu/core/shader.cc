@@ -556,30 +556,88 @@ ShaderCache::~ShaderCache()
     }
 }
 
+ShaderCache::Program ShaderCache::find_program(GpuMemory &memory, uint64_t address, bool sm80,
+                                              uint32_t header_bytes)
+{
+    const ProgramKey key{ memory.pdb(), address, header_bytes, sm80 };
+    auto it = programs_.find(key);
+    if (it != programs_.end()) {
+        Program &p = it->second;
+        const size_t bytes = p.code->size() * sizeof(uint64_t);
+        uint64_t seq;
+        scratch_pages_.clear();
+        if (memory.write_seq(address, bytes, seq, &scratch_pages_)) {
+            if (seq <= p.seq && scratch_pages_ == p.pages) {
+                return p;
+            }
+            /*
+             * Written, remapped, or memory whose writes are not tracked (it
+             * then always counts as written): the same bytes are the same
+             * program. The end marker stays where it was.
+             */
+            scratch_code_.resize(p.code->size());
+            if (memory.read(address, scratch_code_.data(), bytes) && scratch_code_ == *p.code) {
+                p.seq = seq;
+                p.pages = scratch_pages_;
+                return p;
+            }
+        }
+        programs_.erase(it);
+    }
+
+    const auto read = [&] {
+        return sm80 ? read_program_sm80(memory, address, header_bytes)
+                    : read_program(memory, address);
+    };
+    /* The length first, then write_seq, then the code that is kept: no write goes unnoticed. */
+    const size_t words = read().size();
+    Program p;
+    if (!words) {
+        return p;
+    }
+    const bool tracked =
+        memory.write_seq(address, words * sizeof(uint64_t), p.seq, &p.pages);
+    std::vector<uint64_t> code = read();
+    if (code.empty()) {
+        return Program{};
+    }
+    if (!tracked || code.size() != words) {
+        /* Compare the bytes next time. */
+        p.seq = 0;
+        p.pages.clear();
+    }
+    p.hash = fnv1a(0xcbf29ce484222325ull, code.data(), code.size() * sizeof(uint64_t));
+    p.code = std::make_shared<const std::vector<uint64_t>>(std::move(code));
+    if (programs_.size() >= kMaxPrograms) {
+        programs_.clear();
+    }
+    programs_.emplace(key, p);
+    return p;
+}
+
 const GraphicsPipeline *ShaderCache::get(GpuMemory &memory, const EngineRegs &regs,
                                          const ConstBufferBindings &cbufs, Topology topology)
 {
-    std::vector<std::vector<uint64_t>> code;
+    std::array<Code, kNumPrograms> code;
     uint64_t key = 0xcbf29ce484222325ull;
     for (uint32_t i = 0; i < kNumPrograms; i++) {
         if (!program_enabled(regs, i)) {
-            code.emplace_back();
             continue;
         }
         uint64_t program_base;
         uint32_t program_start;
         program_location(regs, i, program_base, program_start);
-        code.push_back(program_is_sm80(regs, i)
-                           ? read_program_sm80(memory, program_base + program_start,
-                                               kSm80HeaderBytes)
-                           : read_program(memory, program_base + program_start));
-        if (code.back().empty()) {
+        const bool sm80 = program_is_sm80(regs, i);
+        const Program program = find_program(memory, program_base + program_start, sm80,
+                                             sm80 ? kSm80HeaderBytes : 0);
+        code[i] = program.code;
+        if (!code[i]) {
             core_.log_once("gpu: shader: cannot read program %u at 0x%" PRIx64 "+0x%x", i,
                            program_base, program_start);
             return nullptr;
         }
         key = fnv1a(key, &i, sizeof(i));
-        key = fnv1a(key, code.back().data(), code.back().size() * sizeof(uint64_t));
+        key = fnv1a(key, &program.hash, sizeof(program.hash));
     }
     for (uint32_t i = 0; i < 32; i++) {
         const uint32_t type = uint32_t(attribute_type(regs[kVertexAttribFormat0 + i]));
@@ -592,8 +650,14 @@ const GraphicsPipeline *ShaderCache::get(GpuMemory &memory, const EngineRegs &re
     key = fnv1a(key, extra, sizeof(extra));
 
     Entry &entry = cache_[key];
-    if (entry.code != code) {
-        entry.code = std::move(code);
+    bool same = true;
+    for (uint32_t i = 0; i < kNumPrograms && same; i++) {
+        /* Usually the very same vector; contents only after it was read again. */
+        same = entry.code[i] == code[i] ||
+               (entry.code[i] && code[i] && *entry.code[i] == *code[i]);
+    }
+    entry.code = std::move(code);
+    if (!same) {
         entry.variants.clear();
     }
     auto &variants = entry.variants;
@@ -617,18 +681,19 @@ const ComputePipeline *ShaderCache::get_compute(GpuMemory &memory, uint64_t prog
                                                uint32_t shared_memory_size,
                                                uint32_t local_memory_size)
 {
-    std::vector<uint64_t> code = read_program_sm80(memory, program, 0);
-    if (code.empty()) {
+    const Program found = find_program(memory, program, true, 0);
+    const Code &code = found.code;
+    if (!code) {
         core_.log_once("gpu: shader: cannot read compute program at 0x%" PRIx64, program);
         return nullptr;
     }
-    uint64_t key = fnv1a(0xcbf29ce484222325ull, code.data(), code.size() * sizeof(uint64_t));
-    key = fnv1a(key, workgroup.data(), sizeof(workgroup));
+    uint64_t key = fnv1a(found.hash, workgroup.data(), sizeof(workgroup));
     key = fnv1a(key, &shared_memory_size, sizeof(shared_memory_size));
     key = fnv1a(key, &local_memory_size, sizeof(local_memory_size));
 
     ComputeEntry &entry = compute_cache_[key];
-    if (entry.translated && entry.code == code) {
+    if (entry.translated && (entry.code == code || *entry.code == *code)) {
+        entry.code = code;
         bool valid = true;
         for (const auto &[k, value] : entry.cbuf_values) {
             uint32_t now = 0;
@@ -647,17 +712,17 @@ const ComputePipeline *ShaderCache::get_compute(GpuMemory &memory, uint64_t prog
         }
     }
     entry = {};
-    entry.code = std::move(code);
+    entry.code = code;
     entry.translated = true;
     if (core_.uses_msl()) {
         core_.log_once("gpu: shader: unimplemented: compute on the MSL renderer");
         return nullptr;
     }
-    dump_code(key, 6, entry.code);
+    dump_code(key, 6, *entry.code);
 
     auto pipeline = std::make_shared<ComputePipeline>();
     try {
-        ComputeEnvironment env(memory, cbufs, entry.code, program, workgroup, shared_memory_size,
+        ComputeEnvironment env(memory, cbufs, *entry.code, program, workgroup, shared_memory_size,
                                local_memory_size, entry.cbuf_values);
         Shader::Maxwell::Flow::CFG cfg(env, flow_pool_, 8u);
         Shader::IR::Program ir = Shader::Maxwell::TranslateProgram(
@@ -724,7 +789,7 @@ bool ShaderCache::translate(const Entry &entry, Variant &variant, GpuMemory &mem
     try {
         std::array<Shader::IR::Program, kNumPrograms> programs;
         for (uint32_t i = kProgramVertexB; i < kNumPrograms; i++) {
-            if (entry.code[i].empty()) {
+            if (!entry.code[i]) {
                 continue;
             }
             uint64_t base;
@@ -732,9 +797,9 @@ bool ShaderCache::translate(const Entry &entry, Variant &variant, GpuMemory &mem
             program_location(regs, i, base, start);
             const bool sm80 = program_is_sm80(regs, i);
             if (sm80) {
-                dump_code(key, i, entry.code[i]);
+                dump_code(key, i, *entry.code[i]);
             }
-            Environment env(memory, regs, cbufs, i, entry.code[i], base, start, sm80,
+            Environment env(memory, regs, cbufs, i, *entry.code[i], base, start, sm80,
                             variant.deps.textures, variant.deps.cbuf_values);
             /* SM 8.x instruction 0 is at Location 8 (see frontend/sm80/instruction.h). */
             Shader::Maxwell::Flow::CFG cfg(env, flow_pool_,
@@ -750,14 +815,14 @@ bool ShaderCache::translate(const Entry &entry, Variant &variant, GpuMemory &mem
         Shader::Backend::Bindings bindings;
         const Shader::IR::Program *previous = nullptr;
         for (uint32_t i = kProgramVertexB; i < kNumPrograms; i++) {
-            if (entry.code[i].empty()) {
+            if (!entry.code[i]) {
                 continue;
             }
             Shader::IR::Program &program = programs[i];
             const uint32_t stage = i - 1;
             const Shader::RuntimeInfo info = runtime_info(program, previous, regs, topology);
             Shader::Maxwell::ConvertLegacyToGeneric(program, info);
-            const bool next_is_gs = (i == kProgramVertexB && !entry.code[kProgramGeometry].empty());
+            const bool next_is_gs = (i == kProgramVertexB && bool(entry.code[kProgramGeometry]));
             pipeline->glsl[stage] = core_.uses_msl()
                 ? Shader::Backend::MSL::EmitMSL(profile(), info, program, bindings, next_is_gs)
                 : Shader::Backend::GLSL::EmitGLSL(profile(), info, program, bindings);

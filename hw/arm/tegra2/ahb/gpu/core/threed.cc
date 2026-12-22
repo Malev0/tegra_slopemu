@@ -12,6 +12,8 @@
 #include <algorithm>
 #include <cstring>
 #include <cstdio>
+#include <set>
+#include <utility>
 
 #include "channel.h"
 #include "core.h"
@@ -120,7 +122,7 @@ protected:
             return;
         }
         if (method >= kCbData0 && method < kCbData0 + 16) {
-            const_buffer_data(value);
+            const_buffer_data(&value, 1);
             return;
         }
         if (method >= kBindGroup0 && method < kBindGroup0 + 8 * kNumStages &&
@@ -175,6 +177,32 @@ protected:
         default:
             break;
         }
+    }
+
+    size_t on_write_run(uint32_t method, const uint32_t *data, size_t count, bool increment,
+                        uint32_t shadow_control) override
+    {
+        if (const size_t n = i2m_.run_length(method, count, increment)) {
+            /* As before_write(): a value that changes the register ends a held draw. */
+            const uint32_t old = reg(method);
+            if (std::any_of(data, data + n, [old](uint32_t v) { return v != old; })) {
+                draw_deferred();
+            }
+            store_run(method, data, n, increment, shadow_control);
+            i2m_.load_run(data, n);
+            return n;
+        }
+        if (method < kCbData0 || method >= kCbData0 + 16) {
+            return 0;
+        }
+        const size_t n = increment ? std::min<size_t>(count, kCbData0 + 16 - method) : count;
+        if (reg(kCbOffset) + 4ull * n > UINT32_MAX) {
+            return 0; /* the offset wraps: word by word */
+        }
+        draw_deferred();
+        store_run(method, data, n, increment, shadow_control);
+        const_buffer_data(data, n);
+        return n;
     }
 
     void flush_pending() override { draw_deferred(); }
@@ -416,12 +444,7 @@ private:
                 stages |= 1u << ((reg(kPipeline0 + 0x10 * i) >> 4) & 0xf);
             }
         }
-        channel_.log_once("3d: draw topology %u%s%s, instances %s, programs 0x%x, rt0 format 0x%x",
-                          uint32_t(call.topology),
-                          call.indexed ? ", indexed" : "",
-                          call.inline_indices.empty() ? "" : " inline",
-                          call.instance_count > 1 ? "many" : "1", stages,
-                          reg(kRenderTarget0 + uint32_t(kRtFormat)));
+        log_draw(call, stages);
         const GraphicsPipeline *pipeline = channel_.core().shaders().get(
             channel_.memory(), regs(), const_buffers_, call.topology);
         if (!pipeline) {
@@ -431,6 +454,25 @@ private:
                        uint32_t(call.topology), call.first, call.count, call.instance_count,
                        call.indexed);
         execute(call, *pipeline);
+    }
+
+    /* Log each kind of draw once, formatting nothing for one seen before. */
+    void log_draw(const DrawCall &call, uint32_t stages)
+    {
+        const uint32_t format = reg(kRenderTarget0 + uint32_t(kRtFormat));
+        const bool indexed = call.indexed, inlined = !call.inline_indices.empty();
+        const bool many = call.instance_count > 1;
+        const std::pair<uint64_t, uint32_t> kind{
+            uint64_t(call.topology) | uint64_t(indexed) << 32 | uint64_t(inlined) << 33 |
+                uint64_t(many) << 34,
+            format,
+        };
+        if (!logged_draws_.insert({ kind, stages }).second) {
+            return;
+        }
+        channel_.log_once("3d: draw topology %u%s%s, instances %s, programs 0x%x, rt0 format 0x%x",
+                          uint32_t(call.topology), indexed ? ", indexed" : "",
+                          inlined ? " inline" : "", many ? "many" : "1", stages, format);
     }
 
     /* Gather what the draw reads and have the renderer draw. */
@@ -444,7 +486,7 @@ private:
         DrawInput in;
         in.pipeline = &pipeline;
         in.pipeline_owner = pipeline.shared_from_this();
-        in.regs = regs();
+        in.regs = snapshot();
         in.call = call;
 
         RenderTargetCache &targets = core.targets();
@@ -462,7 +504,8 @@ private:
             RenderTargetData &t = in.targets[i];
             t.id = targets.acquire(memory, surface, format);
             t.height = surface.height;
-            if (getenv("T239_GPU_RT_LOG")) {
+            static const bool rt_log = std::getenv("T239_GPU_RT_LOG") != nullptr;
+            if (rt_log) {
                 uint64_t left = 0;
                 const auto pa = memory.translate(surface.address, true, left);
                 channel_.log_once("3d: rt%u va 0x%llx pa 0x%llx %ux%u format 0x%x tile 0x%x", i,
@@ -882,15 +925,20 @@ private:
     }
 
     /* Write into the constant buffer being updated and advance the offset. */
-    void const_buffer_data(uint32_t value)
+    void const_buffer_data(const uint32_t *values, size_t n)
     {
-        const uint32_t offset = reg(kCbOffset);
-        if (offset + 4 > reg(kCbSize)) {
-            channel_.log_unimp("3d: constant buffer update past its size");
-        } else {
-            channel_.mem_write(reg64(kCbAddressHigh) + offset, &value, sizeof(value));
+        const uint32_t offset = reg(kCbOffset), size = reg(kCbSize);
+        /* How many of the words end within the size. */
+        const size_t fit = n == 1 ? (offset + 4 <= size ? 1 : 0)
+                           : offset < size ? std::min<size_t>(n, (size - offset) / 4)
+                                           : 0;
+        if (fit) {
+            channel_.mem_write_words(reg64(kCbAddressHigh) + offset, values, fit);
         }
-        set_reg(kCbOffset, offset + 4);
+        if (fit < n) {
+            channel_.log_unimp("3d: constant buffer update past its size");
+        }
+        set_reg(kCbOffset, offset + uint32_t(4 * n));
     }
 
     void bind_const_buffer(uint32_t stage, uint32_t value)
@@ -1158,6 +1206,8 @@ private:
     DrawCall pending_;
     std::vector<uint32_t> inline_indices_;
     ConstBufferBindings const_buffers_;
+    /* The draws log_draw() has seen: (topology and flags, format), programs. */
+    std::set<std::pair<std::pair<uint64_t, uint32_t>, uint32_t>> logged_draws_;
 };
 
 } // namespace

@@ -13,6 +13,7 @@
 
 #include <cinttypes>
 #include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -560,6 +561,7 @@ public:
         if (draw_log && draw_logs_ < 400) {
             static const bool no_tests = std::getenv("T239_GPU_DRAW_NOTESTS") != nullptr;
             if (no_tests) {
+                state_valid_ = false;
                 glDisable(GL_DEPTH_TEST);
                 glDisable(GL_CULL_FACE);
                 glDisable(GL_STENCIL_TEST);
@@ -640,10 +642,7 @@ public:
         if (use_ring_) {
             ring_.end_draw();
         }
-        const GLenum error = glGetError();
-        if (error != GL_NO_ERROR) {
-            core_.log_once("gpu: gl: error 0x%x after a draw", error);
-        }
+        check_errors_after("a draw");
         evict_textures(in);
         return true;
     }
@@ -696,6 +695,7 @@ public:
             t.format = format;
             t.width = width;
             t.height = height;
+            t.serial = ++target_serial_;
         }
         if (raw) {
             detiler_.to_linear(surface, 1, raw->data(), raw->size());
@@ -777,7 +777,8 @@ public:
         const Target &t = it->second;
         glNamedFramebufferTexture(clear_fbo_, GL_COLOR_ATTACHMENT0, t.texture, 0);
         glNamedFramebufferDrawBuffer(clear_fbo_, GL_COLOR_ATTACHMENT0);
-        /* Draws set all of this state again. */
+        /* The next draw sets all of this state again. */
+        state_valid_ = false;
         glDisable(GL_RASTERIZER_DISCARD);
         glEnablei(GL_SCISSOR_TEST, 0);
         glScissorIndexed(0, c.x0, c.y0, c.x1 - c.x0, c.y1 - c.y0);
@@ -799,6 +800,13 @@ public:
         if (it != targets_.end()) {
             glDeleteTextures(1, &it->second.texture);
             targets_.erase(it);
+        }
+    }
+
+    void flush() override
+    {
+        if (errors_unchecked_) {
+            log_errors("in a submission");
         }
     }
 
@@ -844,11 +852,39 @@ private:
                 glGetNamedBufferSubData(ssbos_[i], 0, b.data.size(), b.data.data());
             }
         }
-        const GLenum error = glGetError();
-        if (error != GL_NO_ERROR) {
-            core_.log_once("gpu: gl: error 0x%x after a dispatch", error);
-        }
+        check_errors_after("a dispatch");
         return true;
+    }
+
+    /*
+     * glGetError can wait for the driver's thread: once per submission,
+     * unless T239_GPU_GL_CHECK=1 asks which draw or dispatch failed.
+     */
+    void check_errors_after(const char *what)
+    {
+        static const bool each = [] {
+            const char *e = std::getenv("T239_GPU_GL_CHECK");
+            return e && *e && *e != '0';
+        }();
+        if (!each) {
+            errors_unchecked_ = true;
+            return;
+        }
+        const std::string when = std::string("after ") + what;
+        log_errors(when.c_str());
+    }
+
+    void log_errors(const char *when)
+    {
+        errors_unchecked_ = false;
+        /* One flag per kind of error; the bound is for a lost context. */
+        for (int i = 0; i < 16; i++) {
+            const GLenum error = glGetError();
+            if (error == GL_NO_ERROR) {
+                break;
+            }
+            core_.log_once("gpu: gl: error 0x%x %s", error, when);
+        }
     }
 
     GLuint get_compute_program(const ComputePipeline &pipeline)
@@ -953,33 +989,85 @@ private:
     bool bind_targets(DrawInput &in)
     {
         GLenum buffers[kNumRenderTargets];
-        bool any = false;
+        bool any = false, changed = false;
         for (uint32_t i = 0; i < kNumRenderTargets; i++) {
             auto it = in.targets[i].id ? targets_.find(in.targets[i].id) : targets_.end();
-            if (it == targets_.end()) {
-                buffers[i] = GL_NONE;
-                glNamedFramebufferTexture(fbo_, GL_COLOR_ATTACHMENT0 + i, 0, 0);
-                continue;
+            const bool present = it != targets_.end();
+            /*
+             * A new texture has a new serial, even if it reuses a name: what
+             * is attached is only replaced when that differs.
+             */
+            const uint64_t serial = present ? it->second.serial : 0;
+            if (serial != attached_[i]) {
+                glNamedFramebufferTexture(fbo_, GL_COLOR_ATTACHMENT0 + i,
+                                          present ? it->second.texture : 0, 0);
+                attached_[i] = serial;
+                changed = true;
             }
-            glNamedFramebufferTexture(fbo_, GL_COLOR_ATTACHMENT0 + i, it->second.texture, 0);
-            buffers[i] = GL_COLOR_ATTACHMENT0 + i;
-            any = true;
+            buffers[i] = present ? GL_COLOR_ATTACHMENT0 + i : GL_NONE;
+            any |= present;
+        }
+        if (changed) {
+            fbo_status_ = 0;
         }
         if (!any) {
             return false;
         }
-        glNamedFramebufferDrawBuffers(fbo_, kNumRenderTargets, buffers);
-        const GLenum status = glCheckNamedFramebufferStatus(fbo_, GL_FRAMEBUFFER);
-        if (status != GL_FRAMEBUFFER_COMPLETE) {
-            core_.log_once("gpu: gl: framebuffer incomplete: 0x%x", status);
+        if (!fbo_status_) {
+            glNamedFramebufferDrawBuffers(fbo_, kNumRenderTargets, buffers);
+            fbo_status_ = glCheckNamedFramebufferStatus(fbo_, GL_FRAMEBUFFER);
+        }
+        if (fbo_status_ != GL_FRAMEBUFFER_COMPLETE) {
+            core_.log_once("gpu: gl: framebuffer incomplete: 0x%x", fbo_status_);
             return false;
         }
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo_);
         return true;
     }
 
+    /* Every register set_state() reads, as (first, count). */
+    static constexpr std::pair<uint32_t, uint32_t> kStateRegs[] = {
+        { kRasterizeEnable, 1 },     { kViewportTransform0, 6 },
+        { kDepthMode, 1 },           { kScissor0, 3 },
+        { kColorMaskCommon, 1 },     { kSurfaceClip, 2 },
+        { kDepthTestEnable, 1 },     { kBlendPerTargetEnabled, 1 },
+        { kBlendColor, 4 },          { kBlend, 8 },
+        { kBlendEnable0, kNumRenderTargets },
+        { kWindowOrigin, 1 },        { kZetaEnable, 1 },
+        { kFramebufferSrgb, 1 },     { kPrimitiveRestartEnable, 1 },
+        { kPrimitiveRestartIndex, 1 },
+        { kViewportScaleOffsetEnabled, 1 },
+        { kCullEnable, 1 },          { kFrontFace, 1 },
+        { kCullFace, 1 },            { kColorMask0, kNumRenderTargets },
+        { kBlendPerTarget0, 8 * kNumRenderTargets },
+    };
+    static constexpr size_t kStateWords = [] {
+        size_t n = 1; /* the target height */
+        for (const auto &range : kStateRegs) {
+            n += range.second;
+        }
+        return n;
+    }();
+
     void set_state(const EngineRegs &r, uint32_t target_height)
     {
+        /*
+         * Draws mostly leave this state alone: compare what it is made from.
+         * clear_target() and the draw log change it, and say so.
+         */
+        std::array<uint32_t, kStateWords> state;
+        size_t n = 0;
+        state[n++] = target_height;
+        for (const auto &[first, count] : kStateRegs) {
+            std::copy_n(r.begin() + first, count, state.begin() + n);
+            n += count;
+        }
+        if (state_valid_ && state == state_) {
+            return;
+        }
+        state_ = state;
+        state_valid_ = true;
+
         if (r[kRasterizeEnable]) {
             glDisable(GL_RASTERIZER_DISCARD);
         } else {
@@ -1055,7 +1143,8 @@ private:
             glDisablei(GL_SCISSOR_TEST, 0);
         }
 
-        if (r[kZetaEnable] && r[kDepthTestEnable]) {
+        if (r[kZetaEnable] && r[kDepthTestEnable] && !depth_test_logged_) {
+            depth_test_logged_ = true;
             core_.log_once("gpu: gl: unimplemented: depth test");
         }
         glDisable(GL_DEPTH_TEST);
@@ -1335,6 +1424,7 @@ private:
     };
 
     struct Target {
+        uint64_t serial = 0; /* of @texture, never reused */
         GLuint texture = 0;
         uint32_t format = 0;
         uint32_t width = 0;
@@ -1355,6 +1445,14 @@ private:
     GLuint vao_ = 0;
     GLuint fbo_ = 0;
     GLuint clear_fbo_ = 0;
+    /* What fbo_ has attached (target serials), and its status, 0 if not checked. */
+    uint64_t attached_[kNumRenderTargets] = {};
+    GLenum fbo_status_ = 0;
+    uint64_t target_serial_ = 0;
+    std::array<uint32_t, kStateWords> state_{};
+    bool state_valid_ = false; /* the GL state is that of state_ */
+    bool depth_test_logged_ = false;
+    bool errors_unchecked_ = false;
     GLuint index_buffer_ = 0;
     GLuint stream_buffers_[kNumVertexStreams] = {};
     struct UboSlot {

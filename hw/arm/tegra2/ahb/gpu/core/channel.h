@@ -47,6 +47,8 @@ public:
     void flush_pending();
     bool wait(const std::function<bool()> &ready);
     bool mem_write(uint64_t va, const void *buf, size_t len);
+    /* mem_write() of each of @n words from @va on, at once where that is the same. */
+    void mem_write_words(uint64_t va, const uint32_t *words, size_t n);
     /* A semaphore release: whatever was rendered becomes visible in memory first. */
     bool release_write(uint64_t va, const void *buf, size_t len);
     uint64_t timestamp() const;
@@ -66,6 +68,8 @@ private:
     };
 
     void process_segment(uint64_t va, uint32_t words);
+    /* Hand the engine a run of data at once if it takes it; the words used. */
+    size_t data_run(const uint32_t *data, size_t words);
     void call_method(uint32_t subchannel, uint32_t method, uint32_t value, bool last_call);
     void host_method(uint32_t method, uint32_t value);
     void macro_call(Engine &engine, uint32_t method, uint32_t value, bool last_call);
