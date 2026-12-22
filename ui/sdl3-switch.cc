@@ -11,12 +11,21 @@
 #include "sdl3-switch.h"
 
 #include <cstdint>
+#include <cstdlib>
 #include <string>
+
+#include <glib.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
 
 #define IMGUI_DEFINE_MATH_OPERATORS
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "sdl3-qmp.h"
+#include "hw/arm/t239_dram.h"
 
 namespace {
 
@@ -224,6 +233,201 @@ void joycons_window()
     ImGui::End();
 }
 
+/* The Switch 2 machine: virt with the T239 map. */
+bool is_t239()
+{
+    static int t239 = -1;
+
+    if (t239 < 0) {
+        sdl3::Json value;
+        t239 = sdl3::qom_get("/machine", "t239-memmap", &value) && value.boolean;
+    }
+    return t239;
+}
+
+struct DramChoice {
+    unsigned gib;
+    std::string part; /* or T239_DRAM_CUSTOM */
+    unsigned mhz;     /* a custom DRAM's maximum clock */
+
+    bool custom() const { return part == T239_DRAM_CUSTOM; }
+};
+
+/* What this machine was started with. */
+DramChoice running_dram()
+{
+    DramChoice c = { 0, T239_DRAM_CUSTOM, T239_DRAM_DEFAULT_MHZ };
+    sdl3::Json value;
+
+    if (sdl3::qmp("query-memory-size-summary", "", &value) && value.get("base-memory")) {
+        c.gib = strtoull(value.get("base-memory")->text.c_str(), nullptr, 10) >> 30;
+    }
+    if (sdl3::qom_get("/machine", "t239-dram", &value)) {
+        c.part = value.text;
+    }
+    if (sdl3::qom_get("/machine", "t239-dram-max-mhz", &value) && atoi(value.text.c_str())) {
+        c.mhz = atoi(value.text.c_str());
+    }
+    return c;
+}
+
+std::string dram_settings_path()
+{
+    char *path = g_build_filename(g_get_user_config_dir(), "slopemu", "memory.ini", nullptr);
+    std::string s = path;
+
+    g_free(path);
+    return s;
+}
+
+/* The choice for the next cold boot, or @running if none has been stored. */
+DramChoice stored_dram(const DramChoice &running)
+{
+    DramChoice c = running;
+    GKeyFile *ini = g_key_file_new();
+
+    if (g_key_file_load_from_file(ini, dram_settings_path().c_str(), G_KEY_FILE_NONE, nullptr)) {
+        int gib = g_key_file_get_integer(ini, "memory", "ram_gib", nullptr);
+        int mhz = g_key_file_get_integer(ini, "memory", "max_mhz", nullptr);
+        char *part = g_key_file_get_string(ini, "memory", "dram", nullptr);
+
+        if (gib) {
+            c.gib = gib;
+        }
+        if (mhz) {
+            c.mhz = mhz;
+        }
+        if (part) {
+            c.part = part;
+            g_free(part);
+        }
+    }
+    g_key_file_free(ini);
+    return c;
+}
+
+void store_dram(const DramChoice &c)
+{
+    std::string path = dram_settings_path();
+    char *dir = g_path_get_dirname(path.c_str());
+    GKeyFile *ini = g_key_file_new();
+    GError *error = nullptr;
+
+    g_key_file_set_integer(ini, "memory", "ram_gib", c.gib);
+    g_key_file_set_string(ini, "memory", "dram", c.part.c_str());
+    g_key_file_set_integer(ini, "memory", "max_mhz", c.mhz);
+    g_mkdir_with_parents(dir, 0755);
+    if (!g_key_file_save_to_file(ini, path.c_str(), &error)) {
+        g_warning("Cannot save the DRAM choice: %s", error->message);
+        g_error_free(error);
+    }
+    g_key_file_free(ini);
+    g_free(dir);
+}
+
+uint64_t host_free_bytes()
+{
+#ifdef _WIN32
+    MEMORYSTATUSEX status = {};
+
+    status.dwLength = sizeof(status);
+    return GlobalMemoryStatusEx(&status) ? status.ullAvailPhys : UINT64_MAX;
+#else
+    return uint64_t(sysconf(_SC_AVPHYS_PAGES)) * sysconf(_SC_PAGESIZE);
+#endif
+}
+
+/* A menu entry for @gib of RAM, noting a pending choice and a host short of memory. */
+bool dram_item(std::string label, unsigned gib, bool active, bool pending)
+{
+    if ((uint64_t(gib) << 30) > host_free_bytes()) {
+        label += "  ! over free host RAM";
+    }
+    if (pending && !active) {
+        label += "  (next cold boot)";
+    }
+    return ImGui::MenuItem(label.c_str(), nullptr, active);
+}
+
+void t239_custom_dram_menu(const DramChoice &running, const DramChoice &stored)
+{
+    static const unsigned sizes[] = { 4, 6, 8, 10, 12, 16, 24 };
+    static int gib, mhz; /* the input fields */
+
+    if (ImGui::IsWindowAppearing()) {
+        gib = stored.gib;
+        mhz = stored.mhz;
+    }
+    for (unsigned size : sizes) {
+        if (dram_item(std::to_string(size) + " GB", size,
+                      running.custom() && running.gib == size,
+                      stored.custom() && stored.gib == size)) {
+            store_dram({ size, T239_DRAM_CUSTOM, stored.mhz });
+        }
+    }
+    ImGui::Separator();
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 6);
+    ImGui::InputInt("GB##size", &gib);
+    ImGui::SameLine();
+    ImGui::BeginDisabled(gib < T239_DRAM_MIN_GIB || gib > T239_DRAM_MAX_GIB);
+    if (ImGui::Button("Set##size")) {
+        store_dram({ unsigned(gib), T239_DRAM_CUSTOM, stored.mhz });
+    }
+    ImGui::EndDisabled();
+    ImGui::TextDisabled("%d to %d GB%s", T239_DRAM_MIN_GIB, T239_DRAM_MAX_GIB,
+                        gib > 0 && (uint64_t(gib) << 30) > host_free_bytes() ?
+                        "; more than the host has free" : "");
+    ImGui::Separator();
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 6);
+    ImGui::InputInt("MHz max clock", &mhz, 0);
+    ImGui::SameLine();
+    ImGui::BeginDisabled(mhz < T239_DRAM_MIN_MHZ || mhz > T239_DRAM_MAX_MHZ);
+    if (ImGui::Button("Set##mhz")) {
+        store_dram({ stored.gib, T239_DRAM_CUSTOM, unsigned(mhz) });
+    }
+    ImGui::EndDisabled();
+    ImGui::TextDisabled("%d to %d MHz, now %u", T239_DRAM_MIN_MHZ, T239_DRAM_MAX_MHZ,
+                        running.mhz);
+}
+
+void t239_hardware_menu()
+{
+    if (!ImGui::BeginMenu("Hardware")) {
+        return;
+    }
+    if (ImGui::BeginMenu("DRAM")) {
+        const DramChoice running = running_dram();
+        const DramChoice stored = stored_dram(running);
+
+        ImGui::TextDisabled("A choice applies at the next cold boot");
+        for (const T239DramModule &m : t239_dram_modules) {
+            std::string label = std::string(m.vendor) + " " + m.part + "  " +
+                                std::to_string(m.size_gib) + " GB, " +
+                                std::to_string(m.max_mhz) + " MHz" +
+                                (m.confirmed ? "" : " (unconfirmed)");
+            if (dram_item(label, m.size_gib, running.part == m.part, stored.part == m.part)) {
+                store_dram({ m.size_gib, m.part, stored.mhz });
+            }
+        }
+        ImGui::Separator();
+        std::string label = "Custom";
+        if (running.custom()) {
+            label += " (" + std::to_string(running.gib) + " GB active)";
+        }
+        if (stored.custom() && (!running.custom() || stored.gib != running.gib ||
+                                stored.mhz != running.mhz)) {
+            label += " (" + std::to_string(stored.gib) + " GB next)";
+        }
+        /* The id stays put while the label changes. */
+        if (ImGui::BeginMenu((label + "###custom").c_str())) {
+            t239_custom_dram_menu(running, stored);
+            ImGui::EndMenu();
+        }
+        ImGui::EndMenu();
+    }
+    ImGui::EndMenu();
+}
+
 } // namespace
 
 void sdl3_switch_menu(void)
@@ -252,6 +456,10 @@ extern const char *tegra_emc_dram_label(int idx) __attribute__((weak));
 
 void sdl3_hardware_menu(void)
 {
+    if (is_t239()) {
+        t239_hardware_menu();
+        return;
+    }
     if (!is_switch() || !tegra_emc_dram_count) {
         return;
     }
