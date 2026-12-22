@@ -4,12 +4,17 @@
 #include <array>
 #include <cassert>
 #include <cstdio>
+#include <memory>
 #include <span>
+#include <vector>
 
+#include "shader_recompiler/exception.h"
+#include "shader_recompiler/frontend/ir/ir_emitter.h"
 #include "shader_recompiler/frontend/maxwell/structured_control_flow.h"
 #include "shader_recompiler/frontend/maxwell/translate_program.h"
 #include "shader_recompiler/frontend/sm80/instruction.h"
 #include "shader_recompiler/host_translate_info.h"
+#include "shader_recompiler/ir_opt/passes.h"
 
 namespace {
 using namespace Shader;
@@ -152,11 +157,195 @@ void VerifyPointerTracking() {
     assert(buffers.size() == 1 && buffers[0].cbuf_index == 0 && buffers[0].cbuf_offset == 0x190);
     assert(!buffers[0].is_written);
 }
+
+// IR built by hand for the storage buffer pass: blocks in program order and their syntax list.
+struct PointerProgram {
+    ObjectPool<IR::Inst> inst_pool;
+    std::vector<std::unique_ptr<IR::Block>> blocks;
+    IR::Program program;
+
+    IR::Block* Block() {
+        blocks.push_back(std::make_unique<IR::Block>(inst_pool));
+        return blocks.back().get();
+    }
+    void Place(IR::Block* block) {
+        auto& node{program.syntax_list.emplace_back()};
+        node.type = IR::AbstractSyntaxNode::Type::Block;
+        node.data.block = block;
+        program.post_order_blocks.insert(program.post_order_blocks.begin(), block);
+    }
+    void If(const IR::U1& cond, IR::Block* body, IR::Block* merge) {
+        auto& node{program.syntax_list.emplace_back()};
+        node.type = IR::AbstractSyntaxNode::Type::If;
+        node.data.if_node = {cond, body, merge};
+    }
+    void EndIf(IR::Block* merge) {
+        auto& node{program.syntax_list.emplace_back()};
+        node.type = IR::AbstractSyntaxNode::Type::EndIf;
+        node.data.end_if.merge = merge;
+    }
+    void Run() {
+        program.stage = Stage::Compute;
+        HostTranslateInfo host_info{};
+        host_info.min_ssbo_alignment = 256;
+        Optimization::GlobalMemoryToStorageBufferPass(program, host_info);
+    }
+    bool Rejects() {
+        try {
+            Run();
+        } catch (const NotImplementedException&) {
+            return true;
+        }
+        return false;
+    }
+    std::vector<u32> Buffers() const {
+        std::vector<u32> offsets;
+        for (const auto& buffer : program.info.storage_buffers_descriptors) {
+            offsets.push_back(buffer.cbuf_offset);
+        }
+        return offsets;
+    }
+    size_t Count(IR::Opcode opcode) const {
+        size_t count{};
+        for (const auto& block : blocks) {
+            for (const IR::Inst& inst : *block) {
+                count += inst.GetOpcode() == opcode;
+            }
+        }
+        return count;
+    }
+};
+
+IR::U32 Cbuf(IR::IREmitter& ir, u32 offset) {
+    return ir.GetCbuf(ir.Imm32(0), ir.Imm32(offset));
+}
+
+IR::U64 Address(IR::IREmitter& ir, const IR::U32& low, const IR::U32& high) {
+    return ir.PackUint2x32(ir.CompositeConstruct(low, high));
+}
+
+IR::U32 Phi(IR::Block* block, IR::Block* first_block, const IR::U32& first, IR::Block* second_block,
+            const IR::U32& second) {
+    IR::Inst& phi{*block->PrependNewInst(block->begin(), IR::Opcode::Phi)};
+    phi.SetFlags(IR::Type::U32);
+    phi.AddPhiOperand(first_block, first);
+    phi.AddPhiOperand(second_block, second);
+    return IR::U32{IR::Value{&phi}};
+}
+
+// "@P address; @P load": the register holds another pointer when P is false. The two predicated
+// instructions have their own blocks, with conditions that are only equal as expressions.
+void VerifyPredicatedPointer(bool same_predicate) {
+    PointerProgram test;
+    IR::Block* const header{test.Block()};
+    IR::Block* const compute{test.Block()};
+    IR::Block* const join{test.Block()};
+    IR::Block* const access{test.Block()};
+    IR::Block* const end{test.Block()};
+
+    IR::IREmitter ir{*header};
+    const IR::U1 p{ir.INotEqual(Cbuf(ir, 0x20), ir.Imm32(0))};
+    const IR::U1 q{ir.INotEqual(Cbuf(ir, 0x24), ir.Imm32(0))};
+    const IR::U32 old_low{Cbuf(ir, 0x160)};
+    const IR::U32 old_high{Cbuf(ir, 0x164)};
+    const IR::U1 first_cond{ir.ConditionRef(ir.LogicalNot(p))};
+    test.Place(header);
+    test.If(first_cond, compute, join);
+    test.Place(compute);
+    IR::IREmitter compute_ir{*compute};
+    const IR::U32 new_low{Cbuf(compute_ir, 0x168)};
+    const IR::U32 new_high{Cbuf(compute_ir, 0x16c)};
+    test.EndIf(join);
+    test.Place(join);
+    const IR::U32 low{Phi(join, header, old_low, compute, new_low)};
+    const IR::U32 high{Phi(join, header, old_high, compute, new_high)};
+    IR::IREmitter join_ir{*join};
+    const IR::U1 second_cond{
+        join_ir.ConditionRef(join_ir.LogicalNot(same_predicate ? p : q))};
+    test.If(second_cond, access, end);
+    test.Place(access);
+    IR::IREmitter access_ir{*access};
+    static_cast<void>(access_ir.LoadGlobal32(Address(access_ir, low, high)));
+    test.EndIf(end);
+    test.Place(end);
+
+    if (same_predicate) {
+        test.Run();
+        assert(test.Buffers() == std::vector<u32>{0x168});
+    } else {
+        assert(test.Rejects());
+    }
+}
+
+// A loop that adds a 64-bit stride from the constant buffer to its pointer.
+void VerifyPointerStride() {
+    PointerProgram test;
+    IR::Block* const header{test.Block()};
+    IR::Block* const body{test.Block()};
+    IR::Block* const latch{test.Block()};
+    IR::Block* const end{test.Block()};
+
+    IR::IREmitter ir{*header};
+    const IR::U32 base_low{Cbuf(ir, 0x178)};
+    const IR::U32 base_high{Cbuf(ir, 0x17c)};
+    test.Place(header);
+    test.Place(body);
+    IR::Inst& low_phi{*body->PrependNewInst(body->begin(), IR::Opcode::Phi)};
+    IR::Inst& high_phi{*body->PrependNewInst(body->begin(), IR::Opcode::Phi)};
+    low_phi.SetFlags(IR::Type::U32);
+    high_phi.SetFlags(IR::Type::U32);
+    low_phi.AddPhiOperand(header, base_low);
+    high_phi.AddPhiOperand(header, base_high);
+    const IR::U32 low{IR::Value{&low_phi}};
+    const IR::U32 high{IR::Value{&high_phi}};
+    IR::IREmitter body_ir{*body};
+    static_cast<void>(body_ir.LoadGlobal32(Address(body_ir, low, high)));
+    test.Place(latch);
+    IR::IREmitter latch_ir{*latch};
+    low_phi.AddPhiOperand(latch, latch_ir.IAdd(low, Cbuf(latch_ir, 0x170)));
+    high_phi.AddPhiOperand(latch, latch_ir.IAdd(high, Cbuf(latch_ir, 0x174)));
+    test.Place(end);
+
+    test.Run();
+    assert(test.Buffers() == std::vector<u32>{0x178});
+}
+
+// A pointer that is one of two: a load reads both buffers, a write cannot.
+void VerifyPointerSelect(bool write) {
+    PointerProgram test;
+    IR::Block* const block{test.Block()};
+    IR::IREmitter ir{*block};
+    const IR::U1 cond{ir.INotEqual(Cbuf(ir, 0x20), ir.Imm32(0))};
+    const IR::U32 low{ir.Select(cond, Cbuf(ir, 0x1f8), Cbuf(ir, 0x1e8))};
+    const IR::U32 high{ir.Select(cond, Cbuf(ir, 0x1fc), Cbuf(ir, 0x1ec))};
+    const IR::U64 address{Address(ir, ir.IAdd(ir.Imm32(64), IR::U32{low}), high)};
+    if (write) {
+        ir.WriteGlobal32(address, ir.Imm32(1));
+    } else {
+        static_cast<void>(ir.LoadGlobalU16(address));
+    }
+    test.Place(block);
+
+    if (write) {
+        assert(test.Rejects());
+        return;
+    }
+    test.Run();
+    assert((test.Buffers() == std::vector<u32>{0x1e8, 0x1f8}));
+    assert(test.Count(IR::Opcode::LoadStorageU16) == 2);
+    // The two offsets and the result
+    assert(test.Count(IR::Opcode::SelectU32) == 2 + 3);
+}
 } // namespace
 
 int main() {
     VerifyCopyAndMatrixIR();
     VerifyGlobalAddresses();
     VerifyPointerTracking();
-    std::puts("SM80 copy branches, matrix load and multiply, cache barrier, global addresses and pointers passed");
+    VerifyPredicatedPointer(true);
+    VerifyPredicatedPointer(false);
+    VerifyPointerStride();
+    VerifyPointerSelect(false);
+    VerifyPointerSelect(true);
+    std::puts("SM80 copy branches, matrix load and multiply, cache barrier, global addresses and pointer tracking passed");
 }

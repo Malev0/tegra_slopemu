@@ -2,7 +2,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <map>
 #include <optional>
+#include <set>
+#include <span>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -25,11 +29,19 @@ struct StorageBufferAddr {
     u32 offset;
 };
 
+/// A load whose pointer is one of two: storage_buffer of the instruction if the condition holds,
+/// and this other one if not
+struct Alternative {
+    IR::U1 condition;
+    StorageBufferAddr storage_buffer;
+};
+
 /// Block iterator to a global memory instruction and the storage buffer it uses
 struct StorageInst {
     StorageBufferAddr storage_buffer;
     IR::Inst* inst;
     IR::Block* block;
+    std::optional<Alternative> alternative{};
 };
 
 /// Bias towards a certain range of constant buffers when looking for storage buffers
@@ -363,18 +375,185 @@ std::optional<StorageBufferAddr> Track(const IR::Value& value, const Bias* bias)
     return BreadthFirstSearch(value, pred);
 }
 
+/// A boolean value known to be true or false
+struct Literal {
+    const IR::Inst* inst;
+    bool value;
+};
+using Literals = std::vector<Literal>;
+
+/// A condition and the value it has where a block or a control flow edge is executed
+struct Condition {
+    IR::Value condition;
+    bool value;
+};
+using Conditions = std::vector<Condition>;
+
+/// Splits "condition is value" into what it says about single booleans
+void AddLiterals(const IR::Value& condition, bool value, Literals& literals) {
+    if (condition.IsImmediate()) {
+        return;
+    }
+    const IR::Inst* const inst{condition.InstRecursive()};
+    literals.push_back({inst, value});
+    switch (inst->GetOpcode()) {
+    case IR::Opcode::ConditionRef:
+        AddLiterals(inst->Arg(0), value, literals);
+        break;
+    case IR::Opcode::LogicalNot:
+        AddLiterals(inst->Arg(0), !value, literals);
+        break;
+    case IR::Opcode::LogicalAnd:
+    case IR::Opcode::LogicalOr:
+        if (value == (inst->GetOpcode() == IR::Opcode::LogicalAnd)) {
+            AddLiterals(inst->Arg(0), value, literals);
+            AddLiterals(inst->Arg(1), value, literals);
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+/// The value of a condition if the assumed literals decide it
+std::optional<bool> Evaluate(const IR::Value& condition, const Literals& assumed) {
+    if (condition.IsImmediate()) {
+        return condition.U1();
+    }
+    const IR::Inst* const inst{condition.InstRecursive()};
+    const auto it{std::ranges::find(assumed, inst, &Literal::inst)};
+    if (it != assumed.end()) {
+        return it->value;
+    }
+    switch (inst->GetOpcode()) {
+    case IR::Opcode::ConditionRef:
+        return Evaluate(inst->Arg(0), assumed);
+    case IR::Opcode::LogicalNot: {
+        const std::optional<bool> value{Evaluate(inst->Arg(0), assumed)};
+        return value ? std::optional<bool>{!*value} : std::nullopt;
+    }
+    case IR::Opcode::LogicalAnd:
+    case IR::Opcode::LogicalOr: {
+        // The value that decides the result alone
+        const bool decides{inst->GetOpcode() == IR::Opcode::LogicalOr};
+        const std::optional<bool> lhs{Evaluate(inst->Arg(0), assumed)};
+        const std::optional<bool> rhs{Evaluate(inst->Arg(1), assumed)};
+        if (lhs == decides || rhs == decides) {
+            return decides;
+        }
+        return lhs && rhs ? std::optional<bool>{!decides} : std::nullopt;
+    }
+    default:
+        return std::nullopt;
+    }
+}
+
+/// What is known to hold when a block or a control flow edge is executed
+class Guards {
+public:
+    explicit Guards(const IR::Program& program) {
+        std::vector<Conditions> stack{{}};
+        const IR::Block* previous{};
+        u32 order{};
+        for (const IR::AbstractSyntaxNode& node : program.syntax_list) {
+            switch (node.type) {
+            case IR::AbstractSyntaxNode::Type::Block:
+                previous = node.data.block;
+                blocks.emplace(previous, BlockGuard{order++, stack.back()});
+                for (const IR::Inst& inst : node.data.block->Instructions()) {
+                    if (IR::IsPhi(inst)) {
+                        phi_blocks.emplace(&inst, previous);
+                    }
+                }
+                break;
+            case IR::AbstractSyntaxNode::Type::If: {
+                const auto& if_node{node.data.if_node};
+                edges[{previous, if_node.merge}].push_back({if_node.cond, false});
+                stack.push_back(stack.back());
+                stack.back().push_back({if_node.cond, true});
+                break;
+            }
+            case IR::AbstractSyntaxNode::Type::EndIf:
+                stack.pop_back();
+                break;
+            case IR::AbstractSyntaxNode::Type::Break: {
+                const auto& break_node{node.data.break_node};
+                edges[{previous, break_node.merge}].push_back({break_node.cond, true});
+                edges[{previous, break_node.skip}].push_back({break_node.cond, false});
+                break;
+            }
+            default:
+                break;
+            }
+        }
+    }
+
+    const IR::Block* BlockOf(const IR::Inst& phi) const {
+        const auto it{phi_blocks.find(&phi)};
+        return it != phi_blocks.end() ? it->second : nullptr;
+    }
+
+    /// The booleans that are known where the block is executed
+    Literals Of(const IR::Block* block) const {
+        Literals literals;
+        if (const auto it{blocks.find(block)}; it != blocks.end()) {
+            for (const Condition& condition : it->second.conditions) {
+                AddLiterals(condition.condition, condition.value, literals);
+            }
+        }
+        return literals;
+    }
+
+    /// Whether the edge can not have been taken if all of the assumptions hold
+    bool Contradicts(const IR::Block* from, const IR::Block* to, const Literals& assumed) const {
+        if (assumed.empty()) {
+            return false;
+        }
+        const auto contradicts{[&assumed](const Conditions& conditions) {
+            return std::ranges::any_of(conditions, [&assumed](const Condition& condition) {
+                return Evaluate(condition.condition, assumed) == !condition.value;
+            });
+        }};
+        const auto block{blocks.find(from)};
+        const auto edge{edges.find({from, to})};
+        return (block != blocks.end() && contradicts(block->second.conditions)) ||
+               (edge != edges.end() && contradicts(edge->second));
+    }
+
+    bool IsBackEdge(const IR::Block* from, const IR::Block* to) const {
+        const auto source{blocks.find(from)};
+        const auto target{blocks.find(to)};
+        return source == blocks.end() || target == blocks.end() ||
+               source->second.order >= target->second.order;
+    }
+
+private:
+    struct BlockGuard {
+        u32 order;
+        Conditions conditions;
+    };
+
+    std::map<const IR::Inst*, const IR::Block*> phi_blocks;
+    std::map<const IR::Block*, BlockGuard> blocks;
+    std::map<std::pair<const IR::Block*, const IR::Block*>, Conditions> edges;
+};
+
 /// Collects the constant buffer words that a 32-bit word of an address is a sum of. Offsets that
 /// were multiplied, shifted, extended or loaded are not followed: they are no pointers.
 struct PointerWords {
+    PointerWords(const Guards& guards_, Literals assumed_, bool skip_increments_)
+        : guards{guards_}, assumed{std::move(assumed_)}, skip_increments{skip_increments_} {}
+
     void Visit(const IR::Value& value, u32 word) {
         if (value.IsImmediate()) {
             return;
         }
         IR::Inst* const inst{value.InstRecursive()};
-        if (std::ranges::find(visited, std::pair{inst, word}) != visited.end()) {
+        const auto key{std::tuple{inst, word, assumed.empty()}};
+        if (std::ranges::find(visited, key) != visited.end()) {
             return;
         }
-        visited.emplace_back(inst, word);
+        visited.push_back(key);
         switch (inst->GetOpcode()) {
         case IR::Opcode::GetCbufU32:
         case IR::Opcode::GetCbufU32x2:
@@ -402,8 +581,7 @@ struct PointerWords {
             break;
         case IR::Opcode::IAdd32:
         case IR::Opcode::IAdd64:
-            Visit(inst->Arg(0), word);
-            Visit(inst->Arg(1), word);
+            VisitSum(*inst, word);
             break;
         case IR::Opcode::SelectU32:
         case IR::Opcode::SelectU64:
@@ -411,57 +589,238 @@ struct PointerWords {
             Visit(inst->Arg(2), word);
             break;
         case IR::Opcode::Phi:
-            for (size_t i = 0; i < inst->NumArgs(); ++i) {
-                Visit(inst->Arg(i), word);
-            }
+            VisitPhi(*inst, word);
             break;
         default:
             break;
         }
     }
 
+    /// A loop that advances a pointer adds a stride to it each time, and a 64-bit stride looks
+    /// like a pointer. What is added to a value that the sum feeds back into is not the base.
+    void VisitSum(IR::Inst& sum, u32 word) {
+        const bool first{skip_increments && FeedsBack(sum.Arg(0), sum)};
+        const bool second{skip_increments && FeedsBack(sum.Arg(1), sum)};
+        if (first || !second) {
+            Visit(sum.Arg(0), word);
+        }
+        if (second || !first) {
+            Visit(sum.Arg(1), word);
+        }
+    }
+
+    /// Whether the term is itself computed from the sum, through additions, selects and the phi
+    /// edges that Visit would follow
+    bool FeedsBack(const IR::Value& term, const IR::Inst& sum) const {
+        std::vector<std::pair<const IR::Inst*, bool>> queue;
+        std::set<std::pair<const IR::Inst*, bool>> seen;
+        const auto push{[&](const IR::Value& value, bool assuming) {
+            if (!value.IsImmediate() &&
+                seen.emplace(value.InstRecursive(), assuming).second) {
+                queue.emplace_back(value.InstRecursive(), assuming);
+            }
+        }};
+        push(term, !assumed.empty());
+        while (!queue.empty()) {
+            const auto [inst, assuming]{queue.back()};
+            queue.pop_back();
+            if (inst == &sum) {
+                return true;
+            }
+            switch (inst->GetOpcode()) {
+            case IR::Opcode::CompositeConstructU32x2:
+            case IR::Opcode::IAdd32:
+            case IR::Opcode::IAdd64:
+                push(inst->Arg(0), assuming);
+                push(inst->Arg(1), assuming);
+                break;
+            case IR::Opcode::SelectU32:
+            case IR::Opcode::SelectU64:
+                push(inst->Arg(1), assuming);
+                push(inst->Arg(2), assuming);
+                break;
+            case IR::Opcode::CompositeExtractU32x2:
+            case IR::Opcode::PackUint2x32:
+            case IR::Opcode::UnpackUint2x32:
+            case IR::Opcode::ISub32:
+            case IR::Opcode::ISub64:
+                push(inst->Arg(0), assuming);
+                break;
+            case IR::Opcode::Phi: {
+                const IR::Block* const block{guards.BlockOf(*inst)};
+                for (size_t i = 0; i < inst->NumArgs(); ++i) {
+                    const IR::Block* const predecessor{inst->PhiBlock(i)};
+                    if (guards.IsBackEdge(predecessor, block)) {
+                        push(inst->Arg(i), false);
+                    } else if (!assuming ||
+                               !guards.Contradicts(predecessor, block, assumed)) {
+                        push(inst->Arg(i), assuming);
+                    }
+                }
+                break;
+            }
+            default:
+                break;
+            }
+        }
+        return false;
+    }
+
+    /// Follows the incoming values that can reach an access that executes: compilers predicate the
+    /// address computation and the access alike, so the value a register held when the predicate
+    /// was false (some other pointer, or anything else) never gets to memory.
+    void VisitPhi(IR::Inst& phi, u32 word) {
+        const IR::Block* const block{guards.BlockOf(phi)};
+        for (size_t i = 0; i < phi.NumArgs(); ++i) {
+            const IR::Block* const predecessor{phi.PhiBlock(i)};
+            if (guards.IsBackEdge(predecessor, block)) {
+                // The value is from an earlier iteration, where the booleans may have differed
+                Literals current;
+                current.swap(assumed);
+                Visit(phi.Arg(i), word);
+                current.swap(assumed);
+            } else if (!guards.Contradicts(predecessor, block, assumed)) {
+                Visit(phi.Arg(i), word);
+            }
+        }
+    }
+
+    const Guards& guards;
+    Literals assumed;
+    bool skip_increments;
     StorageBufferSet found;
-    std::vector<std::pair<IR::Inst*, u32>> visited;
+    std::vector<std::tuple<IR::Inst*, u32, bool>> visited;
 };
 
-/// Finds the one 64-bit pointer in a constant buffer that an address is based on: its low word has
-/// to reach the low word of the address and its high word the high word. Compute drivers pass
-/// pointers next to sizes and strides, so the first constant found is often not the pointer.
-StorageBufferAddr TrackPointer(const IR::Inst& inst) {
-    PointerWords low;
-    PointerWords high;
+/// The 64-bit pointers in constant buffers that an address can be based on: the low word has to
+/// reach the low word of the address and the high word the high word. Compute drivers pass pointers
+/// next to sizes and strides, so the first constant found is often not the pointer.
+std::vector<StorageBufferAddr> FindPointers(const IR::Inst& inst, const Guards& guards,
+                                            const IR::Block* block, bool skip_increments) {
+    PointerWords low{guards, guards.Of(block), skip_increments};
+    PointerWords high{guards, guards.Of(block), skip_increments};
     low.Visit(inst.Arg(0), 0);
     high.Visit(inst.Arg(0), 1);
-    std::optional<StorageBufferAddr> pointer;
+    std::vector<StorageBufferAddr> pointers;
     for (const StorageBufferAddr& word : low.found) {
-        if (!Common::IsAligned(word.offset, 8U) ||
-            !high.found.contains({.index = word.index, .offset = word.offset + 4})) {
-            continue;
+        if (Common::IsAligned(word.offset, 8U) &&
+            high.found.contains({.index = word.index, .offset = word.offset + 4})) {
+            pointers.push_back(word);
         }
-        if (pointer) {
-            throw NotImplementedException("Global memory access through pointers {:#x} and {:#x}", pointer->offset, word.offset);
+    }
+    return pointers;
+}
+
+/// The pointers that one word of an address can be based on, as far as one value goes
+std::vector<StorageBufferAddr> PointersIn(const IR::Value& value,
+                                          std::span<const StorageBufferAddr> pointers,
+                                          const Guards& guards, const IR::Block* block) {
+    PointerWords words{guards, guards.Of(block), true};
+    words.Visit(value, 0);
+    std::vector<StorageBufferAddr> result;
+    for (const StorageBufferAddr& pointer : pointers) {
+        if (words.found.contains(pointer)) {
+            result.push_back(pointer);
         }
-        pointer = word;
     }
-    if (!pointer) {
-        throw NotImplementedException("Global memory pointer not from a constant buffer");
+    return result;
+}
+
+struct PointerSelect {
+    IR::U1 condition;
+    StorageBufferAddr if_true;
+    StorageBufferAddr if_false;
+};
+
+/// Finds the select between two pointers that an address is computed from. Phis are not followed:
+/// behind one the condition could be from another iteration than the address.
+std::optional<PointerSelect> FindSelect(const IR::Value& value, u32 word,
+                                        std::span<const StorageBufferAddr> pointers,
+                                        const Guards& guards, const IR::Block* block) {
+    if (value.IsImmediate()) {
+        return std::nullopt;
     }
-    return *pointer;
+    const IR::Inst* const inst{value.InstRecursive()};
+    const auto find{[&](const IR::Value& next, u32 next_word) {
+        return FindSelect(next, next_word, pointers, guards, block);
+    }};
+    switch (inst->GetOpcode()) {
+    case IR::Opcode::CompositeConstructU32x2:
+        return find(inst->Arg(word), 0);
+    case IR::Opcode::CompositeExtractU32x2:
+        return inst->Arg(1).IsImmediate() ? find(inst->Arg(0), inst->Arg(1).U32()) : std::nullopt;
+    case IR::Opcode::PackUint2x32:
+    case IR::Opcode::UnpackUint2x32:
+    case IR::Opcode::ISub32:
+    case IR::Opcode::ISub64:
+        return find(inst->Arg(0), word);
+    case IR::Opcode::IAdd32:
+    case IR::Opcode::IAdd64: {
+        const bool first{!PointersIn(inst->Arg(0), pointers, guards, block).empty()};
+        const bool second{!PointersIn(inst->Arg(1), pointers, guards, block).empty()};
+        return first != second ? find(inst->Arg(first ? 0 : 1), word) : std::nullopt;
+    }
+    case IR::Opcode::SelectU32: {
+        const auto if_true{PointersIn(inst->Arg(1), pointers, guards, block)};
+        const auto if_false{PointersIn(inst->Arg(2), pointers, guards, block)};
+        if (if_true.size() != 1 || if_false.size() != 1 || if_true[0] == if_false[0]) {
+            return std::nullopt;
+        }
+        return PointerSelect{IR::U1{inst->Arg(0)}, if_true[0], if_false[0]};
+    }
+    default:
+        return std::nullopt;
+    }
+}
+
+/// Whether both loads of a pointer select can be made and one of the results picked
+bool CanSelectLoad(const IR::Inst& inst) {
+    switch (inst.GetOpcode()) {
+    case IR::Opcode::LoadGlobalS8:
+    case IR::Opcode::LoadGlobalU8:
+    case IR::Opcode::LoadGlobalS16:
+    case IR::Opcode::LoadGlobalU16:
+    case IR::Opcode::LoadGlobal32:
+        return true;
+    default:
+        return false;
+    }
 }
 
 /// Collects the storage buffer used by a global memory instruction and the instruction itself
-void CollectStorageBuffers(IR::Block& block, IR::Inst& inst, StorageInfo& info, bool is_compute) {
-    if (is_compute) {
-        const StorageBufferAddr pointer{TrackPointer(inst)};
-        if (IsGlobalMemoryWrite(inst)) {
-            info.writes.insert(pointer);
+void CollectStorageBuffers(IR::Block& block, IR::Inst& inst, StorageInfo& info,
+                           const Guards* compute_guards) {
+    if (compute_guards) {
+        std::vector<StorageBufferAddr> pointers{
+            FindPointers(inst, *compute_guards, &block, false)};
+        if (pointers.size() > 1) {
+            pointers = FindPointers(inst, *compute_guards, &block, true);
         }
-        info.set.insert(pointer);
-        info.to_replace.push_back(StorageInst{
-            .storage_buffer{pointer},
+        if (pointers.empty()) {
+            throw NotImplementedException("Global memory pointer not from a constant buffer");
+        }
+        std::optional<PointerSelect> select;
+        if (pointers.size() == 2 && CanSelectLoad(inst)) {
+            select = FindSelect(inst.Arg(0), 0, pointers, *compute_guards, &block);
+        }
+        if (pointers.size() > 1 && !select) {
+            throw NotImplementedException("Global memory access through pointers {:#x} and {:#x}",
+                                          pointers[0].offset, pointers[1].offset);
+        }
+        StorageInst storage_inst{
+            .storage_buffer{select ? select->if_true : pointers[0]},
             .inst = &inst,
             .block = &block,
-        });
+        };
+        if (select) {
+            storage_inst.alternative = Alternative{select->condition, select->if_false};
+            info.set.insert(select->if_false);
+        }
+        if (IsGlobalMemoryWrite(inst)) {
+            info.writes.insert(storage_inst.storage_buffer);
+        }
+        info.set.insert(storage_inst.storage_buffer);
+        info.to_replace.push_back(storage_inst);
         return;
     }
     // NVN puts storage buffers in a specific range, we have to bias towards these addresses to
@@ -532,6 +891,22 @@ void ReplaceLoad(IR::Block& block, IR::Inst& inst, const IR::U32& storage_index,
     const auto it{IR::Block::InstructionList::s_iterator_to(inst)};
     const IR::Value value{&*block.PrependNewInst(it, new_opcode, {storage_index, offset})};
     inst.ReplaceUsesWith(value);
+}
+
+/// Replace a load through one of two pointers by a load from both buffers. The one that is not
+/// meant reads its first bytes, which are always there.
+void ReplaceSelectedLoad(IR::Block& block, IR::Inst& inst, const IR::U1& condition,
+                         const IR::U32& index, const IR::U32& offset,
+                         const IR::U32& other_index, const IR::U32& other_offset) {
+    const IR::Opcode new_opcode{GlobalToStorage(inst.GetOpcode())};
+    const auto it{IR::Block::InstructionList::s_iterator_to(inst)};
+    IR::IREmitter ir{block, it};
+    const IR::U32 zero{ir.Imm32(0)};
+    const IR::U32 used{ir.Select(condition, offset, zero)};
+    const IR::Value value{&*block.PrependNewInst(it, new_opcode, {index, used})};
+    const IR::U32 other_used{ir.Select(condition, zero, other_offset)};
+    const IR::Value other{&*block.PrependNewInst(it, new_opcode, {other_index, other_used})};
+    inst.ReplaceUsesWith(ir.Select(condition, IR::U32{value}, IR::U32{other}));
 }
 
 /// Replace a global memory write instruction with its storage buffer equivalent
@@ -618,12 +993,16 @@ void Replace(IR::Block& block, IR::Inst& inst, const IR::U32& storage_index,
 
 void GlobalMemoryToStorageBufferPass(IR::Program& program, const HostTranslateInfo& host_info) {
     StorageInfo info;
+    std::optional<Guards> guards;
+    if (program.stage == Stage::Compute) {
+        guards.emplace(program);
+    }
     for (IR::Block* const block : program.post_order_blocks) {
         for (IR::Inst& inst : block->Instructions()) {
             if (!IsGlobalMemory(inst)) {
                 continue;
             }
-            CollectStorageBuffers(*block, inst, info, program.stage == Stage::Compute);
+            CollectStorageBuffers(*block, inst, info, guards ? &*guards : nullptr);
         }
     }
     for (const StorageBufferAddr& storage_buffer : info.set) {
@@ -642,6 +1021,15 @@ void GlobalMemoryToStorageBufferPass(IR::Program& program, const HostTranslateIn
         IR::Inst* const inst{storage_inst.inst};
         const IR::U32 offset{
             StorageOffset(*block, *inst, storage_buffer, host_info.min_ssbo_alignment)};
+        if (const auto& alternative{storage_inst.alternative}) {
+            const auto other{info.set.find(alternative->storage_buffer)};
+            const IR::U32 other_index{IR::Value{static_cast<u32>(info.set.index_of(other))}};
+            const IR::U32 other_offset{StorageOffset(*block, *inst, alternative->storage_buffer,
+                                                     host_info.min_ssbo_alignment)};
+            ReplaceSelectedLoad(*block, *inst, alternative->condition, index, offset, other_index,
+                                other_offset);
+            continue;
+        }
         Replace(*block, *inst, index, offset);
     }
 }
