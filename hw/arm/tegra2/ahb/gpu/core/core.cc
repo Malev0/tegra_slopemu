@@ -580,6 +580,9 @@ void Core::drop_image(uint64_t id)
 
 uint64_t Core::timestamp() const
 {
+    if (host_.time_ns) {
+        return host_.time_ns(host_.opaque);
+    }
     using namespace std::chrono;
     return duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
 }

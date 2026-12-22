@@ -635,6 +635,8 @@ static void release_rg_semaphores(T239NvDisplayState *s, unsigned head)
 }
 
 static bool window_latch(T239NvDisplayState *s, NvDisplayWindow *w, bool force);
+static void trace_update(T239NvDisplayState *s, NvDisplayWindow *w, const char *what,
+                         const NvDisplayImage *image, AddressSpace *as);
 static void update_frame_period(T239NvDisplayState *s);
 
 /* Read the scanned-out surfaces again after this many frames without a latch. */
@@ -659,6 +661,7 @@ static void vblank_tick(void *opaque)
     frames = (s->regs[RG_DPCA(0) / 4] >> 16) + 1;
     s->regs[RG_DPCA(0) / 4] = (frames & 0xffff) << 16;
     s->regs[FE_EVT_HEAD0 / 4] |= HEAD_FRAME_EVENTS;
+    trace_update(s, &s->windows[0], "vblank", NULL, NULL);
     for (unsigned i = 0; i < T239_NUM_WINDOWS; i++) {
         window_latch(s, &s->windows[i], false);
     }
@@ -1746,6 +1749,28 @@ static bool window_acquired(T239NvDisplayState *s, NvDisplayWindow *w)
     return (int32_t)(value - image->acquire_value) >= 0;
 }
 
+/* T239_TRACE_WINDOWS: when updates arrive and latch, and whether their fence is reached. */
+static void trace_update(T239NvDisplayState *s, NvDisplayWindow *w, const char *what,
+                         const NvDisplayImage *image, AddressSpace *as)
+{
+    uint64_t base = 0, limit = 0;
+    uint32_t value = 0;
+
+    if (!nvdisp_trace_windows()) {
+        return;
+    }
+    if (image && image->acquire_handle &&
+        resolve_ctxdma(s, as, image->acquire_handle, w - s->windows + 1, &base, &limit, NULL)) {
+        base += (image->acquire_ctl & 0xff) * WIN_SEM_SIZEOF;
+        dma_read32(as, base, &value);
+    }
+    qemu_log("t239-nvdisplay: %" PRId64 " us: window %u %s handle 0x%x fence 0x%" PRIx64
+             " at %u of %u, armed %d held %u\n",
+             qemu_clock_get_us(QEMU_CLOCK_VIRTUAL), (unsigned)(w - s->windows), what,
+             image ? image->handle : 0, base, value, image ? image->acquire_value : 0,
+             w->latch_armed, w->num_held);
+}
+
 static bool window_latch(T239NvDisplayState *s, NvDisplayWindow *w, bool force)
 {
     NvDisplayImage image = w->latch;
@@ -1762,6 +1787,7 @@ static bool window_latch(T239NvDisplayState *s, NvDisplayWindow *w, bool force)
         w->num_held--;
         memmove(w->held, w->held + 1, w->num_held * sizeof(w->held[0]));
     }
+    trace_update(s, w, "latches", &image, as);
     window_update(s, w, &image, as, interlocked);
     return true;
 }
@@ -1775,6 +1801,7 @@ static void window_queue_update(T239NvDisplayState *s, NvDisplayWindow *w,
                                 const NvDisplayImage *image, AddressSpace *as,
                                 bool interlocked)
 {
+    trace_update(s, w, "gets", image, as);
     if (!s->frame_period_ns ||
         PRESENT_BEGIN_MODE(w->present_control) != PRESENT_NON_TEARING) {
         while (window_latch(s, w, true)) {

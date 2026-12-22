@@ -881,6 +881,11 @@ static uint64_t t239_host_write_seq(void *opaque, uint64_t addr, uint64_t len)
 /* Counts invalidates by the guest; the core's copies of translations go stale with each. */
 static uint64_t tlb_invalidates;
 
+static uint64_t t239_host_time_ns(void *opaque)
+{
+    return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+}
+
 static uint64_t t239_host_tlb_invalidates(void *opaque)
 {
     return qatomic_read(&tlb_invalidates);
@@ -1696,6 +1701,7 @@ static void t239_gpu_realize(DeviceState *dev, Error **errp)
             .phys_ram_ptr = t239_host_phys_ram_ptr,
             .write_seq = t239_host_write_seq,
             .tlb_invalidates = t239_host_tlb_invalidates,
+            .time_ns = t239_host_time_ns,
             .syncpt_incr = t239_host_syncpt_incr,
             .log = t239_host_log,
             .wait = t239_host_wait,

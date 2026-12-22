@@ -41,6 +41,11 @@ typedef struct TegraGpuHost {
      * are kept until that changes, without it for one submission.
      */
     uint64_t (*tlb_invalidates)(void *opaque);
+    /*
+     * Optional: the time of the guest's system counter in nanoseconds, for the
+     * timestamps in reports. Programs compare those with the CPU's time.
+     */
+    uint64_t (*time_ns)(void *opaque);
     void (*syncpt_incr)(void *opaque, uint32_t id);
     void (*log)(void *opaque, const char *msg);
     /*
