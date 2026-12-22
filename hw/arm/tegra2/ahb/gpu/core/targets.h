@@ -73,6 +73,11 @@ public:
     void forget(GpuMemory &memory);
 
     void on_access(GpuMemory &memory, uint64_t va, size_t len, bool is_write) override;
+    /*
+     * Programs share buffers, each in its own address space: write back the
+     * targets that the others changed.
+     */
+    void on_read_runs(GpuMemory &memory, const std::vector<uint64_t> &runs) override;
 
 private:
     struct Entry {
@@ -84,6 +89,7 @@ private:
         /* The renderer has the contents of memory as of write_seq @seq. */
         bool synced = false;
         uint64_t seq = 0;
+        std::vector<uint64_t> runs; /* where its memory was then, see write_seq() */
         bool dirty = false; /* the renderer's copy is newer */
         uint64_t last_use = 0;
     };
@@ -100,6 +106,7 @@ private:
     std::vector<Entry> entries_;
     uint64_t next_id_ = 1;
     uint64_t use_ = 0;
+    std::vector<uint64_t> runs_; /* scratch */
     bool busy_ = false; /* our own accesses */
 };
 

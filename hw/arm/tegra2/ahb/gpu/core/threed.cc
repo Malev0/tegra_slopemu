@@ -882,12 +882,16 @@ private:
         uint64_t span_begin, span_end;
         s.row_span(s.width * s.bytes_per_pixel, 0, s.height, span_begin, span_end);
         const uint64_t span = (t.layers - 1) * layer_stride + span_end;
-        if (span > kMaxSurfaceSize || !channel_.memory().write_seq(s.address, span, t.seq)) {
+        if (span > kMaxSurfaceSize ||
+            !channel_.memory().write_seq(s.address, span, t.seq, &texture_runs_)) {
             channel_.log_unimp("3d: cannot read texture at 0x%llx",
                                (unsigned long long)s.address);
             return;
         }
-        t.key = hash_bytes(t.tic.raw, sizeof(t.tic.raw), channel_.memory().pdb()) | 1;
+        /* With where it is mapped: another buffer at the same address need not be newer. */
+        t.key = hash_bytes(t.tic.raw, sizeof(t.tic.raw), channel_.memory().pdb());
+        t.key = hash_bytes(texture_runs_.data(), texture_runs_.size() * sizeof(uint64_t),
+                           t.key) | 1;
         if (channel_.core().has_texture(t.key, t.seq)) {
             return;
         }
@@ -1205,6 +1209,7 @@ private:
     bool draw_pending_ = false;
     DrawCall pending_;
     std::vector<uint32_t> inline_indices_;
+    std::vector<uint64_t> texture_runs_; /* scratch */
     ConstBufferBindings const_buffers_;
     /* The draws log_draw() has seen: (topology and flags, format), programs. */
     std::set<std::pair<std::pair<uint64_t, uint32_t>, uint32_t>> logged_draws_;

@@ -74,12 +74,12 @@ bool RenderTargetCache::sync(Entry &e, bool overwrite)
 {
     const Surface &s = e.surface;
     uint64_t seq;
-    if (!e.memory->write_seq(e.begin, e.end - e.begin, seq)) {
+    if (!e.memory->write_seq(e.begin, e.end - e.begin, seq, &runs_)) {
         return false;
     }
     if (overwrite) {
         core_.upload_target(e.id, e.format, s, nullptr);
-    } else if (!e.synced || seq > e.seq) {
+    } else if (!e.synced || seq > e.seq || runs_ != e.runs) {
         SurfaceWindow window;
         busy_ = true;
         const bool loaded = window.load(*e.memory, s, s.width * s.bytes_per_pixel, 0, s.height);
@@ -91,6 +91,7 @@ bool RenderTargetCache::sync(Entry &e, bool overwrite)
     }
     e.synced = true;
     e.seq = seq;
+    std::swap(e.runs, runs_);
     return true;
 }
 
@@ -131,8 +132,9 @@ void RenderTargetCache::write_back(Entry &e)
     if (ok) {
         window.store(memory);
         /* Our own write: memory now matches. */
-        memory.write_seq(e.begin, e.end - e.begin, e.seq);
-    t239_perf_end(T239_PERF_READBACK, begin);
+        memory.write_seq(e.begin, e.end - e.begin, e.seq, &e.runs);
+        e.synced = true;
+        t239_perf_end(T239_PERF_READBACK, begin);
     } else {
         core_.log_once("gpu: cannot write render target at 0x%llx",
                        (unsigned long long)s.address);
@@ -192,7 +194,12 @@ bool RenderTargetCache::start_copy(const void *host, uint32_t row_bytes, uint32_
                                    uint32_t block_height_log2, uint32_t &stride)
 {
     std::lock_guard lock(mutex_);
-    for (Entry &e : entries_) {
+    /* The changed ones first: another program's view of the same buffer is older. */
+    for (size_t n = 0; n < 2 * entries_.size(); n++) {
+        Entry &e = entries_[n % entries_.size()];
+        if (e.dirty != (n < entries_.size())) {
+            continue;
+        }
         const Surface &s = e.surface;
         if (s.pitch_linear || s.bytes_per_pixel != 4 || s.block_height_log2 != block_height_log2 ||
             s.width * 4 < row_bytes || (s.width * 4 + 63) / 64 != (row_bytes + 63) / 64 ||
@@ -202,9 +209,14 @@ bool RenderTargetCache::start_copy(const void *host, uint32_t row_bytes, uint32_
         /* As in write_back(), this is not the thread that uses e.memory. */
         GpuMemory memory = e.memory->clone();
         uint64_t seq;
-        if (memory.host_ptr(e.begin, 1, false) != host ||
-            (!e.dirty && !(e.synced && memory.write_seq(e.begin, e.end - e.begin, seq) &&
-                           seq <= e.seq))) {
+        if (memory.host_ptr(e.begin, 1, false) != host) {
+            continue;
+        }
+        if (!e.dirty) {
+            on_read_runs(*e.memory, e.runs);
+        }
+        if (!e.dirty && !(e.synced && memory.write_seq(e.begin, e.end - e.begin, seq) &&
+                          seq <= e.seq)) {
             continue;
         }
         stride = s.width * 4;
@@ -249,6 +261,29 @@ void RenderTargetCache::on_access(GpuMemory &memory, uint64_t va, size_t len, bo
         }
         /* Writes then show up in write_seq. */
         write_back(e);
+    }
+}
+
+void RenderTargetCache::on_read_runs(GpuMemory &memory, const std::vector<uint64_t> &runs)
+{
+    if (!dirty_count_.load(std::memory_order_relaxed)) {
+        return;
+    }
+    std::lock_guard lock(mutex_);
+    for (Entry &e : entries_) {
+        if (!e.dirty || e.memory == &memory) {
+            continue; /* on_access() has seen to this address space */
+        }
+        bool overlaps = false;
+        for (size_t i = 0; i < runs.size() && !overlaps; i += 2) {
+            for (size_t j = 0; j < e.runs.size() && !overlaps; j += 2) {
+                overlaps = runs[i] < e.runs[j] + e.runs[j + 1] &&
+                           e.runs[j] < runs[i] + runs[i + 1];
+            }
+        }
+        if (overlaps) {
+            write_back(e);
+        }
     }
 }
 

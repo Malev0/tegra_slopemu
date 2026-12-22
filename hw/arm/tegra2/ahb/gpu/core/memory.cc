@@ -218,19 +218,33 @@ bool GpuMemory::write(uint64_t va, const void *buf, size_t len)
     });
 }
 
-bool GpuMemory::write_seq(uint64_t va, size_t len, uint64_t &seq, std::vector<uint64_t> *pages)
+bool GpuMemory::write_seq(uint64_t va, size_t len, uint64_t &seq, std::vector<uint64_t> *runs)
 {
     if (observer_) {
         observer_->on_access(*this, va, len, false);
     }
+    std::vector<uint64_t> own;
+    std::vector<uint64_t> &r = runs ? *runs : own;
+    r.clear();
+    if (!access(va, len, false, [&](uint64_t pa, size_t, size_t chunk) {
+            if (!r.empty() && r[r.size() - 2] + r.back() == pa) {
+                r.back() += chunk;
+            } else {
+                r.push_back(pa);
+                r.push_back(chunk);
+            }
+            return true;
+        })) {
+        return false;
+    }
+    if (observer_) {
+        observer_->on_read_runs(*this, r);
+    }
     seq = 0;
-    return access(va, len, false, [&](uint64_t pa, size_t, size_t chunk) {
-        seq = std::max(seq, host_.write_seq(host_.opaque, pa, chunk));
-        if (pages) {
-            pages->push_back(pa);
-        }
-        return true;
-    });
+    for (size_t i = 0; i < r.size(); i += 2) {
+        seq = std::max(seq, host_.write_seq(host_.opaque, r[i], r[i + 1]));
+    }
+    return true;
 }
 
 void *GpuMemory::host_ptr(uint64_t va, size_t len, bool is_write)

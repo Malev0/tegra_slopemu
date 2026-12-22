@@ -100,6 +100,7 @@
 #include "tegra2/t239_gpu/t239_gpu.h"
 #include "tegra2/t239_host1x/t239_host1x.h"
 #include "tegra2/t239_virtual_input/t239_virtual_input.h"
+#include "tegra2/include/write_tracker.h"
 #include "tegra2/sensors.h"
 #include "hw/ssi/ssi.h"
 #include "hw/usb/xhci.h"
@@ -2793,6 +2794,10 @@ static void machvirt_init(MachineState *machine)
 
     memory_region_add_subregion(sysmem, vms->memmap[VIRT_MEM].base,
                                 machine->ram);
+    /* The GPU keeps textures and render targets until their memory is written. */
+    if (vms->t239_memmap && !g_getenv("T239_GPU_NO_TRACK")) {
+        tegra_write_tracker_init(machine->ram);
+    }
 
     if (!vms->t239_memmap) {
         virt_flash_fdt(vms, sysmem, secure_sysmem ?: sysmem);

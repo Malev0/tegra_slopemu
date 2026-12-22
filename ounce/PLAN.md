@@ -1105,6 +1105,22 @@ orphaned contents at boot, hence the staging in Contents/pending.
 - Runs without a display are silent (`-Sound` turns sound on).
 - Game card support (a stub card) is on hold at the user's request.
 
+### Memory write tracking for the GPU (2026-12-21)
+
+- `tegra_write_tracker_init()` was only called for the Tegra X1 board, so on
+  T239 every texture and clean render target was uploaded again at each use.
+  virt.c calls it now (`T239_GPU_NO_TRACK=1` turns it off). GL thread time per
+  second: HOME 272 -> 131 ms, Settings 333 -> 148 ms.
+- That exposed two stale-copy bugs. A sequence number does not notice that an
+  address was mapped to another buffer, so textures and targets are now also
+  known by their physical runs. Programs share screen buffers through their own
+  address spaces, so a read through one writes back what the others changed
+  (`on_read_runs`), and scanout looks at changed targets first.
+- Small reads (constants, vertices) of a target that another address space
+  changed are still not covered.
+- Draws no longer hash the shader code, format log lines or check GL errors
+  each time (`T239_GPU_GL_CHECK=1` checks every draw).
+
 ## Next steps, in order
 
 1. Run the GameChat compute programs that choose between several pointers. They

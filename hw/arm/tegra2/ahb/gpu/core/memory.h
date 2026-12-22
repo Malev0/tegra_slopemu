@@ -24,6 +24,9 @@ class MemoryObserver {
 public:
     virtual ~MemoryObserver() = default;
     virtual void on_access(GpuMemory &memory, uint64_t va, size_t len, bool is_write) = 0;
+    /* A read of physical memory, as address and length of each run, that other address
+     * spaces may map too. */
+    virtual void on_read_runs(GpuMemory &memory, const std::vector<uint64_t> &runs) = 0;
 };
 
 class GpuMemory {
@@ -54,11 +57,11 @@ public:
      * TegraGpuHost::write_seq. Counts as a read for the observer.
      *
      * It follows the physical pages, not the mapping: a caller that must
-     * notice a remap also compares @pages, which gets the physical address
-     * of each piece of the range.
+     * notice a remap also compares @runs, which gets the physical address
+     * and length of each contiguous piece of the range.
      */
     bool write_seq(uint64_t va, size_t len, uint64_t &seq,
-                   std::vector<uint64_t> *pages = nullptr);
+                   std::vector<uint64_t> *runs = nullptr);
 
     bool read32(uint64_t va, uint32_t &out) { return read(va, &out, sizeof(out)); }
     bool write32(uint64_t va, uint32_t value) { return write(va, &value, sizeof(value)); }
