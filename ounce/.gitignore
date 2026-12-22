@@ -1,4 +1,5 @@
 /romfs/
+/romfs-override/
 /nand/
 /logs/
 /sdcard/

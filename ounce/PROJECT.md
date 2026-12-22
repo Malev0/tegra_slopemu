@@ -164,6 +164,12 @@ See "Building" in PLAN.md for the full commands. In short:
 - The window's Joy-Con menu has every button of both controllers, and "Keep
   buttons open" leaves them in a panel. HOME is the Home key, capture F2 and C
   (GameChat) F3. `tools/pad.py` presses them from a script.
+- Machine > "Launch blacklist..." in the window edits the list of games that may
+  not start (`blacklist.json` of 0400000000000828). It writes
+  `ounce/romfs-override/` (the launcher creates that copy before a boot), in
+  place because the guest holds the image open. ns reads the list only while
+  booting, so an edit applies after the next cold boot, not after a snapshot
+  restore. `tools/test_blacklist_file.cpp` tests the file handling.
 - With the guest running at the desired point, run `& ounce\snapshot-save.ps1`.
   It saves to `ounce\logs\boot.snap` and resumes the source. The next
   launcher run restores that file and waits for migration completion.
