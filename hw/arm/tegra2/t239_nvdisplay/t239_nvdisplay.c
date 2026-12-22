@@ -254,6 +254,7 @@ typedef struct NvDisplayScanout {
     uint32_t src_w, src_h;
     uint32_t dst_w, dst_h;
     bool tiled;
+    bool maxwell_sectors;
 } NvDisplayScanout;
 
 typedef struct NvDisplayWindow {
@@ -454,6 +455,8 @@ struct T239NvDisplayState {
 #define NVC67E_FORMAT_X8B8G8R8          0xf9
 #define NV_DMA_KIND_BLOCKLINEAR         (1u << 20)
 #define NVDISP_MAX_DIMENSION            4096
+/* Not an address bit: selects the order of the sectors in a GOB (see GpuMemory::maxwell_sectors). */
+#define NVDISP_MAXWELL_SECTORS          (1ull << 39)
 #define NV_DISP_WINDOW_NOTIFIER_BEGUN    (1u << 30)
 
 static bool dma_read32(AddressSpace *as, uint64_t addr, uint32_t *v)
@@ -1264,7 +1267,8 @@ static bool read_window(NvDisplayRender *render, const NvDisplayScanout *image,
             uint8_t *dst = render->buffer + (y + row) * row_bytes;
             for (uint32_t x = 0; x < row_bytes; x += 16) {
                 uint64_t src = tegra_block_linear_offset(x, row, gobs,
-                                                         image->block_height, true);
+                                                         image->block_height,
+                                                         !image->maxwell_sectors);
                 memcpy(dst + x, stripe + src, MIN(16, row_bytes - x));
             }
         }
@@ -1408,7 +1412,7 @@ static bool window_resolve(T239NvDisplayState *s, NvDisplayWindow *w,
     }
     w->scanout = (NvDisplayScanout) {
         .as = as,
-        .addr = base + offset,
+        .addr = (base & ~NVDISP_MAXWELL_SECTORS) + offset,
         .available = limit - base - offset + 1,
         .pitch = image->pitch,
         .block_height = image->block_height,
@@ -1423,6 +1427,7 @@ static bool window_resolve(T239NvDisplayState *s, NvDisplayWindow *w,
         .dst_w = dst_w,
         .dst_h = dst_h,
         .tiled = flags & NV_DMA_KIND_BLOCKLINEAR,
+        .maxwell_sectors = base & NVDISP_MAXWELL_SECTORS,
     };
     w->width = dst_w;
     w->height = dst_h;

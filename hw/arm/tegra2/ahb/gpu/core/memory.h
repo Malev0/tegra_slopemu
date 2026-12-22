@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include "gpu_core.h"
@@ -75,14 +76,21 @@ public:
     /* GPU virtual to GPU physical. Also returns the bytes left in the page. */
     std::optional<uint64_t> translate(uint64_t va, bool is_write, uint64_t &page_left);
 
+    /* Whether the page at @va is mapped with Maxwell's order of sectors in a GOB (Ampere only). */
+    bool maxwell_sectors(uint64_t va);
+
     /*
      * If [va, va + len) maps to contiguous host RAM, returns the host pointer
      * (for UMA zero-copy); otherwise nullptr.
      */
     void *host_ptr(uint64_t va, size_t len, bool is_write);
 
+    /* Why @va is not mapped, for messages. */
+    std::string describe(uint64_t va);
+
 private:
     static constexpr unsigned kSmallPageShift = 12;
+    static constexpr unsigned kHugePageShift = 21;
 
     struct TlbEntry {
         uint64_t tag = UINT64_MAX; /* va >> shift */
@@ -90,12 +98,14 @@ private:
         uint64_t pa = 0;
         bool readable = false;
         bool writable = false;
+        bool maxwell_sectors = false;
     };
 
     size_t tlb_index(uint64_t va, unsigned shift) const
     {
         return ((va >> shift) ^ shift) % tlb_.size();
     }
+    const TlbEntry *lookup(uint64_t va);
     bool walk(uint64_t va, TlbEntry &entry);
     bool walk_ga10b(uint64_t va, TlbEntry &entry);
     template <typename F> bool access(uint64_t va, size_t len, bool is_write, F &&fn);

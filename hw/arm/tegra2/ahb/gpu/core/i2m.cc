@@ -147,7 +147,7 @@ void InlineToMemory::finish()
     } else {
         s.width = width_;
         s.block_height_log2 = block_height_log2_;
-        s.turing_color = channel_.ampere();
+        s.turing_color = channel_.turing_color(address_);
         if (x_ + line_length_ > width_) {
             channel_.log_unimp("i2m: block linear write past the surface width");
             return;

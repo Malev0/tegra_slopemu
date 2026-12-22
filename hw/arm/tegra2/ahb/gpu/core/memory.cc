@@ -15,15 +15,22 @@ namespace {
 
 constexpr unsigned kVaBits = 38;
 
+/*
+ * From Tegra194 on, bit 39 of an address is no address bit: it selects how
+ * the sectors of a GOB are ordered in memory. The services for Switch 1
+ * games map their surfaces with it, to get the order those games expect.
+ */
+constexpr uint64_t kMaxwellSectors = 1ULL << 39;
+
 } // namespace
 
-std::optional<uint64_t> GpuMemory::translate(uint64_t va, bool is_write, uint64_t &page_left)
+const GpuMemory::TlbEntry *GpuMemory::lookup(uint64_t va)
 {
     const unsigned big_shift = arch_ == TEGRA_GPU_ARCH_GA10B ? 16 : big_page_64k_ ? 16 : 17;
     const TlbEntry *found = nullptr;
 
     /* The page may be small or big; a TLB entry knows which. */
-    for (unsigned shift : { kSmallPageShift, big_shift }) {
+    for (unsigned shift : { kSmallPageShift, big_shift, kHugePageShift }) {
         const TlbEntry &entry = tlb_[tlb_index(va, shift)];
         if (entry.tag == (va >> shift) && entry.shift == shift) {
             found = &entry;
@@ -33,9 +40,24 @@ std::optional<uint64_t> GpuMemory::translate(uint64_t va, bool is_write, uint64_
     if (!found) {
         TlbEntry entry;
         if (!walk(va, entry)) {
-            return std::nullopt;
+            return nullptr;
         }
         found = &(tlb_[tlb_index(va, entry.shift)] = entry);
+    }
+    return found;
+}
+
+bool GpuMemory::maxwell_sectors(uint64_t va)
+{
+    const TlbEntry *entry = arch_ == TEGRA_GPU_ARCH_GA10B ? lookup(va) : nullptr;
+    return entry && entry->maxwell_sectors;
+}
+
+std::optional<uint64_t> GpuMemory::translate(uint64_t va, bool is_write, uint64_t &page_left)
+{
+    const TlbEntry *found = lookup(va);
+    if (!found) {
+        return std::nullopt;
     }
     if (is_write ? !found->writable : !found->readable) {
         return std::nullopt;
@@ -92,6 +114,41 @@ bool GpuMemory::walk(uint64_t va, TlbEntry &entry)
     return false;
 }
 
+std::string GpuMemory::describe(uint64_t va)
+{
+    char text[160];
+    TlbEntry entry;
+    if (arch_ != TEGRA_GPU_ARCH_GA10B || walk(va, entry)) {
+        snprintf(text, sizeof(text), "mapped at 0x%llx", (unsigned long long)entry.pa);
+        return text;
+    }
+    const unsigned shifts[3] = { 47, 38, 29 };
+    uint64_t table = pdb_, e[2] = {}, pte[2] = {};
+    for (int level = 0; level < 3; level++) {
+        const uint64_t index = (va >> shifts[level]) & (level ? 0x1ff : 3);
+        host_.phys_read(host_.opaque, table + index * 8, e, 8);
+        if (!((e[0] >> 1) & 3)) {
+            snprintf(text, sizeof(text), "no table at level %d (0x%llx)", level,
+                     (unsigned long long)e[0]);
+            return text;
+        }
+        table = ((e[0] >> 8) & ((1ULL << 46) - 1)) << 12;
+    }
+    host_.phys_read(host_.opaque, table + ((va >> 21) & 0xff) * 16, e, sizeof(e));
+    if (e[1] & 6) {
+        host_.phys_read(host_.opaque, (((e[1] >> 8) & ((1ULL << 46) - 1)) << 12) +
+                        ((va >> 12) & 0x1ff) * 8, &pte[0], 8);
+    }
+    if (e[0] & 6) {
+        host_.phys_read(host_.opaque, (((e[0] >> 4) & ((1ULL << 48) - 1)) << 8) +
+                        ((va >> 16) & 0x1f) * 8, &pte[1], 8);
+    }
+    snprintf(text, sizeof(text), "tables big 0x%llx small 0x%llx, entries big 0x%llx small 0x%llx",
+             (unsigned long long)e[0], (unsigned long long)e[1],
+             (unsigned long long)pte[1], (unsigned long long)pte[0]);
+    return text;
+}
+
 /*
  * GMMU "ver2" (Pascal and later) format, 49-bit VA: PD3 (2 bits), PD2 (9),
  * PD1 (9), then a 16-byte dual PDE (8 bits) for the big and small page
@@ -126,6 +183,22 @@ bool GpuMemory::walk_ga10b(uint64_t va, TlbEntry &entry)
         return false;
     }
 
+    const auto fill = [&](uint64_t pte, unsigned shift) {
+        entry.tag = va >> shift;
+        entry.shift = shift;
+        entry.writable = !(pte & (1ULL << 6));
+        entry.readable = true;
+        /* Bits 36 and up are the compression tag of the page, for compressible kinds. */
+        entry.pa = ((pte >> 8) & ((1ULL << 28) - 1)) << 12;
+        entry.maxwell_sectors = entry.pa & kMaxwellSectors;
+        entry.pa &= ~kMaxwellSectors;
+    };
+    if (dual[0] & 1) {
+        /* Not a table but the entry of one 2 MiB page. */
+        fill(dual[0], kHugePageShift);
+        return true;
+    }
+
     struct {
         bool present;
         uint64_t base;
@@ -144,11 +217,7 @@ bool GpuMemory::walk_ga10b(uint64_t va, TlbEntry &entry)
             !(pte & 1)) {
             continue;
         }
-        entry.tag = va >> t.shift;
-        entry.shift = t.shift;
-        entry.writable = !(pte & (1ULL << 6));
-        entry.readable = true;
-        entry.pa = ((pte >> 8) & kMask46) << 12;
+        fill(pte, t.shift);
         return true;
     }
     return false;

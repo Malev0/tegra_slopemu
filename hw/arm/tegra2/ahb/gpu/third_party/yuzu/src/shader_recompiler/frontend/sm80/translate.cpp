@@ -264,6 +264,8 @@ void Visitor::Run(u32 index_, bool zero_copy) {
             return LOP3();
         case Op::PLOP3:
             return PLOP3();
+        case Op::LOP3_SIGN:
+            return LOP3_SIGN();
         case Op::ISETP:
             return ISETP();
         case Op::SEL:

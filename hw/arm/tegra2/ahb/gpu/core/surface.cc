@@ -315,6 +315,15 @@ std::optional<PackedColor> pack_color(uint32_t f, const float c[4], const uint32
         }
         break;
     }
+    case 0xe0: {                                                 /* B10G11R11_FLOAT */
+        /* Unsigned floats: a half's exponent, with 6 or 5 bits of its mantissa. */
+        auto uf = [](float v, uint32_t drop) { return uint32_t(to_half(std::max(v, 0.0f)) >> drop); };
+        put(p.pixel, 0, uf(c[0], 4) | (uf(c[1], 4) << 11) | (uf(c[2], 5) << 22));
+        for (auto &m : p.channel_mask) {
+            std::fill_n(m.begin(), 4, 0xff);
+        }
+        break;
+    }
     case 0xe8: {                                                 /* R5G6B5_UNORM */
         auto un = [](float v, float max) { return uint32_t(std::lround(std::clamp(v, 0.0f, 1.0f) * max)); };
         put(p.pixel, 0, uint16_t((un(c[0], 31) << 11) | (un(c[1], 63) << 5) | un(c[2], 31)));

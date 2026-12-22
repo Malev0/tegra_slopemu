@@ -501,7 +501,7 @@ private:
             }
             const Surface surface = make_surface(reg64(base + kRtAddressHigh), reg(base + kRtWidth),
                                                  reg(base + kRtHeight), reg(base + kRtTileMode), bpp,
-                                                 channel_.ampere());
+                                                 channel_.turing_color(reg64(base + kRtAddressHigh)));
             RenderTargetData &t = in.targets[i];
             t.id = targets.acquire(memory, surface, format);
             t.height = surface.height;
@@ -866,7 +866,10 @@ private:
 
         Surface s;
         s.address = t.tic.address();
-        s.turing_color = channel_.ampere() && !t.tic.maxwell_gobs();
+        s.turing_color = channel_.turing_color(s.address) && !t.tic.maxwell_gobs();
+        if (t.tic.maxwell_gobs() && channel_.memory().maxwell_sectors(s.address)) {
+            channel_.log_unimp("3d: texture with Maxwell GOBs in both its header and mapping");
+        }
         s.bytes_per_pixel = format->block_bytes;
         s.width = (t.tic.width() + format->block_width - 1) / format->block_width;
         s.height = (t.tic.height() + format->block_height - 1) / format->block_height;
@@ -1071,7 +1074,8 @@ private:
 
         const Surface surface = make_surface(reg64(base + kRtAddressHigh), reg(base + kRtWidth),
                                              reg(base + kRtHeight), reg(base + kRtTileMode),
-                                             packed->bytes_per_pixel, channel_.ampere());
+                                             packed->bytes_per_pixel,
+                                             channel_.turing_color(reg64(base + kRtAddressHigh)));
         channel_.trace("3d: clear rt%u at 0x%llx %ux%u format 0x%x tile 0x%x rect %u,%u-%u,%u",
                        rt, (unsigned long long)surface.address, surface.width, surface.height,
                        format, reg(base + kRtTileMode), area.x0, area.y0, area.x1, area.y1);

@@ -158,8 +158,15 @@ void RenderTargetCache::write_back(Entry &e)
         e.synced = true;
         t239_perf_end(T239_PERF_READBACK, begin);
     } else {
-        core_.log_once("gpu: cannot write render target at 0x%llx",
-                       (unsigned long long)s.address);
+        uint64_t va = e.begin, left;
+        uint8_t byte;
+        while (va < e.end && memory.translate(va, true, left) && memory.read(va, &byte, 1)) {
+            va += left;
+        }
+        core_.log_once("gpu: cannot write render target at 0x%llx, %ux%u: 0x%llx of 0x%llx-0x%llx %s",
+                       (unsigned long long)s.address, s.width, s.height, (unsigned long long)va,
+                       (unsigned long long)e.begin, (unsigned long long)e.end,
+                       va < e.end ? memory.describe(va).c_str() : "cannot be copied");
     }
 }
 

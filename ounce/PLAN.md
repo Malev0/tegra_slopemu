@@ -5,6 +5,28 @@ system modules run unmodified; the pieces we don't have (kernel, secure monitor,
 the other boot-package modules) are replaced Atmosphère-style by faithful
 reimplementations (Ozone / Mesosphère / stratosphere, plus our own FS).
 
+## TOTK status (2026-12-22, later): first frames
+
+The game shows "The Legend of Zelda", its loading icon and starts its full
+renderer. What it took:
+- **8 cores.** Applications run on cores 0-5, the system on 6 and 7. With our
+  4, the game's worker threads spun forever. `cpu::NumCores` is 8 for qemu
+  virt and the launcher passes `-smp 8`. Old snapshots need `-Cpus 4`.
+  After changing it, delete the kernel's own objects: they do not follow the
+  header.
+- **Page table entries** (memory.cc): bit 39 of the address picks the sector
+  order of GOBs (compat surfaces use the Maxwell one), bits 40 and up are the
+  compression tag, and PD0 can hold a 2 MiB page itself.
+- **Shaders:** jump tables whose index goes through a MOV, and opcode 0x01f
+  (LOP3_SIGN, our name): the sign of a LUT of three inputs as a predicate.
+  Converted Maxwell shaders use it for the overflow flag. lichii's Ampere
+  front end does not have it.
+Next: opcodes 0x01d and 0x18a, render target 0xc9, depth test and depth
+textures, 3D/cube/array textures, textures and images in compute.
+Open: one run in five stalled while loading until the debugger paused the
+machine (a lost wake-up?); one ended in the audio watchdog (2153-1540: an ADSP
+core did not answer for 1 s), perhaps the same cause.
+
 ## TOTK status (2026-12-22)
 
 TOTK (Switch 1 card) launches, shows the Nintendo Switch start screen and submits its first draws. It has not shown a picture of its own yet.

@@ -98,6 +98,20 @@ std::optional<u32> FindRegWrite(Environment& env, u32 index, int reg) {
     return std::nullopt;
 }
 
+/// FindRegWrite, looking through register copies
+std::optional<u32> FindRegSource(Environment& env, u32 index, int reg) {
+    auto found{FindRegWrite(env, index, reg)};
+    while (found) {
+        const Inst inst{Sm80::Read(env, *found)};
+        if (Sm80::Decode(inst) != Op::MOV ||
+            inst.Form() != static_cast<int>(Sm80::Form::RegReg) || inst.SrcB() == Sm80::RZ) {
+            break;
+        }
+        found = FindRegWrite(env, *found, inst.SrcB());
+    }
+    return found;
+}
+
 struct JumpTable {
     u32 slot;
     u32 offset;
@@ -110,12 +124,12 @@ JumpTable FindJumpTable(Environment& env, const Inst& brx, u32 index) {
     const auto fail{[index](const char* what) {
         throw NotImplementedException("SM80 BRX at 0x{:x}: {}", index * Sm80::INST_SIZE, what);
     }};
-    const auto ldc_index{FindRegWrite(env, index, brx.SrcA())};
+    const auto ldc_index{FindRegSource(env, index, brx.SrcA())};
     const Inst ldc{ldc_index ? Sm80::Read(env, *ldc_index) : Inst{}};
     if (!ldc_index || Sm80::Decode(ldc) != Op::LDC || ldc.SrcA() == Sm80::RZ) {
         fail("no jump table load");
     }
-    const auto shift_index{FindRegWrite(env, *ldc_index, ldc.SrcA())};
+    const auto shift_index{FindRegSource(env, *ldc_index, ldc.SrcA())};
     const Inst shift{shift_index ? Sm80::Read(env, *shift_index) : Inst{}};
     const bool imm_b{shift.Form() == static_cast<int>(Sm80::Form::ImmReg)};
     const Op shift_op{Sm80::Decode(shift)};
@@ -125,7 +139,7 @@ JumpTable FindJumpTable(Environment& env, const Inst& brx, u32 index) {
     if (!shift_index || !imm_b || !(by_shift || by_mul)) {
         fail("jump table index is not scaled");
     }
-    const auto min_index{FindRegWrite(env, *shift_index, shift.SrcA())};
+    const auto min_index{FindRegSource(env, *shift_index, shift.SrcA())};
     const Inst min{min_index ? Sm80::Read(env, *min_index) : Inst{}};
     if (!min_index || Sm80::Decode(min) != Op::IMNMX ||
         min.Form() != static_cast<int>(Sm80::Form::ImmReg) || min.Field(87, 3) != Sm80::PT ||

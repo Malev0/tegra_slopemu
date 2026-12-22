@@ -195,6 +195,19 @@ void Visitor::PLOP3() {
     }
 }
 
+// Our name: a LOP3 whose only result is a predicate, the sign of the LUT's value. Shaders converted
+// from Maxwell compute the overflow flag of an addition with it: LUT 0x42 of both addends and the
+// sum is set when the addends have one sign and the sum the other.
+void Visitor::LOP3_SIGN() {
+    if (inst.Field(84, 3) != PT || inst.Field(87, 4) != 0 || inst.Bit(80)) {
+        throw NotImplementedException("SM80 LOP3_SIGN modifiers");
+    }
+    const IR::U32 a{IntSrcA()};
+    const auto [b, c] = IntSrc12();
+    const IR::U32 res{Maxwell::ApplyLUT(ir, a, b, c, static_cast<u64>(inst.Field(72, 8)))};
+    SetIntPred(inst.Field(81, 3), ir.ILessThan(res, Imm(0), true));
+}
+
 void Visitor::ISETP() {
     const bool is_signed{inst.Bit(73)};
     const CompareOp cmp_op{static_cast<CompareOp>(inst.Field(76, 3))};

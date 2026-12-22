@@ -5,7 +5,7 @@ param(
     # QEMU binary, to compare builds.
     [string]$Qemu = (Join-Path (Split-Path -Parent $PSScriptRoot) "build\qemu-system-aarch64.exe"),
     [string]$Msys = "C:\msys64\ucrt64\bin",
-    [int]$Cpus = 4,
+    [int]$Cpus = 8,
     # Guest RAM, 4 to 24 GiB (e.g. 8G). Default: the choice stored by the window's
     # Hardware > DRAM menu, else 8G. A snapshot restores with the size it was saved with.
     [string]$Memory,

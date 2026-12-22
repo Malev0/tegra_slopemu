@@ -33,6 +33,8 @@ public:
     Core &core() { return core_; }
     GpuMemory &memory() { return memory_; }
     bool ampere() const { return memory_.arch() == TEGRA_GPU_ARCH_GA10B; }
+    /* Whether a block linear color surface at @va has Turing's order of sectors in a GOB. */
+    bool turing_color(uint64_t va) { return ampere() && !memory_.maxwell_sectors(va); }
 
     /* Process GPFIFO entries [get, put). */
     void submit(uint64_t gpfifo_base, uint32_t entries, uint32_t get, uint32_t put);
