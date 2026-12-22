@@ -13,6 +13,10 @@
  *                   Writing bit 0 starts the CPU; the driver then waits for
  *                   bit 7 and for the firmware to clear the 0xabcd1234 it
  *                   left in falcon + 0x094. Both happen at once here.
+ *   riscv + 0x388:  with "riscv" set, the engine boots its RISC-V core instead
+ *                   (NVDEC). Bit 0 starts it; the driver then waits for the boot
+ *                   ROM's result in riscv + 0x65c to be 3 (passed), and for the
+ *                   handshake in falcon + 0x094. Both happen at once here.
  * Everything else holds the value written.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -42,6 +46,12 @@ OBJECT_DECLARE_SIMPLE_TYPE(T239FalconState, T239_FALCON)
 #define FALCON_BOOT_HANDSHAKE 0x094
 #define FALCON_BOOT_TRIGGER   0x788
 #define FALCON_BOOT_DONE      (1u << 7)
+#define RISCV_CPUCTL          0x388
+#define RISCV_CPUCTL_START    (1u << 0)
+#define RISCV_CPUCTL_ACTIVE   (1u << 7)
+#define RISCV_BR_RETCODE      0x65c
+#define RISCV_BR_RETCODE_PASS 3
+#define RISCV_SIZE            0x700
 
 #define MAX_LOGS              64
 #define MAX_WRITE_LOGS        256
@@ -53,6 +63,7 @@ struct T239FalconState {
     char *name;
     uint32_t size;
     uint32_t falcon;          /* offset of the Falcon register block */
+    uint32_t riscv;           /* that of the RISC-V core, 0 if not used */
     uint32_t *regs;
     unsigned long *read_seen;
     unsigned logs;
@@ -101,6 +112,15 @@ static void t239_falcon_write(void *opaque, hwaddr off, uint64_t v, unsigned siz
         }
         v |= FALCON_BOOT_DONE;
         s->regs[(s->falcon + FALCON_BOOT_HANDSHAKE) / 4] = 0;
+    } else if (s->riscv && off == s->riscv + RISCV_CPUCTL && (v & RISCV_CPUCTL_START)) {
+        if (s->logs < MAX_LOGS) {
+            s->logs++;
+            qemu_log_mask(LOG_UNIMP, "%s: RISC-V core started (not run): reported booted\n",
+                          s->name);
+        }
+        v = (v & ~RISCV_CPUCTL_START) | RISCV_CPUCTL_ACTIVE;
+        s->regs[(s->riscv + RISCV_BR_RETCODE) / 4] = RISCV_BR_RETCODE_PASS;
+        s->regs[(s->falcon + FALCON_BOOT_HANDSHAKE) / 4] = 0;
     } else if (off == s->falcon + FALCON_CPUCTL && (v & FALCON_CPUCTL_STARTCPU)) {
         if (s->logs < MAX_LOGS) {
             s->logs++;
@@ -130,7 +150,8 @@ static void t239_falcon_realize(DeviceState *dev, Error **errp)
 {
     T239FalconState *s = T239_FALCON(dev);
 
-    if (!s->name || s->size < 0x1200 || (s->size & 3) || s->falcon + 0x200 > s->size) {
+    if (!s->name || s->size < 0x1200 || (s->size & 3) || s->falcon + 0x200 > s->size ||
+        (s->riscv && s->riscv + RISCV_SIZE > s->size)) {
         error_setg(errp, "t239-falcon needs a name, a size and a Falcon offset inside it");
         return;
     }
@@ -154,6 +175,7 @@ static Property t239_falcon_props[] = {
     DEFINE_PROP_STRING("name", T239FalconState, name),
     DEFINE_PROP_UINT32("size", T239FalconState, size, 0x40000),
     DEFINE_PROP_UINT32("falcon", T239FalconState, falcon, 0x1000),
+    DEFINE_PROP_UINT32("riscv", T239FalconState, riscv, 0),
     DEFINE_PROP_END_OF_LIST(),
 };
 

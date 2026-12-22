@@ -2470,9 +2470,10 @@ static void create_t239_misc(VirtMachineState *vms, DeviceState *smmu)
             const char *name;
             hwaddr base;
             uint32_t size;
+            uint32_t riscv;
         } engines[] = {
             { "t239-vic",   0x15340000, 0x10000 },
-            { "t239-nvdec", 0x15480000, 0x40000 },
+            { "t239-nvdec", 0x15480000, 0x40000, 0x4000 },
             { "t239-nvenc", 0x154c0000, 0x40000 },
         };
 
@@ -2482,6 +2483,7 @@ static void create_t239_misc(VirtMachineState *vms, DeviceState *smmu)
             qdev_prop_set_string(engine, "name", engines[i].name);
             qdev_prop_set_uint32(engine, "size", engines[i].size);
             qdev_prop_set_uint32(engine, "falcon", 0x1000);
+            qdev_prop_set_uint32(engine, "riscv", engines[i].riscv);
             sysbus_realize_and_unref(SYS_BUS_DEVICE(engine), &error_fatal);
             sysbus_mmio_map(SYS_BUS_DEVICE(engine), 0, engines[i].base);
         }

@@ -7,6 +7,7 @@
 #define HW_ARM_TEGRA2_T239_HOST1X_CHANNEL_H
 
 #include "exec/memory.h"
+#include "t239_nvdec.h"
 #include "t239_nvenc.h"
 #include "t239_vic.h"
 
@@ -39,6 +40,7 @@ typedef struct T239Host1xChannel {
     bool running;
     bool kicked;              /* PUT or a syncpoint changed: run it */
     T239VicState vic;
+    T239NvdecState nvdec;     /* Not saved, as nvenc */
     T239NvencState nvenc;     /* Not saved: every job sets all it uses */
 } T239Host1xChannel;
 
