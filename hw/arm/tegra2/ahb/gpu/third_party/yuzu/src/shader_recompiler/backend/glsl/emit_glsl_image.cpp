@@ -25,6 +25,15 @@ std::string Image(EmitContext& ctx, const IR::TextureInstInfo& info, const IR::V
     return std::format("img{}{}", def.binding, index_offset);
 }
 
+bool IsImageFloat(EmitContext& ctx, const IR::TextureInstInfo& info) {
+    if (info.type == TextureType::Buffer) {
+        const auto& desc{ctx.info.image_buffer_descriptors.at(info.descriptor_index)};
+        return ImageIsFloat(desc.format, desc.is_integer);
+    }
+    const auto& desc{ctx.info.image_descriptors.at(info.descriptor_index)};
+    return ImageIsFloat(desc.format, desc.is_integer);
+}
+
 bool IsTextureMsaa(EmitContext& ctx, const IR::TextureInstInfo& info) {
     if (info.type == TextureType::Buffer) {
         return false;
@@ -578,14 +587,18 @@ void EmitImageRead(EmitContext& ctx, IR::Inst& inst, const IR::Value& index,
         throw NotImplementedException("EmitImageRead Sparse");
     }
     const auto image{Image(ctx, info, index)};
-    ctx.AddU32x4("{}=uvec4(imageLoad({},{}));", inst, image, CoordsCastToInt(coords, info));
+    ctx.AddU32x4(IsImageFloat(ctx, info) ? "{}=floatBitsToUint(imageLoad({},{}));"
+                                         : "{}=uvec4(imageLoad({},{}));",
+                 inst, image, CoordsCastToInt(coords, info));
 }
 
 void EmitImageWrite(EmitContext& ctx, IR::Inst& inst, const IR::Value& index,
                     std::string_view coords, std::string_view color) {
     const auto info{inst.Flags<IR::TextureInstInfo>()};
     const auto image{Image(ctx, info, index)};
-    ctx.Add("imageStore({},{},{});", image, CoordsCastToInt(coords, info), color);
+    ctx.Add(IsImageFloat(ctx, info) ? "imageStore({},{},uintBitsToFloat({}));"
+                                    : "imageStore({},{},{});",
+            image, CoordsCastToInt(coords, info), color);
 }
 
 void EmitImageAtomicIAdd32(EmitContext& ctx, IR::Inst& inst, const IR::Value& index,

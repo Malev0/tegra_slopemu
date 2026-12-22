@@ -337,6 +337,7 @@ tegra2_gpu_core_files = files(
   'ahb/gpu/core/dma.cc',
   'ahb/gpu/core/engine.cc',
   'ahb/gpu/core/i2m.cc',
+  'ahb/gpu/core/images.cc',
   'ahb/gpu/core/memory.cc',
   'ahb/gpu/core/mme.cc',
   'ahb/gpu/core/mme_tu104.cc',
@@ -353,6 +354,7 @@ if opengl.found()
   tegra2_gpu_core_files += files(
     'ahb/gpu/core/gl/context.cc',
     'ahb/gpu/core/gl/detiler.cc',
+    'ahb/gpu/core/gl/image_store.cc',
     'ahb/gpu/core/gl/renderer.cc',
     'ahb/gpu/core/gl/thread.cc',
   )

@@ -34,6 +34,7 @@
 #include "../disk_cache.h"
 #include "../shader_store.h"
 #include "detiler.h"
+#include "image_store.h"
 
 namespace tegra_gpu::gl {
 
@@ -44,6 +45,24 @@ enum : uint32_t {
     kRenderTarget0 = 0x200,
     kViewportTransform0 = 0x280, /* 8 words each */
     kDepthMode = 0x35f,
+    kPolygonOffsetPoint = 0x370, /* then line, fill */
+    kPatchVertices = 0x373,
+    kStencilBackRef = 0x3d5, /* then mask, function mask */
+    kDepthBounds = 0x3e7,
+    kDepthWrite = 0x4ba,
+    kAlphaTestEnable = 0x4bb,
+    kDepthFunc = 0x4c3,
+    kStencilEnable = 0x4e0,
+    kStencilFrontOp = 0x4e1, /* fail, depth fail, pass, function */
+    kStencilFrontRef = 0x4e5, /* then function mask, mask */
+    kPointSize = 0x546,
+    kSlopeScaleBias = 0x55b,
+    kStencilTwoSide = 0x565,
+    kStencilBackOp = 0x566,
+    kDepthBias = 0x56f,
+    kDepthBiasClamp = 0x61f,
+    kViewportClipControl = 0x64f,
+    kDepthBoundsEnable = 0x66f,
     kRasterizeEnable = 0xdf,
     kScissor0 = 0x380, /* 4 words each */
     kSurfaceClip = 0x3fd,
@@ -75,12 +94,6 @@ float reg_float(const EngineRegs &regs, uint32_t method)
     std::memcpy(&f, &regs[method], sizeof(f));
     return f;
 }
-
-struct GlFormat {
-    GLenum internal;
-    GLenum format;
-    GLenum type;
-};
 
 std::optional<GlFormat> render_target_format(uint32_t format)
 {
@@ -181,6 +194,27 @@ GLint wrap_mode(uint32_t mode)
     }
 }
 
+GLenum compare_func(uint32_t f)
+{
+    if (f >= 1 && f <= 8) {
+        return GL_NEVER + f - 1;
+    }
+    return f >= GL_NEVER && f <= GL_ALWAYS ? f : GL_ALWAYS;
+}
+
+GLenum stencil_op(uint32_t op)
+{
+    static const GLenum kOps[] = { GL_KEEP, GL_KEEP, GL_ZERO, GL_REPLACE, GL_INCR, GL_DECR,
+                                   GL_INVERT, GL_INCR_WRAP, GL_DECR_WRAP };
+    if (op >= 1 && op <= 8) {
+        return kOps[op];
+    }
+    return op; /* those of OpenGL are used as they are */
+}
+
+/* Of topologies that OpenGL does not have. */
+constexpr GLenum kNoMode = ~0u;
+
 GLenum primitive_mode(Topology topology)
 {
     switch (topology) {
@@ -198,7 +232,7 @@ GLenum primitive_mode(Topology topology)
     case Topology::TrianglesAdjacency: return GL_TRIANGLES_ADJACENCY;
     case Topology::TriangleStripAdjacency: return GL_TRIANGLE_STRIP_ADJACENCY;
     case Topology::Patches: return GL_PATCHES;
-    default: return GL_NONE;
+    default: return kNoMode;
     }
 }
 
@@ -462,7 +496,7 @@ private:
 
 class GlRenderer final : public Renderer {
 public:
-    explicit GlRenderer(Core &core) : core_(core), detiler_(core)
+    explicit GlRenderer(Core &core) : core_(core), detiler_(core), images_(core, detiler_)
     {
         glCreateVertexArrays(1, &vao_);
         glCreateFramebuffers(1, &fbo_);
@@ -470,6 +504,8 @@ public:
         glCreateBuffers(1, &index_buffer_);
         glCreateBuffers(kNumVertexStreams, stream_buffers_);
         glGetIntegerv(GL_MAX_VERTEX_ATTRIBS, &max_attribs_);
+        glGetIntegerv(GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS, &max_texture_units_);
+        glGetIntegerv(GL_MAX_IMAGE_UNITS, &max_image_units_);
         glGetIntegerv(GL_MAX_VERTEX_ATTRIB_BINDINGS, &max_bindings_);
         max_attribs_ = std::min<GLint>(max_attribs_, 32);
         max_bindings_ = std::min<GLint>(max_bindings_, kNumVertexStreams);
@@ -536,26 +572,36 @@ public:
             ~Unpin() { r.unpin_textures(in); }
         } unpin{ *this, in };
         const GLenum mode = primitive_mode(in.call.topology);
-        if (mode == GL_NONE) {
+        if (mode == kNoMode) {
             core_.log_once("gpu: gl: unimplemented: topology %u", uint32_t(in.call.topology));
             return false;
         }
         const GLuint program = get_program(*in.pipeline);
-        if (!program || !bind_targets(in)) {
+        if (!program || !(in.uses_images ? images_.bind_targets(in.color_views, in.depth_view)
+                                         : bind_targets(in))) {
             return false;
         }
         if (renderdoc_) {
             renderdoc_->start();
         }
         glUseProgram(program);
-        set_state(in.regs, in.targets[0].height);
+        set_state(in.regs, !in.uses_images         ? in.targets[0].height
+                           : in.color_views[0].image ? in.color_views[0].height
+                                                     : in.depth_view.height);
         use_ring_ = ring_.usable() && UploadRing::fits(ring_bytes(in));
         bind_vertex_input(in);
         for (size_t i = 0; i < in.uniform_buffers.size(); i++) {
             bind_uniform_buffer(i, in.uniform_buffers[i], ring_bytes(in));
         }
 
-        bind_textures(in);
+        if (in.uses_images) {
+            bind_images(in.bound_textures, in.bound_images);
+            if (samples_a_target(in)) {
+                glTextureBarrier();
+            }
+        } else {
+            bind_textures(in);
+        }
         for (size_t i = 0; i < in.storage_buffers.size(); i++) {
             const StorageBufferData &b = in.storage_buffers[i];
             if (use_ring_ && !b.written) {
@@ -633,6 +679,9 @@ public:
                                               call.base_instance);
         }
 
+        if (writes_images(in.bound_images)) {
+            glMemoryBarrier(kImageBarriers);
+        }
         if (query) {
             glEndQuery(GL_SAMPLES_PASSED);
             glEndQuery(GL_CLIPPING_OUTPUT_PRIMITIVES);
@@ -754,15 +803,7 @@ public:
         const Target &t = it->second;
         const GlFormat f = *render_target_format(t.format);
         const size_t size = size_t(t.width) * t.height * rt_format_bytes(t.format);
-        if (size > copy_capacity_) {
-            const GLbitfield flags = GL_MAP_READ_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
-            glDeleteBuffers(1, &copy_);
-            glCreateBuffers(1, &copy_);
-            glNamedBufferStorage(copy_, size, nullptr, flags | GL_CLIENT_STORAGE_BIT);
-            copy_map_ = static_cast<const uint8_t *>(glMapNamedBufferRange(copy_, 0, size, flags));
-            copy_capacity_ = copy_map_ ? size : 0;
-        }
-        if (!copy_map_) {
+        if (!reserve_copy(size)) {
             return;
         }
         glBindBuffer(GL_PIXEL_PACK_BUFFER, copy_);
@@ -787,6 +828,52 @@ public:
         glDeleteSync(copy_fence_);
         copy_fence_ = nullptr;
         return status == GL_WAIT_FAILED ? nullptr : copy_map_;
+    }
+
+    bool supports_images() const override { return true; }
+    void create_image(uint64_t id, const ImageDesc &desc) override { images_.create(id, desc); }
+    void upload_image(uint64_t id, const ImageData &data) override { images_.upload(id, data); }
+    bool read_image(uint64_t id, uint32_t level, uint32_t layer,
+                    std::vector<uint8_t> &raw) override
+    {
+        return images_.read(id, level, layer, raw);
+    }
+    void clear_image(const ImageClear &clear) override
+    {
+        state_valid_ = false;
+        images_.clear(clear);
+    }
+    void drop_image(uint64_t id) override { images_.drop(id); }
+
+    void start_image_copy(uint64_t id) override
+    {
+        glDeleteSync(copy_fence_);
+        copy_fence_ = nullptr;
+        const size_t size = images_.copy_size(id);
+        if (!size || !reserve_copy(size)) {
+            return;
+        }
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, copy_);
+        const bool ok = images_.copy(id, size);
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+        if (ok) {
+            copy_fence_ = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        }
+        glFlush();
+    }
+
+    /* Have copy_map_ hold @size bytes. */
+    bool reserve_copy(size_t size)
+    {
+        if (size > copy_capacity_) {
+            const GLbitfield flags = GL_MAP_READ_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
+            glDeleteBuffers(1, &copy_);
+            glCreateBuffers(1, &copy_);
+            glNamedBufferStorage(copy_, size, nullptr, flags | GL_CLIENT_STORAGE_BIT);
+            copy_map_ = static_cast<const uint8_t *>(glMapNamedBufferRange(copy_, 0, size, flags));
+            copy_capacity_ = copy_map_ ? size : 0;
+        }
+        return copy_map_ != nullptr;
     }
 
     void clear_target(uint64_t id, const TargetClear &c) override
@@ -840,6 +927,100 @@ public:
     }
 
 private:
+    /* What may use an image after a shader stored to it. */
+    static constexpr GLbitfield kImageBarriers =
+        GL_TEXTURE_FETCH_BARRIER_BIT | GL_SHADER_IMAGE_ACCESS_BARRIER_BIT |
+        GL_FRAMEBUFFER_BARRIER_BIT | GL_TEXTURE_UPDATE_BARRIER_BIT | GL_PIXEL_BUFFER_BARRIER_BIT;
+
+    static bool writes_images(const std::vector<BoundImage> &images)
+    {
+        return std::any_of(images.begin(), images.end(),
+                           [](const BoundImage &b) { return b.written && b.view.image; });
+    }
+
+    /* Whether the draw reads what earlier ones drew to the same framebuffer. */
+    static bool samples_a_target(const DrawInput &in)
+    {
+        for (const BoundTexture &t : in.bound_textures) {
+            const uint64_t image = t.view.image;
+            if (image && (image == in.depth_view.image ||
+                          std::any_of(in.color_views.begin(), in.color_views.end(),
+                                      [&](const ImageView &v) { return v.image == image; }))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void bind_images(const std::vector<BoundTexture> &textures,
+                     const std::vector<BoundImage> &images)
+    {
+        for (const BoundTexture &t : textures) {
+            if (t.unit < GLuint(max_texture_units_)) {
+                images_.bind_texture(t);
+            } else {
+                core_.log_once("gpu: gl: unimplemented: texture unit %u", t.unit);
+            }
+        }
+        for (const BoundImage &b : images) {
+            if (b.unit < GLuint(max_image_units_)) {
+                images_.bind_image(b);
+            } else {
+                core_.log_once("gpu: gl: unimplemented: image unit %u", b.unit);
+            }
+        }
+    }
+
+    void set_stencil_face(GLenum face, const EngineRegs &r, uint32_t op, uint32_t ref,
+                          uint32_t func_mask, uint32_t mask)
+    {
+        glStencilFuncSeparate(face, compare_func(r[op + 3]), ref & 0xff, func_mask);
+        glStencilOpSeparate(face, stencil_op(r[op]), stencil_op(r[op + 1]), stencil_op(r[op + 2]));
+        glStencilMaskSeparate(face, mask);
+    }
+
+    void set_depth_stencil(const EngineRegs &r)
+    {
+        const auto enable = [](GLenum what, bool on) { on ? glEnable(what) : glDisable(what); };
+        const bool zeta = r[kZetaEnable];
+        enable(GL_DEPTH_TEST, zeta && r[kDepthTestEnable]);
+        glDepthMask(r[kDepthWrite] ? GL_TRUE : GL_FALSE);
+        glDepthFunc(compare_func(r[kDepthFunc]));
+        /* As yuzu's SyncDepthClamp. */
+        const uint32_t clip = (r[kViewportClipControl] >> 11) & 7;
+        enable(GL_DEPTH_CLAMP, clip != 1 && clip != 3 && clip != 5);
+
+        enable(GL_STENCIL_TEST, zeta && r[kStencilEnable]);
+        set_stencil_face(GL_FRONT, r, kStencilFrontOp, r[kStencilFrontRef],
+                         r[kStencilFrontRef + 1], r[kStencilFrontRef + 2]);
+        if (r[kStencilTwoSide]) {
+            set_stencil_face(GL_BACK, r, kStencilBackOp, r[kStencilBackRef],
+                             r[kStencilBackRef + 2], r[kStencilBackRef + 1]);
+        } else {
+            set_stencil_face(GL_BACK, r, kStencilFrontOp, r[kStencilFrontRef],
+                             r[kStencilFrontRef + 1], r[kStencilFrontRef + 2]);
+        }
+
+        enable(GL_POLYGON_OFFSET_POINT, r[kPolygonOffsetPoint]);
+        enable(GL_POLYGON_OFFSET_LINE, r[kPolygonOffsetPoint + 1]);
+        enable(GL_POLYGON_OFFSET_FILL, r[kPolygonOffsetPoint + 2]);
+        /* The hardware's units are half of OpenGL's. */
+        glPolygonOffsetClamp(reg_float(r, kSlopeScaleBias), reg_float(r, kDepthBias) / 2.0f,
+                             reg_float(r, kDepthBiasClamp));
+        if (r[kDepthBoundsEnable]) {
+            core_.log_once("gpu: gl: unimplemented: depth bounds test");
+        }
+        if (r[kAlphaTestEnable]) {
+            core_.log_once("gpu: gl: unimplemented: alpha test");
+        }
+        glEnable(GL_PROGRAM_POINT_SIZE);
+        const float point_size = reg_float(r, kPointSize);
+        glPointSize(point_size > 0.0f ? point_size : 1.0f);
+        if (r[kPatchVertices]) {
+            glPatchParameteri(GL_PATCH_VERTICES, r[kPatchVertices]);
+        }
+    }
+
     bool dispatch(ComputeInput &in) override
     {
         const GLuint program = get_compute_program(*in.pipeline);
@@ -865,8 +1046,10 @@ private:
             glNamedBufferData(ssbos_[i], b.data.size(), b.data.data(), GL_STREAM_DRAW);
             glBindBufferBase(GL_SHADER_STORAGE_BUFFER, i, ssbos_[i]);
         }
+        bind_images(in.bound_textures, in.bound_images);
         glDispatchCompute(in.grid[0], in.grid[1], in.grid[2]);
-        glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT | GL_SHADER_STORAGE_BARRIER_BIT);
+        glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT | GL_SHADER_STORAGE_BARRIER_BIT |
+                        (writes_images(in.bound_images) ? kImageBarriers : 0));
         for (size_t i = 0; i < in.storage_buffers.size(); i++) {
             StorageBufferData &b = in.storage_buffers[i];
             if (b.written) {
@@ -1145,6 +1328,12 @@ private:
         { kDepthMode, 1 },           { kScissor0, 3 },
         { kColorMaskCommon, 1 },     { kSurfaceClip, 2 },
         { kDepthTestEnable, 1 },     { kBlendPerTargetEnabled, 1 },
+        { kPolygonOffsetPoint, 4 },  { kStencilBackRef, 3 },
+        { kDepthWrite, 2 },          { kDepthFunc, 1 },
+        { kStencilEnable, 8 },       { kPointSize, 1 },
+        { kSlopeScaleBias, 1 },      { kStencilTwoSide, 5 },
+        { kDepthBias, 1 },           { kDepthBiasClamp, 1 },
+        { kViewportClipControl, 1 }, { kDepthBoundsEnable, 1 },
         { kBlendColor, 4 },          { kBlend, 8 },
         { kBlendEnable0, kNumRenderTargets },
         { kWindowOrigin, 1 },        { kZetaEnable, 1 },
@@ -1257,12 +1446,7 @@ private:
             glDisablei(GL_SCISSOR_TEST, 0);
         }
 
-        if (r[kZetaEnable] && r[kDepthTestEnable] && !depth_test_logged_) {
-            depth_test_logged_ = true;
-            core_.log_once("gpu: gl: unimplemented: depth test");
-        }
-        glDisable(GL_DEPTH_TEST);
-        glDisable(GL_STENCIL_TEST);
+        set_depth_stencil(r);
 
         if (r[kPrimitiveRestartEnable]) {
             glEnable(GL_PRIMITIVE_RESTART);
@@ -1548,6 +1732,8 @@ private:
     Core &core_;
     DiskCache *disk_ = nullptr;
     Detiler detiler_;
+    ImageStore images_;
+    GLint max_texture_units_ = 0, max_image_units_ = 0;
     /* For start_copy(), in system memory. */
     GLuint copy_ = 0;
     const uint8_t *copy_map_ = nullptr;
@@ -1566,7 +1752,6 @@ private:
     uint64_t target_serial_ = 0;
     std::array<uint32_t, kStateWords> state_{};
     bool state_valid_ = false; /* the GL state is that of state_ */
-    bool depth_test_logged_ = false;
     bool errors_unchecked_ = false;
     GLuint index_buffer_ = 0;
     GLuint stream_buffers_[kNumVertexStreams] = {};

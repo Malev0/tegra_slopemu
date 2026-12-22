@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "draw.h"
+#include "texture.h"
 #include "engine.h"
 #include "shader_recompiler/object_pool.h"
 #include "shader_recompiler/frontend/ir/basic_block.h"
@@ -82,6 +83,7 @@ public:
      */
     const ComputePipeline *get_compute(GpuMemory &memory, uint64_t program,
                                        const ComputeConstBuffers &cbufs,
+                                       const TexturePools &pools,
                                        std::array<uint32_t, 3> workgroup,
                                        uint32_t shared_memory_size, uint32_t local_memory_size);
 
@@ -171,6 +173,7 @@ private:
     std::unordered_map<uint64_t, Entry> cache_;
     struct ComputeEntry {
         Code code;
+        std::vector<TextureQuery> textures;
         std::vector<std::pair<uint64_t, uint32_t>> cbuf_values; /* index/offset, value */
         std::shared_ptr<ComputePipeline> pipeline; /* nullptr if translation failed; shared with queued dispatches */
         bool translated = false;

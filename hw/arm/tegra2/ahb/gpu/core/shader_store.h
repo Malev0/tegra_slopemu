@@ -40,10 +40,12 @@ bool load_graphics_record(const std::vector<uint8_t> &record, const std::vector<
                           GraphicsPipeline &pipeline);
 
 std::vector<uint8_t> save_compute_record(const std::vector<uint8_t> &key,
+                                         const std::vector<TextureQuery> &textures,
                                          const CbufValues &cbuf_values,
                                          const ComputePipeline &pipeline);
 bool load_compute_record(const std::vector<uint8_t> &record, const std::vector<uint8_t> &key,
-                         CbufValues &cbuf_values, ComputePipeline &pipeline);
+                         std::vector<TextureQuery> &textures, CbufValues &cbuf_values,
+                         ComputePipeline &pipeline);
 
 /* @check tells apart sources whose pipeline ids collide. */
 std::vector<uint8_t> save_program_record(uint64_t id, uint64_t check, uint32_t format,

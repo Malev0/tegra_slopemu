@@ -135,6 +135,7 @@ public:
     void LOP3();
     void PLOP3();
     void LOP3_SIGN();
+    void PLOP3_SIGN();
     void ISETP();
     void SEL();
     void IMNMX();

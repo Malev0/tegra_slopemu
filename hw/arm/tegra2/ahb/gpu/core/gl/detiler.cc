@@ -49,37 +49,48 @@ layout(location = 6) uniform uint bytes;      /* output bytes */
 layout(location = 7) uniform uint raw_size;
 layout(location = 8) uniform uint layer_bytes; /* raw bytes per layer */
 layout(location = 9) uniform uint turing_color;
+layout(location = 10) uniform uint bd;        /* block depth, log2 of slices */
+layout(location = 11) uniform uint is_3d;     /* planes are slices, else layers */
+layout(location = 12) uniform uint rotate;    /* 32-bit pixels, see Level */
+layout(location = 13) uniform uint raw_base;  /* bytes */
+layout(location = 14) uniform uint lin_base;  /* bytes, a multiple of 4 */
 
-uint raw_offset(uint x, uint y)
+uint raw_offset(uint x, uint y, uint z)
 {
     if (pitch != 0u) {
         return y * pitch + x;
     }
-    uint shift = 9u + bh;
+    uint shift = 9u + bh + bd;
     uint gob = (x & 15u) | ((x & 32u) << 3);
     if (turing_color != 0u) {
         gob |= ((y & 3u) << 4) | ((x & 16u) << 2) | ((y & 4u) << 5);
     } else {
         gob |= ((y & 1u) << 4) | ((x & 16u) << 1) | ((y & 6u) << 5);
     }
-    return (y >> (3u + bh)) * (gobs_x << shift) + ((x >> 6) << shift) +
+    uint blocks_y = (height + (8u << bh) - 1u) >> (3u + bh);
+    return ((z >> bd) * blocks_y + (y >> (3u + bh))) * (gobs_x << shift) + ((x >> 6) << shift) +
+           ((z & ((1u << bd) - 1u)) << (9u + bh)) +
            (((y >> 3) & ((1u << bh) - 1u)) << 9) + gob;
 }
 
-void raw_position(uint off, out uint x, out uint y)
+void raw_position(uint off, out uint x, out uint y, out uint z)
 {
+    z = 0u;
     if (pitch != 0u) {
         y = off / pitch;
         x = off % pitch;
         return;
     }
-    uint shift = 9u + bh;
+    uint shift = 9u + bh + bd;
     uint block_size = gobs_x << shift;
     uint rem = off % block_size;
     uint in_block = rem & ((1u << shift) - 1u);
     uint gob = in_block & 511u;
     x = ((rem >> shift) << 6) | (gob & 15u) | ((gob >> 3) & 32u);
-    y = ((off / block_size) << (3u + bh)) + ((in_block >> 9) << 3);
+    uint blocks_y = (height + (8u << bh) - 1u) >> (3u + bh);
+    uint block_row = off / block_size;
+    y = ((block_row % blocks_y) << (3u + bh)) + (((in_block >> 9) & ((1u << bh) - 1u)) << 3);
+    z = ((block_row / blocks_y) << bd) + (in_block >> (9u + bh));
     if (turing_color != 0u) {
         x |= (gob >> 2) & 16u;
         y |= ((gob >> 4) & 3u) | ((gob >> 5) & 4u);
@@ -111,21 +122,27 @@ void main()
         if (mode == 0u) {
             uint plane = row * height;
             uint r = i % plane;
-            uint off = (i / plane) * layer_bytes + raw_offset(r % row, r / row);
+            uint n = i / plane;
+            uint off = raw_base + (is_3d != 0u ? 0u : n * layer_bytes) +
+                       raw_offset(r % row, r / row, is_3d != 0u ? n : 0u);
             if (off < raw_size) {
                 value |= byte_at(off, true) << (k * 8u);
             }
         } else {
-            uint x, y;
-            raw_position(i, x, y);
-            if (x < row && y < height) {
-                uint b = byte_at(y * row + x, false);
+            uint x, y, z;
+            raw_position(i, x, y, z);
+            uint at = (z * height + y) * row + x;
+            if (x < row && y < height && at < layer_bytes) {
+                if (rotate != 0u) {
+                    at = (at & ~3u) | ((at + 1u) & 3u);
+                }
+                uint b = byte_at(lin_base + at, false);
                 value = (value & ~(0xffu << (k * 8u))) | (b << (k * 8u));
             }
         }
     }
     if (mode == 0u) {
-        lin[w] = value;
+        lin[(lin_base >> 2) + w] = rotate != 0u ? (value << 8) | (value >> 24) : value;
     } else {
         raw[w] = value;
     }
@@ -195,6 +212,12 @@ void Detiler::dispatch(const Surface &s, uint32_t mode, size_t bytes, size_t raw
     glProgramUniform1ui(program_, 7, raw_size);
     glProgramUniform1ui(program_, 8, layer_bytes);
     glProgramUniform1ui(program_, 9, s.turing_color);
+    for (GLint i = 10; i < 15; i++) {
+        glProgramUniform1ui(program_, i, 0);
+    }
+    if (mode == kToRaw) {
+        glProgramUniform1ui(program_, 8, row * s.height); /* linear bytes */
+    }
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, raw_);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, linear_);
 
@@ -233,6 +256,65 @@ void Detiler::to_raw(const Surface &s, std::vector<uint8_t> &raw)
     }
     glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
     dispatch(s, kToRaw, raw.size(), raw.size(), raw.size());
+    glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+    read_buffer(raw_, raw.data(), raw.size());
+}
+
+void Detiler::dispatch_level(const Level &l, uint32_t mode, size_t bytes)
+{
+    glProgramUniform1ui(program_, 0, mode);
+    glProgramUniform1ui(program_, 1, l.row);
+    glProgramUniform1ui(program_, 2, l.rows);
+    glProgramUniform1ui(program_, 3, l.pitch);
+    glProgramUniform1ui(program_, 4, l.gobs_x);
+    glProgramUniform1ui(program_, 5, l.block_height);
+    glProgramUniform1ui(program_, 6, bytes);
+    glProgramUniform1ui(program_, 7, l.raw_size);
+    glProgramUniform1ui(program_, 8, mode == kToRaw ? l.linear_size() : l.layer_stride);
+    glProgramUniform1ui(program_, 9, l.turing_gobs);
+    glProgramUniform1ui(program_, 10, l.block_depth);
+    glProgramUniform1ui(program_, 11, l.is_3d);
+    glProgramUniform1ui(program_, 12, l.rotate);
+    glProgramUniform1ui(program_, 13, l.raw_offset);
+    glProgramUniform1ui(program_, 14, l.linear_offset);
+    const uint32_t groups = (round_up4(bytes) / 4 + kLocalSize - 1) / kLocalSize;
+    const uint32_t groups_x = std::min(groups, kMaxGroupsX);
+    glDispatchCompute(groups_x, (groups + groups_x - 1) / groups_x, 1);
+}
+
+void Detiler::levels_to_linear(const std::vector<Level> &levels, const std::vector<uint8_t> &raw,
+                               size_t linear_size)
+{
+    reserve(raw_, raw_capacity_, raw.size());
+    reserve(linear_, linear_capacity_, linear_size);
+    glNamedBufferSubData(raw_, 0, raw.size(), raw.data());
+    GLint previous = 0;
+    glGetIntegerv(GL_CURRENT_PROGRAM, &previous);
+    glUseProgram(program_);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, raw_);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, linear_);
+    for (const Level &l : levels) {
+        dispatch_level(l, kToLinear, l.linear_size());
+    }
+    glUseProgram(previous);
+    glMemoryBarrier(GL_PIXEL_BUFFER_BARRIER_BIT);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, linear_);
+}
+
+void Detiler::level_to_raw(const Level &level, std::vector<uint8_t> &raw, bool keep)
+{
+    reserve(raw_, raw_capacity_, raw.size());
+    if (keep) {
+        glNamedBufferSubData(raw_, 0, raw.size(), raw.data());
+    }
+    glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+    GLint previous = 0;
+    glGetIntegerv(GL_CURRENT_PROGRAM, &previous);
+    glUseProgram(program_);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, raw_);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, linear_);
+    dispatch_level(level, kToRaw, raw.size());
+    glUseProgram(previous);
     glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
     read_buffer(raw_, raw.data(), raw.size());
 }

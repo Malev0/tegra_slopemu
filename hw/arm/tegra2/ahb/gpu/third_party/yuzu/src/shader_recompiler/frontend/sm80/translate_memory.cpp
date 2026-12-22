@@ -570,6 +570,7 @@ std::optional<IR::U32> SharedAtomic(IR::IREmitter& ir, int op, int type, const I
 }
 } // Anonymous namespace
 
+/// 0x38a is ATOM, with a generic address; see LDG
 void Visitor::ATOMG() {
     if (inst.Opcode() == 0x3a9) {
         Unsupported("compare and swap");

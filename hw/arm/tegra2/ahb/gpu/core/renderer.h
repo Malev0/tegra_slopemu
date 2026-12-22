@@ -17,6 +17,7 @@
 
 #include "draw.h"
 #include "engine.h"
+#include "images.h"
 #include "shader.h"
 #include "surface.h"
 #include "texture.h"
@@ -134,6 +135,12 @@ struct DrawInput {
     std::vector<StorageBufferData> storage_buffers;
     std::array<RenderTargetData, kNumRenderTargets> targets;
     DepthTargetData depth_target;
+    /* For renderers that support images, instead of the three above. */
+    bool uses_images = false;
+    std::array<ImageView, kNumRenderTargets> color_views;
+    ImageView depth_view;
+    std::vector<BoundTexture> bound_textures;
+    std::vector<BoundImage> bound_images;
 };
 
 /* Everything a compute dispatch reads from guest memory, gathered by the caller. */
@@ -145,6 +152,8 @@ struct ComputeInput {
     std::vector<std::vector<uint8_t>> uniform_buffers;
     /* In binding order. */
     std::vector<StorageBufferData> storage_buffers;
+    std::vector<BoundTexture> bound_textures;
+    std::vector<BoundImage> bound_images;
 };
 
 /* Clear values for a render target, as the 3D engine holds them. */
@@ -165,6 +174,22 @@ public:
     /* The host GPU and driver, if its programs can be kept in a disk cache, else empty. */
     virtual std::string driver_identity() { return {}; }
     virtual void set_disk_cache(DiskCache *) {}
+
+    /*
+     * Whether it keeps images for ImageCache, which then replaces targets and
+     * textures: only the functions named after images are called.
+     */
+    virtual bool supports_images() const { return false; }
+    virtual void create_image(uint64_t, const ImageDesc &) {}
+    virtual void upload_image(uint64_t, const ImageData &) {}
+    virtual bool read_image(uint64_t, uint32_t /* level */, uint32_t /* layer */,
+                            std::vector<uint8_t> &)
+    {
+        return false;
+    }
+    virtual void clear_image(const ImageClear &) {}
+    virtual void start_image_copy(uint64_t) {} /* then finish_copy() */
+    virtual void drop_image(uint64_t) {}
 
     /* Whether it can render to the render target @format. */
     virtual bool supports_target(uint32_t format) const = 0;

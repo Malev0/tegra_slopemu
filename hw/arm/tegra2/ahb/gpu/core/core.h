@@ -19,6 +19,7 @@
 #include "channel.h"
 #include "disk_cache.h"
 #include "gpu_core.h"
+#include "images.h"
 #include "renderer.h"
 #include "shader.h"
 #include "snapshot.h"
@@ -41,7 +42,7 @@ struct Stats {
 
 class Core {
 public:
-    explicit Core(const TegraGpuHost &host) : host_(host), shaders_(*this), targets_(*this) {}
+    explicit Core(const TegraGpuHost &host) : host_(host), shaders_(*this), targets_(*this), images_(*this) {}
     ~Core();
 
     bool init_gl(const std::string &drm_device);
@@ -86,6 +87,28 @@ public:
     bool clear_depth_target(const DepthClear &clear);
     void drop_target(uint64_t id);
 
+    /* Images, for renderers that support them; else the targets above. */
+    bool uses_images() const { return uses_images_; }
+    ImageCache &images() { return images_; }
+    void create_image(uint64_t id, const ImageDesc &desc);
+    void upload_image(uint64_t id, ImageData &&data);
+    bool read_image(uint64_t id, uint32_t level, uint32_t layer, std::vector<uint8_t> &raw);
+    void clear_image(const ImageClear &clear);
+    bool start_image_copy(uint64_t id);
+    void drop_image(uint64_t id);
+
+    /* Write back what the renderer has and memory does not: all, or what others can see. */
+    void flush_all()
+    {
+        targets_.flush();
+        images_.flush();
+    }
+    void flush_visible()
+    {
+        targets_.flush_visible();
+        images_.flush_visible();
+    }
+
     const TegraGpuHost &host() const { return host_; }
     bool trace() const { return trace_; }
     void set_trace(bool enable) { trace_ = enable; }
@@ -100,7 +123,7 @@ public:
 
     void syncpt_incr(uint32_t id)
     {
-        targets_.flush_visible();
+        flush_visible();
         host_.syncpt_incr(host_.opaque, id);
     }
     uint64_t timestamp() const;
@@ -112,6 +135,12 @@ public:
 
 private:
     void print_stats();
+    MemoryObserver *observer()
+    {
+        return uses_images_ ? static_cast<MemoryObserver *>(&images_) : &targets_;
+    }
+    /* Run @job on the renderer's thread, now or later. */
+    template <typename F> void on_renderer(F &&job, size_t bytes = 0);
     /* Wait until the renderer's thread has run everything queued. */
     void finish_gl();
 #ifdef TEGRA_GPU_HAVE_GL
@@ -139,6 +168,8 @@ private:
     std::unique_ptr<DiskCache> disk_cache_;
     void open_shader_cache();
     RenderTargetCache targets_;
+    ImageCache images_;
+    bool uses_images_ = false;
 #ifdef TEGRA_GPU_HAVE_GL
     std::unique_ptr<gl::Thread> gl_;
 #endif

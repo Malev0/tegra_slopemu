@@ -147,13 +147,8 @@ std::string shader_cache_identity(const std::string &driver)
            std::to_string(sizeof(Shader::Info)) + "\n" + driver;
 }
 
-std::vector<uint8_t> save_graphics_record(const std::vector<uint8_t> &key,
-                                          const std::vector<TextureQuery> &textures,
-                                          const CbufValues &cbuf_values,
-                                          const GraphicsPipeline &pipeline)
+static void save_queries(SnapWriter &w, const std::vector<TextureQuery> &textures)
 {
-    SnapWriter w;
-    save_key(w, key);
     w.u64(textures.size());
     for (const TextureQuery &q : textures) {
         w.u64(q.source[0]);
@@ -163,6 +158,36 @@ std::vector<uint8_t> save_graphics_record(const std::vector<uint8_t> &key,
         w.u32(uint32_t(q.kind));
         w.u32(q.answer);
     }
+}
+
+static bool load_queries(SnapReader &r, std::vector<TextureQuery> &textures)
+{
+    textures.resize(r.count(1u << 16, 48));
+    for (TextureQuery &q : textures) {
+        q.source[0] = r.u64();
+        q.source[1] = r.u64();
+        q.shift[0] = r.u32();
+        q.shift[1] = r.u32();
+        const uint32_t kind = r.u32();
+        q.kind = TextureQuery::Kind(kind);
+        q.answer = r.u32();
+        /* The stage indexes an array, and shifting by 32 or more is undefined. */
+        if (kind > uint32_t(TextureQuery::Kind::Integer) || (q.source[0] >> 40) >= kNumHostStages ||
+            (q.source[1] >> 40) >= kNumHostStages || q.shift[0] >= 32 || q.shift[1] >= 32) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::vector<uint8_t> save_graphics_record(const std::vector<uint8_t> &key,
+                                          const std::vector<TextureQuery> &textures,
+                                          const CbufValues &cbuf_values,
+                                          const GraphicsPipeline &pipeline)
+{
+    SnapWriter w;
+    save_key(w, key);
+    save_queries(w, textures);
     save_values(w, cbuf_values);
     w.u64(pipeline.id);
     w.u32(pipeline.gs_output_vertices);
@@ -185,20 +210,8 @@ bool load_graphics_record(const std::vector<uint8_t> &record, const std::vector<
     if (!same_key(r, key)) {
         return false;
     }
-    textures.resize(r.count(1u << 16, 48));
-    for (TextureQuery &q : textures) {
-        q.source[0] = r.u64();
-        q.source[1] = r.u64();
-        q.shift[0] = r.u32();
-        q.shift[1] = r.u32();
-        const uint32_t kind = r.u32();
-        q.kind = TextureQuery::Kind(kind);
-        q.answer = r.u32();
-        /* The stage indexes an array, and shifting by 32 or more is undefined. */
-        if (kind > uint32_t(TextureQuery::Kind::Integer) || (q.source[0] >> 40) >= kNumHostStages ||
-            (q.source[1] >> 40) >= kNumHostStages || q.shift[0] >= 32 || q.shift[1] >= 32) {
-            return false;
-        }
+    if (!load_queries(r, textures)) {
+        return false;
     }
     load_values(r, cbuf_values);
     for (const auto &[k, value] : cbuf_values) {
@@ -220,11 +233,13 @@ bool load_graphics_record(const std::vector<uint8_t> &record, const std::vector<
 }
 
 std::vector<uint8_t> save_compute_record(const std::vector<uint8_t> &key,
+                                         const std::vector<TextureQuery> &textures,
                                          const CbufValues &cbuf_values,
                                          const ComputePipeline &pipeline)
 {
     SnapWriter w;
     save_key(w, key);
+    save_queries(w, textures);
     save_values(w, cbuf_values);
     w.u64(pipeline.id);
     w.u32s(pipeline.workgroup);
@@ -234,10 +249,14 @@ std::vector<uint8_t> save_compute_record(const std::vector<uint8_t> &key,
 }
 
 bool load_compute_record(const std::vector<uint8_t> &record, const std::vector<uint8_t> &key,
-                         CbufValues &cbuf_values, ComputePipeline &pipeline)
+                         std::vector<TextureQuery> &textures, CbufValues &cbuf_values,
+                         ComputePipeline &pipeline)
 {
     SnapReader r(record.data(), record.size());
     if (!same_key(r, key)) {
+        return false;
+    }
+    if (!load_queries(r, textures)) {
         return false;
     }
     load_values(r, cbuf_values);

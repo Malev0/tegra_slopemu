@@ -660,15 +660,20 @@ void EmitContext::SetupImages(Bindings& bindings) {
         const auto format{ImageFormatString(desc.format)};
         const auto qualifier{ImageAccessQualifier(desc.is_written, desc.is_read)};
         const auto array_decorator{desc.count > 1 ? std::format("[{}]", desc.count) : ""};
-        header += std::format("layout(binding={}{}) uniform {}uimageBuffer img{}{};",
-                              bindings.image, format, qualifier, bindings.image, array_decorator);
+        header += std::format("layout(binding={}{}) uniform {}{}imageBuffer img{}{};",
+                              bindings.image, format, qualifier,
+                              ImageIsFloat(desc.format, desc.is_integer) ? "" : "u", bindings.image,
+                              array_decorator);
         bindings.image += desc.count;
     }
     images.reserve(info.image_descriptors.size());
     for (const auto& desc : info.image_descriptors) {
         images.push_back({bindings.image, desc.count});
         const auto format{ImageFormatString(desc.format)};
-        const auto image_type{ImageType(desc.type)};
+        const auto uint_type{ImageType(desc.type)};
+        // Float types are named like the unsigned ones, without the first letter
+        const auto image_type{ImageIsFloat(desc.format, desc.is_integer) ? uint_type.substr(1)
+                                                                        : uint_type};
         const auto qualifier{ImageAccessQualifier(desc.is_written, desc.is_read)};
         const auto array_decorator{desc.count > 1 ? std::format("[{}]", desc.count) : ""};
         header += std::format("layout(binding={}{})uniform {}{} img{}{};", bindings.image, format,

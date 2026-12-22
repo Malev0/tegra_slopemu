@@ -605,7 +605,7 @@ void Channel::mem_write_words(uint64_t va, const uint32_t *words, size_t n)
 bool Channel::release_write(uint64_t va, const void *buf, size_t len)
 {
     flush_pending();
-    core_.targets().flush_visible();
+    core_.flush_visible();
     return mem_write(va, buf, len);
 }
 

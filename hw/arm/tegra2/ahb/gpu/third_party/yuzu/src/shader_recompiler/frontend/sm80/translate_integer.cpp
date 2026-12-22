@@ -208,6 +208,21 @@ void Visitor::LOP3_SIGN() {
     SetIntPred(inst.Field(81, 3), ir.ILessThan(res, Imm(0), true));
 }
 
+// Our name: PLOP3 with the sign of a register as its middle source. Shaders converted from Maxwell
+// flip a predicate with it when the angle that RRO.SINCOS reduces is negative.
+void Visitor::PLOP3_SIGN() {
+    if (inst.Bit(67) || inst.Bit(63) || inst.Bit(62)) {
+        throw NotImplementedException("SM80 PLOP3_SIGN modifiers");
+    }
+    const IR::U32 ma{BoolToMask(PredSrc(87, 90))};
+    const IR::U32 mb{BoolToMask(ir.ILessThan(IntSrcB(), Imm(0), true))};
+    const IR::U32 mc{BoolToMask(PredSrc(68, 71))};
+    const u64 lut0{static_cast<u64>(inst.Field(64, 3) | (inst.Field(72, 5) << 3))};
+    const u64 lut1{static_cast<u64>(inst.Field(16, 8))};
+    SetP(inst.Field(81, 3), ir.INotEqual(Maxwell::ApplyLUT(ir, ma, mb, mc, lut0), Imm(0)));
+    SetP(inst.Field(84, 3), ir.INotEqual(Maxwell::ApplyLUT(ir, ma, mb, mc, lut1), Imm(0)));
+}
+
 void Visitor::ISETP() {
     const bool is_signed{inst.Bit(73)};
     const CompareOp cmp_op{static_cast<CompareOp>(inst.Field(76, 3))};

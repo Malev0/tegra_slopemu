@@ -49,7 +49,37 @@ public:
      */
     void to_raw(const Surface &surface, std::vector<uint8_t> &raw);
 
+    /* One level of an image, of one or all layers. */
+    struct Level {
+        uint32_t row = 0;    /* bytes of blocks per row */
+        uint32_t rows = 0;
+        uint32_t slices = 1; /* of depth if @is_3d, else layers */
+        bool is_3d = false;
+        uint32_t pitch = 0;  /* 0: block linear */
+        uint32_t gobs_x = 0;
+        uint32_t block_height = 0, block_depth = 0; /* log2 */
+        bool turing_gobs = false;
+        /* 32-bit pixels with their lowest byte last: rotate them left by 8 bits. */
+        bool rotate = false;
+        size_t raw_offset = 0, layer_stride = 0, raw_size = 0;
+        size_t linear_offset = 0; /* a multiple of 4 */
+
+        size_t linear_size() const { return size_t(row) * rows * slices; }
+    };
+    /*
+     * Convert levels of the image in @raw; the linear buffer has @linear_size
+     * bytes in all, and is left bound as GL_PIXEL_UNPACK_BUFFER.
+     */
+    void levels_to_linear(const std::vector<Level> &levels, const std::vector<uint8_t> &raw,
+                          size_t linear_size);
+    /*
+     * Convert one level (of one layer) in the linear buffer to @raw. Bytes that
+     * are not part of a pixel keep their value if @keep.
+     */
+    void level_to_raw(const Level &level, std::vector<uint8_t> &raw, bool keep);
+
 private:
+    void dispatch_level(const Level &level, uint32_t mode, size_t bytes);
     void dispatch(const Surface &surface, uint32_t mode, size_t bytes, size_t raw_size,
                   size_t layer_bytes);
     void read_buffer(GLuint buffer, uint8_t *out, size_t size);

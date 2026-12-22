@@ -40,6 +40,10 @@ enum : uint32_t {
     kSetInlineQmdAddressA = 0xc6,
     kSetInlineQmdAddressB = 0xc7,
     kLoadInlineQmdData0 = 0xc8,
+    kTexSamplerAddress = 0x557,
+    kTexSamplerLimit = 0x559,
+    kTexHeaderAddress = 0x55d,
+    kTexHeaderLimit = 0x55f,
     kReportSemaphoreA = 0x6c0, /* address high, then low at 0x6c1 */
     kReportSemaphoreC = 0x6c2, /* payload */
     kReportSemaphoreD = 0x6c3, /* operation, triggers */
@@ -460,20 +464,29 @@ private:
             std::max(qmd.thread_dim0(), 1u), std::max(qmd.thread_dim1(), 1u),
             std::max(qmd.thread_dim2(), 1u),
         };
+        TexturePools pools;
+        pools.headers = uint64_t(reg(kTexHeaderAddress)) << 32 | reg(kTexHeaderAddress + 1);
+        pools.header_limit = reg(kTexHeaderLimit);
+        pools.samplers = uint64_t(reg(kTexSamplerAddress)) << 32 | reg(kTexSamplerAddress + 1);
+        pools.sampler_limit = reg(kTexSamplerLimit);
+        pools.via_header = qmd.sampler_index_via_header_index();
         const ComputePipeline *pipeline = core.shaders().get_compute(
-            memory, program, cbufs, workgroup, qmd.shared_memory_size(),
+            memory, program, cbufs, pools, workgroup, qmd.shared_memory_size(),
             qmd.local_memory_low());
         if (!pipeline || !core.has_renderer()) {
             return;
         }
         const Shader::Info &info = pipeline->info;
-        if (!info.texture_descriptors.empty() || !info.texture_buffer_descriptors.empty() ||
-            !info.image_descriptors.empty() || !info.image_buffer_descriptors.empty()) {
+        const bool any_images =
+            !info.texture_descriptors.empty() || !info.texture_buffer_descriptors.empty() ||
+            !info.image_descriptors.empty() || !info.image_buffer_descriptors.empty();
+        if (any_images && !core.uses_images()) {
             channel_.log_unimp("compute: textures and images");
             return;
         }
 
         ComputeInput in;
+        std::vector<ImageView> written_views;
         in.pipeline = pipeline;
         in.pipeline_owner = pipeline->shared_from_this();
         in.grid = { qmd.raster_width(), qmd.raster_height(), qmd.raster_depth() };
@@ -495,10 +508,24 @@ private:
                                       desc.is_written);
             }
         }
+        if (any_images) {
+            gather_images(in, info, cbufs, pools);
+        }
+        for (const BoundImage &b : in.bound_images) {
+            if (b.written && b.view.image) {
+                written_views.push_back(b.view);
+            }
+        }
+        const auto mark_images = [&] {
+            for (const ImageView &view : written_views) {
+                core.images().mark_dirty(view);
+            }
+        };
         if (core.async_gl() &&
             std::none_of(in.storage_buffers.begin(), in.storage_buffers.end(),
                          [](const StorageBufferData &b) { return b.written; })) {
             core.dispatch_queued(std::move(in));
+            mark_images();
             channel_.log_once("compute: ran program 0x%" PRIx64, program);
             return;
         }
@@ -509,11 +536,34 @@ private:
         if (!core.dispatch(in)) {
             return;
         }
+        mark_images();
         channel_.log_once("compute: ran program 0x%" PRIx64, program);
         for (size_t i = 0; i < in.storage_buffers.size(); i++) {
             if (in.storage_buffers[i].written) {
                 write_changes(in.storage_buffers[i], before[i]);
             }
+        }
+    }
+
+    void gather_images(ComputeInput &in, const Shader::Info &info,
+                       const ComputeConstBuffers &cbufs, const TexturePools &pools)
+    {
+        ImageCache &images = channel_.core().images();
+        const auto word = [&](uint32_t index, uint32_t offset) {
+            uint32_t value = 0;
+            if (index < cbufs.size() && offset + 4 <= cbufs[index].size) {
+                channel_.memory().read32(cbufs[index].address + offset, value);
+            }
+            return value;
+        };
+        for (int tries = 0; tries < 3; tries++) {
+            const uint64_t removals = images.removals();
+            images.gather(channel_, pools, info, word, in.bound_textures, in.bound_images);
+            if (images.removals() == removals) {
+                break;
+            }
+            in.bound_textures.clear();
+            in.bound_images.clear();
         }
     }
 

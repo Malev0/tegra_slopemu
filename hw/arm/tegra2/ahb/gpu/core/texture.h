@@ -21,6 +21,14 @@ enum class HostFormat : uint32_t {
     R11G11B10F, RGB9E5, RGBA32F, RGBA32UI, R32F, R32UI,
     BC1, BC1_SRGB, BC2, BC2_SRGB, BC3, BC3_SRGB,
     BC4, BC4_SNORM, BC5, BC5_SNORM, BC6H_UF16, BC7, BC7_SRGB,
+    /* From here on only the image cache uses them (images.h). */
+    BC6H_SF16,
+    RGBA8I, RGB10A2UI, R8I, RG8UI, RG8I, R16_SNORM, R16UI, R16I, RG16_SNORM, RG16UI, RG16I,
+    RGBA16_SNORM, RGBA16UI, RGBA16I, R32I, RG32F, RG32UI, RG32I, RGBA32I,
+    /* Render target formats with red and blue swapped. */
+    BGRA8, BGRA8_SRGB, BGR10A2, R5G6B5, A1R5G5B5,
+    /* D24S8: depth in the high bits, S8D24: in the low ones. */
+    D16, D24S8, S8D24, D32F, D32FS8, S8,
 };
 
 struct TextureFormat {
@@ -48,6 +56,7 @@ struct Tic {
     bool maxwell_gobs() const { return (raw[2] >> 24) & 1; }
     uint32_t pitch() const { return (raw[3] & 0xffff) << 5; }
     uint32_t block_height_log2() const { return (raw[3] >> 3) & 7; }
+    uint32_t block_depth_log2() const { return (raw[3] >> 6) & 7; }
     uint32_t tile_width_spacing() const { return (raw[3] >> 10) & 7; }
     uint32_t levels() const { return pitch_linear() ? 1 : ((raw[3] >> 28) & 0xf) + 1; }
     uint32_t width() const { return (raw[4] & 0xffff) + 1; }
@@ -55,6 +64,17 @@ struct Tic {
     uint32_t type() const { return (raw[4] >> 23) & 0xf; }
     uint32_t height() const { return (raw[5] & 0xffff) + 1; }
     uint32_t depth() const { return ((raw[5] >> 16) & 0x3fff) + 1; }
+    uint32_t base_layer() const
+    {
+        return ((raw[4] >> 16) & 7) | (((raw[2] >> 16) & 0x1f) << 3) | ((raw[2] >> 29) << 8);
+    }
+    uint32_t min_level() const { return raw[7] & 0xf; }
+    uint32_t max_level() const { return (raw[7] >> 4) & 0xf; }
+    bool is_buffer() const { return header_version() == 0; }
+    uint32_t buffer_elements() const
+    {
+        return (((raw[3] & 0xffff) << 16) | (raw[4] & 0xffff)) + 1;
+    }
 };
 
 std::optional<TextureFormat> texture_format(const Tic &tic);
@@ -67,5 +87,12 @@ uint32_t texture_level_block_height(const Tic &tic, const TextureFormat &format,
 
 /* Bytes from one layer of a block linear texture to the next. */
 uint64_t texture_layer_stride(const Tic &tic, const TextureFormat &format);
+
+/* Where shaders find texture headers and samplers. */
+struct TexturePools {
+    uint64_t headers = 0, samplers = 0;
+    uint32_t header_limit = 0, sampler_limit = 0;
+    bool via_header = false;
+};
 
 } // namespace tegra_gpu

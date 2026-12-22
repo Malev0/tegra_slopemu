@@ -46,13 +46,15 @@ void Core::submit(const TegraGpuChannelDesc &desc, uint32_t get, uint32_t put)
         /* New channel, or the channel was bound to another address space. */
         if (channel) {
             targets_.forget(channel->memory());
+            images_.forget(channel->memory());
         }
         channel = std::make_unique<Channel>(*this, desc.id, desc.pdb, desc.big_page_64k,
                                            desc.arch);
-        channel->memory().set_observer(&targets_);
+        channel->memory().set_observer(observer());
     }
+    images_.next_epoch();
     channel->submit(desc.gpfifo_base, desc.gpfifo_entries, get, put);
-    targets_.flush_visible();
+    flush_visible();
     print_stats();
     if (renderer_) {
 #ifdef TEGRA_GPU_HAVE_GL
@@ -140,9 +142,10 @@ bool Core::load(SnapReader &r)
     /* Memory was replaced: whatever the renderer holds is stale. */
     finish_gl(); /* queued draws use the shaders cleared below */
     targets_.reset();
+    images_.reset();
     channels_ = std::move(loaded);
     for (auto &[id, channel] : channels_) {
-        channel->memory().set_observer(&targets_);
+        channel->memory().set_observer(observer());
     }
     shaders_.clear();
     return true;
@@ -173,6 +176,7 @@ bool Core::init_gl(const std::string &drm_device)
     }
     log("gpu: renderer %s", gl_->description().c_str());
     gl_sync([this] { renderer_ = gl::make_renderer(*this); });
+    uses_images_ = renderer_->supports_images();
     uses_msl_ = false;
     open_shader_cache();
     return true;
@@ -224,7 +228,7 @@ void Core::open_shader_cache()
 
 Core::~Core()
 {
-    targets_.flush();
+    flush_all();
 #ifdef TEGRA_GPU_HAVE_GL
     if (gl_) {
         gl_sync([this] { renderer_.reset(); });
@@ -269,6 +273,9 @@ static size_t input_bytes(const DrawInput &in)
     }
     for (const auto &t : in.textures) {
         n += t.data.size();
+    }
+    for (const auto &t : in.bound_textures) {
+        n += t.buffer.size();
     }
     for (const auto &b : in.storage_buffers) {
         n += b.data.size();
@@ -455,6 +462,70 @@ void Core::drop_target(uint64_t id)
     renderer_->drop_target(id);
 }
 
+template <typename F> void Core::on_renderer(F &&job, size_t bytes)
+{
+    if (!renderer_) {
+        return;
+    }
+#ifdef TEGRA_GPU_HAVE_GL
+    if (gl_) {
+        if (async_gl_) {
+            gl_->post(std::forward<F>(job), bytes);
+        } else {
+            gl_sync(job);
+        }
+        return;
+    }
+#endif
+    job();
+}
+
+void Core::create_image(uint64_t id, const ImageDesc &desc)
+{
+    on_renderer([this, id, desc] { renderer_->create_image(id, desc); });
+}
+
+void Core::upload_image(uint64_t id, ImageData &&data)
+{
+    const size_t bytes = data.bytes.size();
+    stats_.bytes_uploaded += bytes;
+    auto owned = std::make_shared<ImageData>(std::move(data));
+    on_renderer([this, id, owned] { renderer_->upload_image(id, *owned); }, bytes);
+}
+
+bool Core::read_image(uint64_t id, uint32_t level, uint32_t layer, std::vector<uint8_t> &raw)
+{
+    bool ok = false;
+#ifdef TEGRA_GPU_HAVE_GL
+    if (gl_) {
+        gl_sync([&] { ok = renderer_->read_image(id, level, layer, raw); });
+    }
+#endif
+    stats_.bytes_read_back += ok ? raw.size() : 0;
+    return ok;
+}
+
+void Core::clear_image(const ImageClear &clear)
+{
+    on_renderer([this, clear] { renderer_->clear_image(clear); });
+}
+
+bool Core::start_image_copy(uint64_t id)
+{
+#ifdef TEGRA_GPU_HAVE_GL
+    if (gl_) {
+        gl_->post([this, id] { renderer_->start_image_copy(id); });
+        return true;
+    }
+#endif
+    return false;
+}
+
+void Core::drop_image(uint64_t id)
+{
+    on_renderer([this, id] { renderer_->drop_image(id); });
+}
+
 uint64_t Core::timestamp() const
 {
     using namespace std::chrono;
@@ -525,7 +596,7 @@ void tegra_gpu_flush_all(void)
         cores = tegra_gpu::g_cores;
     }
     for (Core *c : cores) {
-        c->targets().flush();
+        c->flush_all();
     }
 }
 
@@ -543,7 +614,9 @@ const uint8_t *tegra_gpu_read_surface(const void *host, uint32_t row_bytes, uint
         cores = tegra_gpu::g_cores;
     }
     for (Core *c : cores) {
-        if (c->targets().start_copy(host, row_bytes, height, block_height_log2, *stride)) {
+        if (c->uses_images()
+                ? c->images().start_copy(host, row_bytes, height, block_height_log2, *stride)
+                : c->targets().start_copy(host, row_bytes, height, block_height_log2, *stride)) {
             return c->finish_copy();
         }
     }
@@ -589,7 +662,7 @@ size_t tegra_gpu_core_save(TegraGpuCore *core, uint8_t **out)
 {
     tegra_gpu::SnapWriter w;
     /* Lazily written render targets are not part of the saved state. */
-    core->core.targets().flush();
+    core->core.flush_all();
     core->core.save(w);
     const size_t len = w.data().size();
     uint8_t *buf = static_cast<uint8_t *>(g_malloc(len));

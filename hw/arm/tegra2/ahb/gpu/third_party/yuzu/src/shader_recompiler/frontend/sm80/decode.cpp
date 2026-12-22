@@ -54,6 +54,7 @@ struct Table {
         Alu(0x01b, Op::BMSK);
         Alu(0x09b, Op::BMSK);
         Alu(0x01c, Op::PLOP3);
+        Alu(0x01d, Op::PLOP3_SIGN);
         Alu(0x01f, Op::LOP3_SIGN);
         Alu(0x09c, Op::PLOP3);
         Alu(0x020, Op::FMUL);
@@ -145,6 +146,7 @@ struct Table {
         Add(0x388, Op::STS);
         Add(0x9a8, Op::ATOMG);
         Add(0x3a8, Op::ATOMG);
+        Add(0x38a, Op::ATOMG);
         Add(0x3a9, Op::ATOMG);
         Add(0x98e, Op::RED);
         Add(0x38c, Op::ATOMS);
@@ -224,7 +226,7 @@ const char* NameOf(Op op) {
     case Op::x:                                                                                    \
         return #x;
         N(Invalid) N(MOV) N(UMOV) N(P2R) N(R2P) N(SEL) N(FSEL) N(FMNMX) N(FSET) N(FSETP) N(ISETP)
-        N(IADD3) N(LEA) N(LOP3) N(IABS) N(PRMT) N(IMNMX) N(SHF) N(SGXT) N(BMSK) N(PLOP3) N(LOP3_SIGN) N(FMUL)
+        N(IADD3) N(LEA) N(LOP3) N(IABS) N(PRMT) N(IMNMX) N(SHF) N(SGXT) N(BMSK) N(PLOP3) N(LOP3_SIGN) N(PLOP3_SIGN) N(FMUL)
         N(FADD) N(FFMA) N(IMAD) N(IMAD_WIDE) N(IMAD_HI) N(HADD2) N(HMUL2) N(HFMA2) N(HMMA) N(HSET2)
         N(HMNMX2) N(I2FP) N(FLO)
         N(BREV) N(F2F) N(F2I) N(I2F) N(FRND) N(MUFU) N(POPC) N(OUT_) N(CS2R) N(FSWZADD) N(VOTE)

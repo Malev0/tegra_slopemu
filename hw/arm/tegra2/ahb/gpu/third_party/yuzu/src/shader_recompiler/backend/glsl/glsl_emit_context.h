@@ -9,6 +9,7 @@
 
 #include <format>
 
+#include "shader_recompiler/shader_info.h"
 #include "shader_recompiler/backend/glsl/var_alloc.h"
 #include "shader_recompiler/stage.h"
 
@@ -39,6 +40,12 @@ struct TextureImageDefinition {
     u32 binding;
     u32 count;
 };
+
+/// Whether formatted accesses of an image convert floats: the registers hold floats unless its
+/// format is one of integers. With a format in the shader, the access is of raw integers.
+[[nodiscard]] inline bool ImageIsFloat(Shader::ImageFormat format, bool is_integer) {
+    return format == Shader::ImageFormat::Typeless && !is_integer;
+}
 
 class EmitContext {
 public:

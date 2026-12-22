@@ -160,15 +160,21 @@ std::vector<uint64_t> read_program_sm80(GpuMemory &memory, uint64_t address, siz
     return {};
 }
 
-/* Reads the texture header (TIC entry) that @handle selects. */
-bool read_tic(GpuMemory &memory, const EngineRegs &regs, uint32_t handle, uint32_t tic[8])
+/* The 3D engine's. */
+TexturePools texture_pools(const EngineRegs &regs)
 {
-    const bool via_header_index = regs[kSamplerBinding] & 1;
-    const uint32_t index = via_header_index ? handle : handle & 0xfffff;
-    if (index > regs[kTexHeaderLimit]) {
-        return false;
-    }
-    return memory.read(reg64(regs, kTexHeaderAddress) + index * 32ull, tic, 32);
+    TexturePools p;
+    p.headers = reg64(regs, kTexHeaderAddress);
+    p.header_limit = regs[kTexHeaderLimit];
+    p.via_header = regs[kSamplerBinding] & 1;
+    return p;
+}
+
+/* Reads the texture header (TIC entry) that @handle selects. */
+bool read_tic(GpuMemory &memory, const TexturePools &pools, uint32_t handle, uint32_t tic[8])
+{
+    const uint32_t index = pools.via_header ? handle : handle & 0xfffff;
+    return index <= pools.header_limit && memory.read(pools.headers + index * 32ull, tic, 32);
 }
 
 Shader::TextureType texture_type(const uint32_t tic[8])
@@ -220,11 +226,11 @@ uint32_t read_handle(GpuMemory &memory, const ConstBufferBindings &cbufs,
     return handle;
 }
 
-uint32_t answer_query(GpuMemory &memory, const EngineRegs &regs, TextureQuery::Kind kind,
+uint32_t answer_query(GpuMemory &memory, const TexturePools &pools, TextureQuery::Kind kind,
                       uint32_t handle)
 {
     uint32_t tic[8] = {};
-    read_tic(memory, regs, handle, tic);
+    read_tic(memory, pools, handle, tic);
     const uint32_t r_type = (tic[0] >> 7) & 7;
     switch (kind) {
     case TextureQuery::Kind::PixelFormat:
@@ -336,7 +342,7 @@ private:
     uint32_t ask(TextureQuery::Kind kind, uint32_t handle)
     {
         query_.kind = kind;
-        query_.answer = answer_query(memory_, regs_, kind, handle);
+        query_.answer = answer_query(memory_, texture_pools(regs_), kind, handle);
         if (std::find(textures_.begin(), textures_.end(), query_) == textures_.end()) {
             textures_.push_back(query_);
         }
@@ -357,18 +363,36 @@ private:
     bool &outside_; /* set if code_ did not hold an instruction asked for */
 };
 
+uint32_t read_compute_cbuf(GpuMemory &memory, const ComputeConstBuffers &cbufs, uint64_t key)
+{
+    uint32_t value = 0;
+    const uint32_t index = uint32_t(key >> 32), offset = uint32_t(key);
+    if (index < cbufs.size() && offset < cbufs[index].size) {
+        memory.read32(cbufs[index].address + offset, value);
+    }
+    return value;
+}
+
+uint32_t read_compute_handle(GpuMemory &memory, const ComputeConstBuffers &cbufs,
+                             const TextureQuery &query)
+{
+    return read_compute_cbuf(memory, cbufs, query.source[0]) << query.shift[0] |
+           read_compute_cbuf(memory, cbufs, query.source[1]) << query.shift[1];
+}
+
 /* An SM 8.x compute program: no header, constant buffers from the QMD. */
 class ComputeEnvironment final : public Shader::Environment {
 public:
     ComputeEnvironment(GpuMemory &memory, const ComputeConstBuffers &cbufs,
+                       const TexturePools &pools,
                        const std::vector<uint64_t> &code, uint64_t base,
                        std::array<uint32_t, 3> workgroup, uint32_t shared_memory_size,
-                       uint32_t local_memory_size,
+                       uint32_t local_memory_size, std::vector<TextureQuery> &textures,
                        std::vector<std::pair<uint64_t, uint32_t>> &cbuf_values, bool &outside)
-        : memory_(memory), cbufs_(cbufs), code_(code), program_base_(base),
+        : memory_(memory), cbufs_(cbufs), pools_(pools), code_(code), program_base_(base),
           workgroup_(workgroup), shared_memory_size_(shared_memory_size),
           local_memory_size_(local_memory_size ? local_memory_size : kSm80DefaultLocalMemory),
-          cbuf_values_(cbuf_values), outside_(outside)
+          textures_(textures), cbuf_values_(cbuf_values), outside_(outside)
     {
         stage = Shader::Stage::Compute;
         is_sm80 = true;
@@ -401,14 +425,30 @@ public:
         return value;
     }
 
-    /* TODO: the compute engine's texture header pool. Until then no answer depends on the handle. */
-    u32 ReadTextureHandle(u32, u32, u32, u32, u32, u32) override { return 0; }
-    Shader::TextureType ReadTextureType(u32) override { return Shader::TextureType::Color2D; }
-    Shader::TexturePixelFormat ReadTexturePixelFormat(u32) override
+    /*
+     * The second constant buffer defaults to the first one's place, as in the
+     * graphics environment, which is harmless: the values are the same.
+     */
+    u32 ReadTextureHandle(u32 cbuf_index, u32 cbuf_offset, u32 shift_left, u32 secondary_index,
+                          u32 secondary_offset, u32 secondary_shift_left) override
     {
-        return Shader::TexturePixelFormat::A8B8G8R8_UNORM;
+        query_.source = { cbuf_key(0, cbuf_index, cbuf_offset),
+                          cbuf_key(0, secondary_index, secondary_offset) };
+        query_.shift = { shift_left, secondary_shift_left };
+        return read_compute_handle(memory_, cbufs_, query_);
     }
-    bool IsTexturePixelFormatInteger(u32) override { return false; }
+    Shader::TextureType ReadTextureType(u32 handle) override
+    {
+        return Shader::TextureType(ask(TextureQuery::Kind::Type, handle));
+    }
+    Shader::TexturePixelFormat ReadTexturePixelFormat(u32 handle) override
+    {
+        return Shader::TexturePixelFormat(ask(TextureQuery::Kind::PixelFormat, handle));
+    }
+    bool IsTexturePixelFormatInteger(u32 handle) override
+    {
+        return ask(TextureQuery::Kind::Integer, handle);
+    }
     u32 ReadViewportTransformState() override { return 0; }
     u32 TextureBoundBuffer() const override { return 0; }
     u32 LocalMemorySize() const override { return local_memory_size_; }
@@ -422,13 +462,26 @@ public:
     void Dump(u64, u64) override {}
 
 private:
+    uint32_t ask(TextureQuery::Kind kind, uint32_t handle)
+    {
+        query_.kind = kind;
+        query_.answer = answer_query(memory_, pools_, kind, handle);
+        if (std::find(textures_.begin(), textures_.end(), query_) == textures_.end()) {
+            textures_.push_back(query_);
+        }
+        return query_.answer;
+    }
+
     GpuMemory &memory_;
     const ComputeConstBuffers &cbufs_;
+    const TexturePools &pools_;
     const std::vector<uint64_t> &code_;
     uint64_t program_base_;
     std::array<uint32_t, 3> workgroup_;
     uint32_t shared_memory_size_;
     uint32_t local_memory_size_;
+    TextureQuery query_ = {}; /* where the last handle came from */
+    std::vector<TextureQuery> &textures_;
     std::vector<std::pair<uint64_t, uint32_t>> &cbuf_values_;
     bool &outside_;
 };
@@ -544,17 +597,19 @@ std::vector<uint8_t> compute_disk_key(const std::vector<uint64_t> &code,
     return w.take();
 }
 
-bool compute_values_valid(const std::vector<std::pair<uint64_t, uint32_t>> &values,
-                          GpuMemory &memory, const ComputeConstBuffers &cbufs)
+bool compute_deps_valid(const std::vector<TextureQuery> &textures,
+                        const std::vector<std::pair<uint64_t, uint32_t>> &values,
+                        GpuMemory &memory, const ComputeConstBuffers &cbufs,
+                        const TexturePools &pools)
 {
-    for (const auto &[k, value] : values) {
-        uint32_t now = 0;
-        const uint32_t index = uint32_t(k >> 32);
-        const uint32_t offset = uint32_t(k);
-        if (index < cbufs.size() && offset < cbufs[index].size) {
-            memory.read32(cbufs[index].address + offset, now);
+    for (const TextureQuery &query : textures) {
+        if (answer_query(memory, pools, query.kind, read_compute_handle(memory, cbufs, query)) !=
+            query.answer) {
+            return false;
         }
-        if (now != value) {
+    }
+    for (const auto &[k, value] : values) {
+        if (read_compute_cbuf(memory, cbufs, k) != value) {
             return false;
         }
     }
@@ -762,6 +817,7 @@ const GraphicsPipeline *ShaderCache::get(GpuMemory &memory, const EngineRegs &re
 
 const ComputePipeline *ShaderCache::get_compute(GpuMemory &memory, uint64_t program,
                                                const ComputeConstBuffers &cbufs,
+                                               const TexturePools &pools,
                                                std::array<uint32_t, 3> workgroup,
                                                uint32_t shared_memory_size,
                                                uint32_t local_memory_size)
@@ -779,7 +835,7 @@ const ComputePipeline *ShaderCache::get_compute(GpuMemory &memory, uint64_t prog
     ComputeEntry &entry = compute_cache_[key];
     if (entry.translated && (entry.code == code || *entry.code == *code)) {
         entry.code = code;
-        if (compute_values_valid(entry.cbuf_values, memory, cbufs)) {
+        if (compute_deps_valid(entry.textures, entry.cbuf_values, memory, cbufs, pools)) {
             return entry.pipeline.get();
         }
     }
@@ -801,10 +857,12 @@ const ComputePipeline *ShaderCache::get_compute(GpuMemory &memory, uint64_t prog
         disk()->find(kRecordCompute, hash, [&](const std::vector<uint8_t> &record) {
             auto kept = std::make_shared<ComputePipeline>();
             CbufValues values;
-            if (!load_compute_record(record, disk_key, values, *kept) ||
-                !compute_values_valid(values, memory, cbufs)) {
+            std::vector<TextureQuery> textures;
+            if (!load_compute_record(record, disk_key, textures, values, *kept) ||
+                !compute_deps_valid(textures, values, memory, cbufs, pools)) {
                 return false;
             }
+            entry.textures = std::move(textures);
             entry.cbuf_values = std::move(values);
             entry.pipeline = std::move(kept);
             return true;
@@ -818,8 +876,9 @@ const ComputePipeline *ShaderCache::get_compute(GpuMemory &memory, uint64_t prog
     auto pipeline = std::make_shared<ComputePipeline>();
     bool outside = false;
     try {
-        ComputeEnvironment env(memory, cbufs, *entry.code, program, workgroup, shared_memory_size,
-                               local_memory_size, entry.cbuf_values, outside);
+        ComputeEnvironment env(memory, cbufs, pools, *entry.code, program, workgroup,
+                               shared_memory_size, local_memory_size, entry.textures,
+                               entry.cbuf_values, outside);
         Shader::Maxwell::Flow::CFG cfg(env, flow_pool_, 8u);
         Shader::IR::Program ir = Shader::Maxwell::TranslateProgram(
             inst_pool_, block_pool_, env, cfg, host_info(false));
@@ -850,7 +909,7 @@ const ComputePipeline *ShaderCache::get_compute(GpuMemory &memory, uint64_t prog
     /* A key that does not hold all the code cannot be trusted another time. */
     if (disk() && !outside) {
         disk()->store(kRecordCompute, disk_hash(disk_key.data(), disk_key.size()),
-                      save_compute_record(disk_key, entry.cbuf_values, *pipeline));
+                      save_compute_record(disk_key, entry.textures, entry.cbuf_values, *pipeline));
     }
     entry.pipeline = std::move(pipeline);
     return entry.pipeline.get();
@@ -859,8 +918,9 @@ const ComputePipeline *ShaderCache::get_compute(GpuMemory &memory, uint64_t prog
 bool ShaderCache::still_valid(const Dependencies &deps, GpuMemory &memory,
                               const EngineRegs &regs, const ConstBufferBindings &cbufs)
 {
+    const TexturePools pools = texture_pools(regs);
     for (const TextureQuery &query : deps.textures) {
-        if (answer_query(memory, regs, query.kind, read_handle(memory, cbufs, query)) !=
+        if (answer_query(memory, pools, query.kind, read_handle(memory, cbufs, query)) !=
             query.answer) {
             return false;
         }

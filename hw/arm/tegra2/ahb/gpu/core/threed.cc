@@ -72,6 +72,9 @@ enum : uint32_t {
     kZetaSize = 0x48a,
     kZetaEnable = 0x54e,
     kClearSurface = 0x674,
+    kStencilFrontMask = 0x4e7,
+    kClearReportValue = 0x54c,
+    kZetaLayer = 0x5e7,
     kReportSemaphoreA = 0x6c0, /* address high */
     kReportSemaphoreC = 0x6c2, /* payload */
     kReportSemaphoreD = 0x6c3, /* operation, triggers */
@@ -83,6 +86,12 @@ enum : uint32_t {
     kCbData0 = 0x8e4, /* 16 words */
     kBindGroup0 = 0x904, /* 5 stages, 8 words each */
     kShadowScratch0 = 0xd00,
+    kRasterizeEnable = 0xdf,
+    kColorMaskCommon = 0x3e4,
+    kDepthTestEnable = 0x4b3,
+    kDepthWriteEnable = 0x4ba,
+    kStencilEnable = 0x4e0,
+    kColorMask0 = 0x680,
 };
 
 enum : uint32_t {
@@ -160,6 +169,11 @@ protected:
         case kSyncptAction:
             if (value & (1u << 20)) {
                 channel_.syncpt_incr(value & 0xfff);
+            }
+            break;
+        case kClearReportValue:
+            if (value == 1) {
+                samples_passed_ = 0;
             }
             break;
         case kClearSurface:
@@ -323,7 +337,7 @@ private:
                method == kVertexArrayInstanceFirst || method == kVertexArrayInstanceSubsequent ||
                method == kDrawInlineIndex || method == kInlineIndex2x16 ||
                method == kInlineIndex4x8 || method == kSyncptAction ||
-               method == kClearSurface || method == kReportSemaphoreD || method == kFalcon4;
+               method == kClearSurface || method == kClearReportValue || method == kReportSemaphoreD || method == kFalcon4;
     }
 
     /*
@@ -490,6 +504,10 @@ private:
         in.regs = snapshot();
         in.call = call;
 
+        if (core.uses_images()) {
+            execute_with_images(in, pipeline);
+            return;
+        }
         RenderTargetCache &targets = core.targets();
         const uint32_t rt_control = reg(kRtControl);
         for (uint32_t i = 0; i < std::min(rt_control & 0xf, kNumRenderTargets); i++) {
@@ -573,6 +591,231 @@ private:
                 targets.mark_dirty(t.id);
             }
         }
+    }
+
+    /* execute() for renderers that keep images. */
+    void execute_with_images(DrawInput &in, const GraphicsPipeline &pipeline)
+    {
+        Core &core = channel_.core();
+        ImageCache &images = core.images();
+        in.uses_images = true;
+        if (!gather_indices(in) || !gather_vertex_streams(in)) {
+            return;
+        }
+        for (uint32_t s = 0; s < kNumHostStages; s++) {
+            if (pipeline.present[s]) {
+                gather_buffers(in, s, pipeline.info[s]);
+            }
+        }
+        TexturePools pools;
+        pools.headers = reg64(kTexHeaderAddress);
+        pools.header_limit = reg(kTexHeaderLimit);
+        pools.samplers = reg64(kTexSamplerAddress);
+        pools.sampler_limit = reg(kTexSamplerLimit);
+        pools.via_header = reg(kSamplerBinding) & 1;
+        /* Again if one of them replaced an image that an earlier one is a view of. */
+        for (int tries = 0; tries < 3; tries++) {
+            const uint64_t removals = images.removals();
+            in.bound_textures.clear();
+            in.bound_images.clear();
+            for (uint32_t s = 0; s < kNumHostStages; s++) {
+                if (pipeline.present[s]) {
+                    images.gather(channel_, pools, pipeline.info[s],
+                                  [&](uint32_t index, uint32_t offset) {
+                                      return read_cbuf_word(s, index, offset);
+                                  },
+                                  in.bound_textures, in.bound_images);
+                }
+            }
+            gather_targets(in);
+            if (images.removals() == removals) {
+                break;
+            }
+        }
+        debug_dump_draw(in);
+
+        std::vector<ImageView> changed;
+        if (reg(kRasterizeEnable)) {
+            for (uint32_t i = 0; i < kNumRenderTargets; i++) {
+                const uint32_t mask = reg(reg(kColorMaskCommon) ? kColorMask0 : kColorMask0 + i);
+                if (in.color_views[i].image && mask) {
+                    changed.push_back(in.color_views[i]);
+                }
+            }
+            const bool writes_depth = reg(kDepthTestEnable) && reg(kDepthWriteEnable);
+            if (in.depth_view.image && (writes_depth || reg(kStencilEnable))) {
+                changed.push_back(in.depth_view);
+            }
+        }
+        for (const BoundImage &b : in.bound_images) {
+            if (b.written && b.view.image) {
+                changed.push_back(b.view);
+            }
+        }
+        samples_passed_ += 1024;
+        const bool writes_memory =
+            std::any_of(in.storage_buffers.begin(), in.storage_buffers.end(),
+                        [](const StorageBufferData &b) { return b.written; });
+        if (core.async_gl() && !writes_memory) {
+            core.draw_queued(std::move(in));
+        } else {
+            if (!core.draw(in)) {
+                return;
+            }
+            for (const StorageBufferData &b : in.storage_buffers) {
+                if (b.written) {
+                    channel_.memory().write(b.address, b.data.data(), b.data.size());
+                }
+            }
+        }
+        for (const ImageView &view : changed) {
+            images.mark_dirty(view);
+        }
+    }
+
+    /* The image behind the render target whose registers start at @base; no levels if none. */
+    ImageDesc color_target_desc(uint32_t base)
+    {
+        ImageDesc d;
+        d.address = reg64(base + kRtAddressHigh);
+        const uint32_t format = reg(base + kRtFormat);
+        const auto host = color_target_format(format);
+        if (!host || !d.address) {
+            if (format) {
+                channel_.log_unimp("3d: render target format 0x%x", format);
+            }
+            return {};
+        }
+        d.format = host->host;
+        d.block_bytes = host->bytes;
+        const uint32_t tile = reg(base + kRtTileMode), depth = reg(base + 6) & 0xffff;
+        d.height = reg(base + kRtHeight);
+        d.pitch_linear = tile & (1u << 12);
+        if (d.pitch_linear) {
+            /* For pitch linear targets the width register holds the pitch. */
+            d.pitch = reg(base + kRtWidth);
+            d.width = d.pitch / d.block_bytes;
+        } else {
+            d.width = reg(base + kRtWidth);
+            d.tile_spacing = tile & 0xf;
+            d.block_height = (tile >> 4) & 0xf;
+            d.block_depth = (tile >> 8) & 0xf;
+            d.is_3d = tile & (1u << 16);
+            (d.is_3d ? d.depth : d.layers) = std::max(depth, 1u);
+            d.layer_stride = uint64_t(reg(base + 7)) * 4;
+            d.turing_gobs = channel_.turing_color(d.address);
+        }
+        return d.finish() ? d : ImageDesc{};
+    }
+
+    ImageDesc depth_target_desc()
+    {
+        ImageDesc d;
+        d.address = reg64(kZeta);
+        const uint32_t format = reg(kZeta + 2), tile = reg(kZeta + 3), size = reg(kZetaSize + 2);
+        const auto host = depth_target_format(format);
+        if (!host || !d.address) {
+            channel_.log_unimp("3d: zeta format 0x%x", format);
+            return {};
+        }
+        d.format = host->host;
+        d.block_bytes = host->bytes;
+        d.width = reg(kZetaSize);
+        d.height = reg(kZetaSize + 1);
+        d.tile_spacing = tile & 0xf;
+        d.block_height = (tile >> 4) & 0xf;
+        d.block_depth = (tile >> 8) & 0xf;
+        d.layers = size & (1u << 16) ? 1 : std::max(size & 0xffff, 1u);
+        d.layer_stride = uint64_t(reg(kZeta + 4)) * 4;
+        d.turing_gobs = channel_.turing_color(d.address);
+        return d.finish() ? d : ImageDesc{};
+    }
+
+    /* The view of all layers of a target. */
+    ImageView target_view(const ImageDesc &d, ImageCache::Use use)
+    {
+        ImageView v;
+        uint32_t level = 0, layer = 0;
+        if (!d.size) {
+            return v;
+        }
+        v.image = channel_.core().images().acquire(channel_.memory(), d, use, level, layer);
+        if (!v.image) {
+            channel_.log_unimp("3d: cannot use target at 0x%llx", (unsigned long long)d.address);
+            return {};
+        }
+        v.format = d.format;
+        v.level = level;
+        v.layer = layer;
+        v.layers = d.is_3d ? d.depth : d.layers;
+        v.width = d.width;
+        v.height = d.height;
+        return v;
+    }
+
+    void gather_targets(DrawInput &in)
+    {
+        const uint32_t rt_control = reg(kRtControl);
+        in.color_views = {};
+        in.depth_view = {};
+        for (uint32_t i = 0; i < std::min(rt_control & 0xf, kNumRenderTargets); i++) {
+            const uint32_t base = kRenderTarget0 + ((rt_control >> (4 + 3 * i)) & 7) * 0x10;
+            in.color_views[i] = target_view(color_target_desc(base), ImageCache::Use::Write);
+        }
+        if (reg(kZetaEnable)) {
+            in.depth_view = target_view(depth_target_desc(), ImageCache::Use::Write);
+        }
+        /* OpenGL wants all targets layered or none; layers only matter if all have them. */
+        bool single = false;
+        const auto each = [&](auto &&f) {
+            for (ImageView &v : in.color_views) {
+                if (v.image) {
+                    f(v);
+                }
+            }
+            if (in.depth_view.image) {
+                f(in.depth_view);
+            }
+        };
+        each([&](ImageView &v) { single |= v.layers == 1; });
+        if (single) {
+            each([](ImageView &v) { v.layers = 1; });
+        }
+    }
+
+    /* Clear on the renderer. False if the target cannot be there. */
+    bool clear_image(const ImageDesc &d, uint32_t layer, const Rect &area, ImageClear &c)
+    {
+        if (!d.size) {
+            return false;
+        }
+        c.x0 = area.x0;
+        c.y0 = area.y0;
+        c.x1 = std::min(area.x1, d.width);
+        c.y1 = std::min(area.y1, d.height);
+        const bool stencil = d.format == HostFormat::D24S8 || d.format == HostFormat::S8D24 ||
+                             d.format == HostFormat::D32FS8 || d.format == HostFormat::S8;
+        const bool all = format_is_depth(d.format)
+                             ? (c.clear_depth || d.format == HostFormat::S8) &&
+                                   (!stencil || (c.clear_stencil && c.stencil_mask == 0xff))
+                             : c.color_mask == 0xf;
+        const bool whole = c.x0 == 0 && c.y0 == 0 && c.x1 == d.width && c.y1 == d.height &&
+                           d.layers == 1 && d.depth == 1 && all;
+        ImageView view = target_view(d, whole ? ImageCache::Use::Overwrite : ImageCache::Use::Write);
+        if (!view.image) {
+            return false;
+        }
+        if (layer >= view.layers) {
+            return true;
+        }
+        view.layer += layer;
+        view.layers = 1;
+        c.view = view;
+        if (c.x0 < c.x1 && c.y0 < c.y1) {
+            channel_.core().clear_image(c);
+            channel_.core().images().mark_dirty(view);
+        }
+        return true;
     }
 
     /* Debug: T239_GPU_DRAW_DUMP=<dir> writes the inputs of the first draws there. */
@@ -736,7 +979,8 @@ private:
         return true;
     }
 
-    void gather_stage(DrawInput &in, uint32_t stage, const Shader::Info &info, uint32_t &unit)
+    /* Constant and storage buffers. */
+    void gather_buffers(DrawInput &in, uint32_t stage, const Shader::Info &info)
     {
         for (const auto &desc : info.constant_buffer_descriptors) {
             for (uint32_t k = 0; k < desc.count; k++) {
@@ -762,6 +1006,11 @@ private:
                                       desc.is_written);
             }
         }
+    }
+
+    void gather_stage(DrawInput &in, uint32_t stage, const Shader::Info &info, uint32_t &unit)
+    {
+        gather_buffers(in, stage, info);
         if (!info.image_descriptors.empty() || !info.image_buffer_descriptors.empty()) {
             channel_.log_unimp("3d: images");
         }
@@ -1026,19 +1275,19 @@ private:
         const uint32_t rt_index = (control >> 6) & 0xf;
         const uint32_t layer = (control >> 10) & 0xffff;
 
-        if (layer != 0) {
+        if (layer != 0 && !channel_.core().uses_images()) {
             channel_.log_unimp("3d: clear of layer %u", layer);
         }
         const Rect area = clear_area();
         if (color_mask) {
-            clear_color(rt_index, color_mask, area);
+            clear_color(rt_index, color_mask, layer, area);
         }
         if (depth || stencil) {
-            clear_depth(depth, stencil, area);
+            clear_depth(depth, stencil, layer, area);
         }
     }
 
-    void clear_color(uint32_t rt_index, uint32_t color_mask, const Rect &area)
+    void clear_color(uint32_t rt_index, uint32_t color_mask, uint32_t layer, const Rect &area)
     {
         const uint32_t rt_control = reg(kRtControl);
         if (rt_index >= 8) {
@@ -1056,6 +1305,14 @@ private:
         for (int i = 0; i < 4; i++) {
             color[i] = reg_float(kClearColor + i);
             raw[i] = reg(kClearColor + i);
+        }
+        if (channel_.core().uses_images()) {
+            ImageClear c;
+            c.color_mask = color_mask;
+            std::copy_n(color, 4, c.color);
+            std::copy_n(raw, 4, c.raw);
+            clear_image(color_target_desc(base), layer, area, c);
+            return;
         }
         auto packed = pack_color(format, color, raw);
         if (!packed) {
@@ -1117,9 +1374,19 @@ private:
         return true;
     }
 
-    void clear_depth(bool depth, bool stencil, const Rect &area)
+    void clear_depth(bool depth, bool stencil, uint32_t layer, const Rect &area)
     {
         if (!reg(kZetaEnable)) {
+            return;
+        }
+        if (channel_.core().uses_images()) {
+            ImageClear c;
+            c.clear_depth = depth;
+            c.clear_stencil = stencil;
+            c.depth = reg_float(kClearDepth);
+            c.stencil = uint8_t(reg(kClearStencil));
+            c.stencil_mask = reg(kClearControl) & 1 ? uint8_t(reg(kStencilFrontMask)) : 0xff;
+            clear_image(depth_target_desc(), layer, area, c);
             return;
         }
         const uint64_t zaddr = reg64(kZeta);
@@ -1217,6 +1484,12 @@ private:
         uint64_t counter = 0;
         if (type == 0) {
             counter = reg(kReportSemaphoreC);
+        } else if (type == 0x2 || type == 0x15) {
+            /*
+             * Samples passed: without host queries, every draw since the
+             * counter was reset is visible, so that nothing is culled for it.
+             */
+            counter = samples_passed_;
         } else {
             /* TODO: sample and primitive counts need host queries. */
             channel_.log_unimp("3d: report of counter 0x%x", type);
@@ -1232,6 +1505,7 @@ private:
     }
 
     InlineToMemory i2m_;
+    uint64_t samples_passed_ = 0;
     DrawMode draw_mode_ = DrawMode::General;
     Topology topology_ = Topology::Points;
     bool draw_indexed_ = false;
