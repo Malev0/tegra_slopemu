@@ -843,6 +843,7 @@ public:
         state_valid_ = false;
         images_.clear(clear);
     }
+    void copy_image(const ImageCopy &copy) override { images_.copy_part(copy); }
     void drop_image(uint64_t id) override { images_.drop(id); }
 
     void start_image_copy(uint64_t id) override

@@ -38,6 +38,7 @@ public:
     /* The bytes in memory of level @level of layer @layer. */
     bool read(uint64_t id, uint32_t level, uint32_t layer, std::vector<uint8_t> &raw);
     void drop(uint64_t id);
+    void copy_part(const ImageCopy &copy);
 
     /* Have the first level of layer 0 written to the bound GL_PIXEL_PACK_BUFFER. */
     size_t copy_size(uint64_t id) const;

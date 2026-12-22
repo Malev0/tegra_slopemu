@@ -510,6 +510,11 @@ void Core::clear_image(const ImageClear &clear)
     on_renderer([this, clear] { renderer_->clear_image(clear); });
 }
 
+void Core::copy_image(const ImageCopy &copy)
+{
+    on_renderer([this, copy] { renderer_->copy_image(copy); });
+}
+
 bool Core::start_image_copy(uint64_t id)
 {
 #ifdef TEGRA_GPU_HAVE_GL

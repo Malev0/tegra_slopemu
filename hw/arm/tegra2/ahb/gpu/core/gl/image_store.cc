@@ -298,6 +298,17 @@ bool ImageStore::read(uint64_t id, uint32_t level, uint32_t layer, std::vector<u
     return true;
 }
 
+void ImageStore::copy_part(const ImageCopy &c)
+{
+    const Image *from = find(c.from), *to = find(c.to);
+    if (from && to) {
+        glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
+        glCopyImageSubData(from->texture, from->target, c.from_level, 0, 0, c.from_layer,
+                           to->texture, to->target, c.to_level, 0, 0, c.to_layer, c.width,
+                           c.height, c.depth);
+    }
+}
+
 void ImageStore::drop(uint64_t id)
 {
     auto it = images_.find(id);

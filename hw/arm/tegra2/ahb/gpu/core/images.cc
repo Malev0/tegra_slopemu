@@ -394,6 +394,134 @@ bool ImageCache::contains(const Image &image, const ImageDesc &desc, uint32_t &l
            (a.block_depth == b.block_depth || a.depth == 1);
 }
 
+/* T239_GPU_IMAGE_STRICT: 1: targets get what other shapes left too, 2: through memory only. */
+static uint32_t strict()
+{
+    static const uint32_t mode = [] {
+        const char *e = std::getenv("T239_GPU_IMAGE_STRICT");
+        return e ? uint32_t(std::atoi(e)) : 0;
+    }();
+    return mode;
+}
+
+uint64_t ImageCache::part_begin(const Image &image, size_t part)
+{
+    const uint32_t layers = image.desc.layers;
+    return image.begin + image.desc.offset(uint32_t(part / layers), uint32_t(part % layers));
+}
+
+uint64_t ImageCache::part_size(const Image &image, size_t part)
+{
+    return image.desc.level[part / image.desc.layers].size;
+}
+
+/* Whether part @part of @from changed after one of @parts of @to in the same memory. */
+bool ImageCache::newer(const Image &from, size_t part, const Image &to, const Parts &parts)
+{
+    const uint64_t begin = part_begin(from, part), end = begin + part_size(from, part);
+    for (size_t i = 0; i < to.ticks.size(); i++) {
+        const uint32_t level = uint32_t(i / to.desc.layers), layer = uint32_t(i % to.desc.layers);
+        if (level - parts.level >= parts.levels || layer - parts.layer >= parts.layers) {
+            continue;
+        }
+        const uint64_t at = part_begin(to, i);
+        if (at < end && begin < at + part_size(to, i) && to.ticks[i] < from.ticks[part]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+int64_t ImageCache::same_part(const Image &from, size_t part, const Image &to)
+{
+    if (strict() & 2) {
+        return -1;
+    }
+    const ImageDesc &a = from.desc, &b = to.desc;
+    bool bgr_a, bgr_b;
+    format_without_bgr(a.format, bgr_a);
+    format_without_bgr(b.format, bgr_b);
+    if (format_class(a.format) != format_class(b.format) || bgr_a != bgr_b || a.astc || b.astc ||
+        a.is_1d || b.is_1d || a.is_3d != b.is_3d || a.pitch_linear != b.pitch_linear ||
+        a.block_bytes != b.block_bytes || (a.pitch_linear && a.pitch != b.pitch) ||
+        (!a.pitch_linear && a.turing_gobs != b.turing_gobs)) {
+        return -1;
+    }
+    const uint64_t begin = part_begin(from, part);
+    const ImageLevel &x = a.level[part / a.layers];
+    for (size_t i = 0; i < to.ticks.size(); i++) {
+        const ImageLevel &y = b.level[i / b.layers];
+        if (part_begin(to, i) != begin || x.depth != y.depth) {
+            continue;
+        }
+        if (a.block_w > 1 && (x.width != y.width || x.height != y.height)) {
+            continue;
+        }
+        if (!a.pitch_linear &&
+            (x.gobs_x != y.gobs_x || x.block_depth != y.block_depth ||
+             (x.block_height != y.block_height && (x.blocks_y > 8 || y.blocks_y > 8)))) {
+            continue;
+        }
+        return int64_t(i);
+    }
+    return -1;
+}
+
+void ImageCache::clean_part(Image &image, size_t part)
+{
+    if (image.dirty[part]) {
+        image.dirty[part] = 0;
+        if (!--image.dirty_count) {
+            std::erase(dirty_list_, &image);
+            dirty_images_ = uint32_t(dirty_list_.size());
+        }
+    }
+}
+
+/* Give @to what is newer in @from, without memory. */
+void ImageCache::copy_parts(Image &from, Image &to)
+{
+    for (size_t i = 0; i < from.dirty.size(); i++) {
+        if (!from.dirty[i]) {
+            continue;
+        }
+        const int64_t same = same_part(from, i, to);
+        if (same < 0) {
+            continue;
+        }
+        const ImageLevel &x = from.desc.level[i / from.desc.layers];
+        const ImageLevel &y = to.desc.level[same / to.desc.layers];
+        if (from.ticks[i] > to.ticks[same]) {
+            ImageCopy copy;
+            copy.from = from.id;
+            copy.from_level = uint32_t(i / from.desc.layers);
+            copy.from_layer = uint32_t(i % from.desc.layers);
+            copy.to = to.id;
+            copy.to_level = uint32_t(same / to.desc.layers);
+            copy.to_layer = uint32_t(same % to.desc.layers);
+            copy.width = std::min(x.width, y.width);
+            copy.height = std::min(x.height, y.height);
+            copy.depth = x.depth;
+            core_.copy_image(copy);
+            log_transfer("copy", "same place", from.desc, &to.desc);
+            to.ticks[same] = from.ticks[i];
+            to.rendered = true;
+            if (!to.dirty[same]) {
+                to.dirty[same] = 1;
+                if (!to.dirty_count++) {
+                    dirty_list_.push_back(&to);
+                    dirty_images_ = uint32_t(dirty_list_.size());
+                }
+            }
+        }
+        /* One of them writes it to memory; the other if that would lose some of it. */
+        if (from.ticks[i] == to.ticks[same] && to.dirty[same] && y.width >= x.width &&
+            y.height >= x.height) {
+            clean_part(from, i);
+        }
+    }
+}
+
 ImageCache::Image *ImageCache::create(GpuMemory &from, const ImageDesc &desc)
 {
     auto owned = std::make_unique<Image>();
@@ -409,6 +537,7 @@ ImageCache::Image *ImageCache::create(GpuMemory &from, const ImageDesc &desc)
     image->begin = desc.address;
     image->end = desc.address + desc.size;
     image->dirty.assign(size_t(desc.levels) * desc.layers, 0);
+    image->ticks.assign(image->dirty.size(), 0);
     image->last_use = ++use_;
     for (uint64_t p = image->begin >> kPieceShift; p <= (image->end - 1) >> kPieceShift; p++) {
         pieces_[piece_key(image->pdb, p)].push_back(image);
@@ -451,7 +580,7 @@ void ImageCache::remove(Image *image)
 }
 
 uint64_t ImageCache::acquire(GpuMemory &memory, const ImageDesc &desc, Use use, uint32_t &level,
-                             uint32_t &layer)
+                             uint32_t &layer, const Parts &parts_used)
 {
     std::lock_guard lock(mutex_);
     const uint64_t begin = desc.address, end = desc.address + desc.size;
@@ -475,9 +604,9 @@ uint64_t ImageCache::acquire(GpuMemory &memory, const ImageDesc &desc, Use use, 
             layer = n;
         }
     }
+    std::vector<Image *> parts;
     if (!image) {
         /* Images that are part of the new one become views of it. */
-        std::vector<Image *> parts;
         Image probe;
         probe.desc = desc;
         for (Image *o : overlaps) {
@@ -486,25 +615,70 @@ uint64_t ImageCache::acquire(GpuMemory &memory, const ImageDesc &desc, Use use, 
                 parts.push_back(o);
             }
         }
-        for (Image *o : parts) {
-            std::erase(overlaps, o);
-            remove(o);
-        }
         image = create(memory, desc);
         level = layer = 0;
     }
     image->last_use = ++use_;
-    /* What the renderer has in another shape has to go through memory. */
-    for (Image *o : overlaps) {
-        if (o != image && o->dirty_count) {
-            write_back(*o, "overlap", &desc);
+    const bool whole = desc.levels == image->desc.levels && desc.layers == image->desc.layers;
+    if (use == Use::Overwrite && !whole) {
+        use = Use::Write;
+    }
+    Parts used = parts_used; /* now of @image */
+    used.levels = std::min(used.levels, desc.levels - std::min(used.level, desc.levels));
+    used.layers = std::min(used.layers, desc.layers - std::min(used.layer, desc.layers));
+    used.level += level;
+    used.layer += layer;
+    const auto sync_copies = [&] {
+        if (!sync(*image, use)) {
+            return false;
+        }
+        if (use != Use::Overwrite) {
+            for (Image *o : overlaps) {
+                if (o != image && o->dirty_count) {
+                    copy_parts(*o, *image);
+                }
+            }
+        }
+        return true;
+    };
+    bool ok = sync_copies();
+    if (ok && (use == Use::Read || (use == Use::Write && (strict() & 1)))) {
+        /* What the renderer has in another shape has to go through memory. */
+        bool again = false;
+        for (Image *o : overlaps) {
+            if (o == image) {
+                continue;
+            }
+            o->shared = true;
+            for (size_t i = 0; i < o->dirty.size(); i++) {
+                if (o->dirty[i] && newer(*o, i, *image, used) && same_part(*o, i, *image) < 0) {
+                    write_back(*o, "overlap", &desc);
+                    again = true;
+                    break;
+                }
+            }
+        }
+        if (again) {
             image->epoch = 0;
+            ok = sync_copies();
         }
     }
-    const bool whole = desc.levels == image->desc.levels && desc.layers == image->desc.layers;
-    if (!sync(*image, use == Use::Overwrite && !whole ? Use::Write : use)) {
+    if (!ok) {
         remove(image);
         return 0;
+    }
+    if (use == Use::Write) {
+        for (Image *o : overlaps) {
+            for (size_t i = 0; o != image && i < o->dirty.size(); i++) {
+                if (o->dirty[i] && newer(*o, i, *image, used)) {
+                    log_transfer("skip", "target", o->desc, &desc);
+                    break;
+                }
+            }
+        }
+    }
+    for (Image *o : parts) {
+        remove(o);
     }
     const uint64_t id = image->id;
     evict();
@@ -534,12 +708,27 @@ bool ImageCache::sync(Image &image, Use use)
     if (image.dirty_count) {
         if (runs == image.runs) {
             write_back(image, "memory changed"); /* all but what is newer in memory */
+            if (!image.memory->write_seq(image.begin, image.desc.size, seq, &runs)) {
+                return false;
+            }
         } else {
             drop_dirty(image); /* that memory is something else now */
         }
     }
     image.runs = std::move(runs);
     image.seq = seq;
+    /* Not newer than what others have changed and memory does not have yet. */
+    uint64_t tick = ++tick_;
+    if (dirty_images_.load(std::memory_order_relaxed)) {
+        for_overlaps(image.pdb, image.begin, image.end, [&](Image &o) {
+            for (size_t i = 0; &o != &image && i < o.dirty.size(); i++) {
+                if (o.dirty[i]) {
+                    tick = std::min(tick, o.ticks[i] - 1);
+                }
+            }
+        });
+    }
+    std::fill(image.ticks.begin(), image.ticks.end(), tick);
     if (use != Use::Overwrite && !load(image)) {
         return false;
     }
@@ -604,23 +793,24 @@ void ImageCache::mark_dirty(const ImageView &view)
     const bool first = !image->dirty_count;
     const uint32_t layers = image->desc.is_3d ? 1 : view.layers;
     const uint32_t layer = image->desc.is_3d ? 0 : view.layer;
+    const uint64_t tick = ++tick_;
     for (uint32_t l = view.level; l < std::min(view.level + view.levels, image->desc.levels); l++) {
         for (uint32_t n = layer; n < std::min(layer + layers, image->desc.layers); n++) {
-            uint8_t &d = image->dirty[size_t(l) * image->desc.layers + n];
-            image->dirty_count += !d;
-            d = 1;
+            const size_t part = size_t(l) * image->desc.layers + n;
+            image->ticks[part] = tick;
+            image->dirty_count += !image->dirty[part];
+            image->dirty[part] = 1;
         }
     }
     image->rendered = true;
     if (first && image->dirty_count) {
         dirty_list_.push_back(image);
         dirty_images_ = uint32_t(dirty_list_.size());
-        for_overlaps(image->pdb, image->begin, image->end, [&](Image &o) {
-            if (&o != image) {
-                o.epoch = 0;
-                generation_++;
-            }
-        });
+    }
+    if (image->shared) {
+        /* Views of the others that were looked up before have to be again. */
+        image->shared = false;
+        generation_++;
     }
 }
 
@@ -668,6 +858,53 @@ void ImageCache::write_back(Image &image, const char *why, const ImageDesc *othe
     drop_dirty(image);
     if (d.astc) {
         return;
+    }
+    /* What others changed before goes first, unless this covers it. */
+    std::vector<Image *> others;
+    for_overlaps(image.pdb, image.begin, image.end, [&](Image &o) {
+        if (&o != &image) {
+            others.push_back(&o);
+        }
+    });
+    const auto each_older = [&](Image &o, auto &&f) {
+        for (size_t i = 0; i < o.dirty.size(); i++) {
+            const uint64_t begin = part_begin(o, i), end = begin + part_size(o, i);
+            for (size_t j = 0; j < dirty.size(); j++) {
+                const uint64_t at = part_begin(image, j), to = at + part_size(image, j);
+                if (dirty[j] && begin < to && at < end && o.ticks[i] < image.ticks[j]) {
+                    f(i, at <= begin && end <= to);
+                }
+            }
+        }
+    };
+    for (Image *o : others) {
+        if (o->dirty_count) {
+            each_older(*o, [&](size_t i, bool covered) {
+                if (covered) {
+                    clean_part(*o, i);
+                }
+            });
+            bool older = false;
+            each_older(*o, [&](size_t i, bool) { older |= o->dirty[i] != 0; });
+            if (older) {
+                write_back(*o, "before another", &d);
+            }
+        }
+    }
+    /*
+     * Those with contents that are as new or newer do not have to read what is
+     * written now. If they also have older ones, both go to memory in order.
+     */
+    enum class Keep { No, Yes, Mixed };
+    std::vector<std::pair<Image *, Keep>> keep;
+    for (Image *o : others) {
+        bool older = false;
+        each_older(*o, [&](size_t, bool) { older = true; });
+        uint64_t seq;
+        const bool current = o->synced &&
+                             o->memory->write_seq(o->begin, o->desc.size, seq) && seq <= o->seq;
+        keep.emplace_back(o, !current ? Keep::No : !older ? Keep::Yes
+                                      : o->dirty_count    ? Keep::Mixed : Keep::No);
     }
     core_.stats().flushes++;
     const int64_t start = t239_perf_begin();
@@ -730,6 +967,19 @@ void ImageCache::write_back(Image &image, const char *why, const ImageDesc *othe
         /* Our own writes: memory now matches. */
         memory.write_seq(image.begin, d.size, image.seq, &image.runs);
     }
+    for (const auto &[o, current] : keep) {
+        if (current != Keep::No) {
+            o->memory->write_seq(o->begin, o->desc.size, o->seq);
+        }
+        if (current == Keep::Mixed) {
+            write_back(*o, "after another", &d);
+            o->synced = false;
+        }
+        if (current != Keep::Yes) {
+            o->epoch = 0;
+            generation_++;
+        }
+    }
     t239_perf_end(T239_PERF_READBACK, start);
 }
 
@@ -784,8 +1034,12 @@ bool ImageCache::start_copy(const void *host, uint32_t row_bytes, uint32_t heigh
                             uint32_t block_height_log2, uint32_t &stride)
 {
     std::lock_guard lock(mutex_);
+    const auto age = [](const Image &image) {
+        return *std::max_element(image.ticks.begin(), image.ticks.end());
+    };
     /* The changed ones first: another program's view of the same buffer is older. */
     for (const bool dirty : { true, false }) {
+        const Image *best = nullptr;
         for (auto &[id, owned] : images_) {
             Image &image = *owned;
             const ImageDesc &d = image.desc;
@@ -807,8 +1061,13 @@ bool ImageCache::start_copy(const void *host, uint32_t row_bytes, uint32_t heigh
                     continue;
                 }
             }
-            stride = d.width * 4;
-            return core_.start_image_copy(id);
+            if (!best || age(image) > age(*best)) {
+                best = &image;
+            }
+        }
+        if (best) {
+            stride = best->desc.width * 4;
+            return core_.start_image_copy(best->id);
         }
     }
     return false;
@@ -860,10 +1119,11 @@ void ImageCache::on_access(GpuMemory &memory, uint64_t va, size_t len, bool is_w
     }
     std::lock_guard lock(mutex_);
     if (!is_write) {
-        for (size_t i = 0; i < dirty_list_.size();) {
+        for (size_t i = 0; i < dirty_list_.size();) { /* write_back() can clean others too */
             Image &image = *dirty_list_[i];
             if (image.pdb == memory.pdb() && va < image.end && va + len > image.begin) {
-                write_back(image, "read"); /* takes it off the list */
+                write_back(image, "read");
+                i = 0;
                 continue;
             }
             i++;
@@ -978,7 +1238,12 @@ bool ImageCache::view_of_header(Channel &channel, const Tic &tic, Shader::Textur
         return false;
     }
     uint32_t level = 0, layer = 0;
-    view.image = acquire(memory, d, use, level, layer);
+    Parts parts;
+    parts.level = std::min(tic.min_level(), d.levels - 1);
+    parts.levels = storage ? 1 : std::clamp(tic.max_level(), parts.level, d.levels - 1) -
+                                     parts.level + 1;
+    parts.layer = d.is_3d ? 0 : tic.base_layer();
+    view.image = acquire(memory, d, use, level, layer, parts);
     if (!view.image) {
         channel.log_unimp("cannot read texture at 0x%llx, %llu bytes",
                           (unsigned long long)d.address, (unsigned long long)d.size);

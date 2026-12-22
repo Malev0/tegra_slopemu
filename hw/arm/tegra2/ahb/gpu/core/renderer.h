@@ -188,6 +188,7 @@ public:
         return false;
     }
     virtual void clear_image(const ImageClear &) {}
+    virtual void copy_image(const ImageCopy &) {}
     virtual void start_image_copy(uint64_t) {} /* then finish_copy() */
     virtual void drop_image(uint64_t) {}
 

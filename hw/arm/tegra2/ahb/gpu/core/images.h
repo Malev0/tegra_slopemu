@@ -122,6 +122,13 @@ struct ImageClear {
     uint8_t stencil = 0, stencil_mask = 0xff;
 };
 
+/* Copy the texels of one level of a layer to another image, whose format has the same class. */
+struct ImageCopy {
+    uint64_t from = 0, to = 0;
+    uint32_t from_level = 0, from_layer = 0, to_level = 0, to_layer = 0;
+    uint32_t width = 0, height = 0, depth = 1;
+};
+
 /* Contents of an image: the bytes in memory, or if @linear tightly packed texels per level. */
 struct ImageData {
     std::vector<uint8_t> bytes;
@@ -135,7 +142,12 @@ struct ImageData {
  * without images use that one), and read again only when it was written since.
  *
  * Images overlap when guest memory is seen in more than one way. One that is
- * part of another is a view of it. Others share their contents through memory.
+ * part of another is a view of it. Levels in the same place and layout are
+ * copied between images, others share their contents through memory. That only
+ * happens for reads: programs keep unrelated temporary targets in the same
+ * memory, so a new target does not get what an earlier one of another shape
+ * left there. All stay changed until something reads that memory, and are
+ * then written in the order of the changes, which each level's tick tells.
  *
  * Whether memory changed is asked once per epoch and image: a submission that
  * races with CPU writes has no defined result.
@@ -150,10 +162,19 @@ public:
 
     /*
      * The image that has @desc as levels and layers from @level and @layer on,
-     * up to date. 0 if its memory cannot be read.
+     * up to date. 0 if its memory cannot be read. A read with @parts only
+     * uses those levels and layers of @desc; the others may be older.
      */
+    struct Parts {
+        uint32_t level = 0, levels = UINT32_MAX, layer = 0, layers = UINT32_MAX;
+    };
     uint64_t acquire(GpuMemory &memory, const ImageDesc &desc, Use use, uint32_t &level,
-                     uint32_t &layer);
+                     uint32_t &layer, const Parts &parts);
+    uint64_t acquire(GpuMemory &memory, const ImageDesc &desc, Use use, uint32_t &level,
+                     uint32_t &layer)
+    {
+        return acquire(memory, desc, use, level, layer, Parts());
+    }
     /* The renderer changed what @view shows. */
     void mark_dirty(const ImageView &view);
 
@@ -236,6 +257,8 @@ private:
         std::vector<uint64_t> runs;
         uint64_t epoch = 0; /* when that was checked */
         std::vector<uint8_t> dirty; /* per level and layer: the renderer's is newer */
+        std::vector<uint64_t> ticks; /* per level and layer: when the contents changed */
+        bool shared = false; /* a use of an overlapping image has looked at @ticks */
         uint32_t dirty_count = 0;
         bool rendered = false; /* was ever changed by the renderer */
         uint64_t last_use = 0;
@@ -261,6 +284,14 @@ private:
 
     template <typename F> void for_overlaps(uint64_t pdb, uint64_t begin, uint64_t end, F &&f);
     Image *find(uint64_t id);
+    /* A level of a layer, by its index in Image::dirty. */
+    static uint64_t part_begin(const Image &image, size_t part);
+    static uint64_t part_size(const Image &image, size_t part);
+    static bool newer(const Image &from, size_t part, const Image &to, const Parts &parts);
+    /* The parts of @to that have the same place and layout as part @part of @from, or -1. */
+    static int64_t same_part(const Image &from, size_t part, const Image &to);
+    void copy_parts(Image &from, Image &to);
+    void clean_part(Image &image, size_t part);
     static bool contains(const Image &image, const ImageDesc &desc, uint32_t &level,
                          uint32_t &layer);
     Image *create(GpuMemory &from, const ImageDesc &desc);
@@ -295,6 +326,7 @@ private:
     std::unordered_map<uint64_t, CachedHeader> headers_;
     uint64_t next_id_ = 1;
     uint64_t use_ = 0;
+    uint64_t tick_ = 1;
     uint64_t epoch_ = 1;
     uint64_t generation_ = 1; /* changes when cached views may no longer hold */
     uint64_t bytes_ = 0;

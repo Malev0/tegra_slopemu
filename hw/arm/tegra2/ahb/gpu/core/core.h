@@ -94,6 +94,7 @@ public:
     void upload_image(uint64_t id, ImageData &&data);
     bool read_image(uint64_t id, uint32_t level, uint32_t layer, std::vector<uint8_t> &raw);
     void clear_image(const ImageClear &clear);
+    void copy_image(const ImageCopy &copy);
     bool start_image_copy(uint64_t id);
     void drop_image(uint64_t id);
 
