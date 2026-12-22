@@ -1684,6 +1684,10 @@ static void t239_gpu_realize(DeviceState *dev, Error **errp)
 
         s->core = tegra_gpu_core_new(&host);
         if (getenv("T239_GPU_GL")) {
+            g_autofree char *cache = g_build_filename(g_get_user_cache_dir(), "switch2slopemu",
+                                                      "shaders", NULL);
+
+            tegra_gpu_core_set_shader_cache_dir(s->core, cache);
             tegra_gpu_core_init_gl(s->core, NULL);
         }
         if (dump && *dump) {

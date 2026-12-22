@@ -462,6 +462,10 @@ static void tegra_gpu_priv_realize(DeviceState *dev, Error **errp)
     };
     s->core = tegra_gpu_core_new(&host);
     if (s->gl) {
+        g_autofree char *cache = g_build_filename(g_get_user_cache_dir(), "switch2slopemu",
+                                                  "shaders", NULL);
+
+        tegra_gpu_core_set_shader_cache_dir(s->core, cache);
         tegra_gpu_core_init_gl(s->core, s->egl_device);
     }
     tegra_gpu_core_set_shader_dump_dir(s->core, s->shader_dump_dir);

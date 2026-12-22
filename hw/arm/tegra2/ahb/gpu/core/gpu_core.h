@@ -71,6 +71,12 @@ void tegra_gpu_core_free(TegraGpuCore *core);
  */
 bool tegra_gpu_core_init_gl(TegraGpuCore *core, const char *drm_device);
 
+/*
+ * The directory (UTF-8) of the shader cache, unless T239_GPU_SHADER_CACHE
+ * names one. Call before tegra_gpu_core_init_gl(); without one there is none.
+ */
+void tegra_gpu_core_set_shader_cache_dir(TegraGpuCore *core, const char *dir);
+
 /* Write the GLSL of translated shaders to files in @dir; NULL disables. */
 void tegra_gpu_core_set_shader_dump_dir(TegraGpuCore *core, const char *dir);
 

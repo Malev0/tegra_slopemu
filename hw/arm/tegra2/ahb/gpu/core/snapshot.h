@@ -12,6 +12,8 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <utility>
 #include <vector>
 
 namespace tegra_gpu {
@@ -45,7 +47,14 @@ public:
         u32s(v.data(), v.size());
     }
 
+    void bytes(const void *p, size_t n)
+    {
+        const uint8_t *b = static_cast<const uint8_t *>(p);
+        buf_.insert(buf_.end(), b, b + n);
+    }
+
     const std::vector<uint8_t> &data() const { return buf_; }
+    std::vector<uint8_t> take() { return std::move(buf_); }
 
 private:
     std::vector<uint8_t> buf_;
@@ -102,6 +111,17 @@ public:
         }
         v.resize(n);
         u32s(v.data(), n);
+    }
+    bool bytes(void *out, size_t n)
+    {
+        if (!need(n)) {
+            return false;
+        }
+        if (n) {
+            std::memcpy(out, p_, n);
+        }
+        p_ += n;
+        return true;
     }
     /* An element count that must fit @max and the bytes left (@min_bytes each). */
     size_t count(size_t max, size_t min_bytes = 1)

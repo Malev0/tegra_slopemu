@@ -26,6 +26,11 @@ typedef enum T239PerfSlot {
     T239_PERF_CHANGED,      /* Count of pictures that differ from the last one */
     T239_PERF_SHOW,         /* Copy a picture to the console, with the BQL */
     T239_PERF_VBLANK,
+    T239_PERF_SHADER_HIT,     /* Translations read from the disk cache */
+    T239_PERF_SHADER_MISS,    /* Translations made */
+    T239_PERF_PROGRAM_BINARY, /* Host programs from cached binaries */
+    T239_PERF_PROGRAM_LINK,   /* Host programs compiled */
+    T239_PERF_PROGRAM_REJECT, /* Cached binaries the driver refused */
     T239_PERF_SLOTS,
 } T239PerfSlot;
 

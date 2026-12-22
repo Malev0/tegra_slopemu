@@ -17,6 +17,7 @@
 #include <unordered_set>
 
 #include "channel.h"
+#include "disk_cache.h"
 #include "gpu_core.h"
 #include "renderer.h"
 #include "shader.h"
@@ -65,6 +66,8 @@ public:
         return renderer_ && renderer_->has_texture(key, seq);
     }
     ShaderCache &shaders() { return shaders_; }
+    /* Where the shader cache goes unless T239_GPU_SHADER_CACHE says; before init_gl(). */
+    void set_shader_cache_dir(const std::string &dir) { shader_cache_dir_ = dir; }
 
     /* Render targets, run on the renderer's thread. */
     RenderTargetCache &targets() { return targets_; }
@@ -131,6 +134,10 @@ private:
     std::unordered_set<std::string> logged_;
     bool async_gl_ = false;
     ShaderCache shaders_;
+    std::string shader_cache_dir_;
+    /* Used by shaders_ and renderer_. */
+    std::unique_ptr<DiskCache> disk_cache_;
+    void open_shader_cache();
     RenderTargetCache targets_;
 #ifdef TEGRA_GPU_HAVE_GL
     std::unique_ptr<gl::Thread> gl_;
