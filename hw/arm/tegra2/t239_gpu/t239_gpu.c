@@ -360,7 +360,7 @@ static const struct {
     { 0x3800, 0xa12000, 1, 1, 0x042000, { 2, 0 }, { 2, 0 }, 1 },
 };
 
-#define MAX_WRITE_LOGS        4096
+#define MAX_WRITE_LOGS        64
 #define POLL_REPORT           50
 #define MAX_POLL_LOGS         64
 

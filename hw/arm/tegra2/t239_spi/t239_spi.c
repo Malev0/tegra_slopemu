@@ -72,6 +72,7 @@ struct T239SpiState {
 
     uint32_t command1, command2, timing1, timing2;
     uint32_t trans_status, fifo_errors, dma_ctl, dma_blk, intr_mask;
+    unsigned empty_logs;
     uint32_t misc[0x100];   /* registers this model does not interpret */
 
     uint32_t tx_fifo[FIFO_DEPTH];
@@ -191,7 +192,8 @@ static void t239_spi_transfer(T239SpiState *s)
         t239_spi_set_cs(s, cs, false);
     }
 
-    if (QTAILQ_EMPTY(&BUS(s->bus)->children)) {
+    if (QTAILQ_EMPTY(&BUS(s->bus)->children) && s->empty_logs < 8) {
+        s->empty_logs++;
         /* No peripheral model yet: show what the driver sends. */
         qemu_log_mask(LOG_UNIMP, "t239-spi@%" HWADDR_PRIx ": cs%u %u x %u-bit%s%s%s%s"
                       " cmd1 0x%08x, nothing attached\n", s->mmio.addr, cs, blocks,

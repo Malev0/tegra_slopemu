@@ -364,7 +364,7 @@ struct T239NvDisplayState {
     unsigned write_logs;
     unsigned put_logs;
     unsigned method_logs;
-    unsigned trace_reads;     /* log every read for a while after a core PUT */
+    unsigned trace_reads;     /* T239_TRACE_WINDOWS: log reads after a core PUT */
     unsigned ctxdma_logs;
     QemuConsole *console;
     bool panel_clockwise;
@@ -2142,7 +2142,7 @@ static bool user_put_write(T239NvDisplayState *s, hwaddr off, uint32_t v)
             channel_methods(s, channel, s->regs[(base + USER_GET) / 4], v);
         }
     }
-    if (base == USER_CORE) {
+    if (base == USER_CORE && nvdisp_trace_windows()) {
         s->trace_reads = 64;
     }
     s->regs[(base + USER_PUT) / 4] = v;

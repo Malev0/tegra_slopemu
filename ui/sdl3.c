@@ -500,7 +500,16 @@ char *sdl3_qmp(const char *json)
     if (!req) {
         rsp = qmp_error_response(err);
     } else {
+        /* The menus call this while a frame is drawn, which is without the BQL. */
+        bool locked = bql_locked();
+
+        if (!locked) {
+            bql_lock();
+        }
         rsp = qmp_dispatch(&qmp_commands, req, false, NULL);
+        if (!locked) {
+            bql_unlock();
+        }
         qobject_unref(req);
     }
     out = qobject_to_json(QOBJECT(rsp));

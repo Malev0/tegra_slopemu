@@ -50,19 +50,30 @@ halves of the light pass, so scenery was lit black. `Channel::render_condition()
 now decides for draws, clears and compute. The draw log found it.
 
 Open:
-1. **The game freezes when Joy-Cons are detached**: the Controller applet waits for
-   am, am for grc, grc for capsrv2, whose main thread waits for another thread.
-2. **New shaders stall**: the driver takes 100-250 ms to link a program that is
+1. **New shaders stall**: the driver takes 100-250 ms to link a program that is
    not in the disk cache, and drawing waits (1.9 s for 8 of them).
-3. Some launches stall at the Nintendo Switch logo. In the audio module, one
-   thread holds a lock and waits forever for an ADSP reply (send at 0x75000,
-   called from 0x17f340); the game waits for that lock. On a stall, set
-   `dump-state` on the t239-ape device with qom-set to log the mailboxes,
-   both interrupt controllers and the ADSP cores.
-4. "cannot use target" for 0xa9b96200-0xa9b97e00, and one GL error 0x502.
-5. Not implemented: depth bounds, alpha test, quads, more than one viewport,
+2. "cannot use target" for 0xa9b96200-0xa9b97e00, and one GL error 0x502.
+3. Not implemented: depth bounds, alpha test, quads, more than one viewport,
    compute programs with global memory pointers not from a constant buffer.
-6. HOME has not been checked since the image and buffer caches.
+4. A rare boot ends in a black screen and host heap corruption (0xc0000374).
+5. The cave runs at 20 fps now that the gameplay recorder works (30 without it).
+
+Fixed since:
+- **HOME and detaching Joy-Cons froze or did nothing**: am waits for grc, grc for
+  capsrv2 to stop recording, and that for the encoder, which never finished.
+  `t239_nvenc.c` completes jobs with a placeholder. The status that gsv4 reads (128
+  bytes, method 0x718): +4 error, +8 bits of bitstream. No video is encoded, so
+  saved clips are empty.
+- **Endless loading at the Nintendo Switch logo** (1 launch in 5): audio leaves a
+  message queued when an ADSP mailbox is full and relies on the HSP empty
+  interrupt to send it. We reset its enable off; audio never writes it. Every
+  message then waited for the 5 s heartbeat. It now resets on.
+- The recorder made VIC flush every render target while holding the BQL (title
+  screen: 8 fps). host1x channels have their own thread, VIC drops the BQL and
+  flushes only what it reads (`tegra_gpu_flush_host`): 30 fps.
+- Window menu actions took no BQL: the Power button crashed QEMU.
+- The log is much smaller: repeated lines are limited, and the mailbox trace goes to
+  the file in `T239_APE_TRACE_HSP`.
 
 ## TOTK status (2026-12-22, later): first frames
 
