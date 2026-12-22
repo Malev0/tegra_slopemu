@@ -40,12 +40,22 @@ static uint64_t tegra_dram_write_seq(hwaddr offset, hwaddr len)
     uint64_t seq = 0;
 
     if (cpu_physical_memory_get_dirty(base + offset, len, DIRTY_MEMORY_VGA)) {
+        /*
+         * The log is cleared in whole words of its bitmap, beyond the range
+         * asked for: take note of all of these pages, and have the vCPUs
+         * report writes to all of them again.
+         */
+        ram_addr_t align = (ram_addr_t)BITS_PER_LONG << TARGET_PAGE_BITS;
+        ram_addr_t begin = MAX(QEMU_ALIGN_DOWN(base + offset, align), base);
+        ram_addr_t end = MIN(QEMU_ALIGN_UP(base + offset + len, align),
+                             base + memory_region_size(tracker.dram));
         g_autofree DirtyBitmapSnapshot *snap =
-            cpu_physical_memory_snapshot_and_clear_dirty(tracker.dram, offset, len,
-                                                         DIRTY_MEMORY_VGA);
+            cpu_physical_memory_snapshot_and_clear_dirty(tracker.dram, begin - base,
+                                                         end - begin, DIRTY_MEMORY_VGA);
         uint64_t next = ++tracker.seq;
 
-        for (uint64_t page = first; page <= last; page++) {
+        for (uint64_t page = (begin - base) >> TARGET_PAGE_BITS;
+             page < (end - base) >> TARGET_PAGE_BITS; page++) {
             if (cpu_physical_memory_snapshot_get_dirty(snap,
                     base + (page << TARGET_PAGE_BITS), TARGET_PAGE_SIZE)) {
                 tracker.page_seq[page] = next;

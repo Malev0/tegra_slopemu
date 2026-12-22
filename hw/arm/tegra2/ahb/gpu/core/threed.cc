@@ -13,6 +13,7 @@
 #include <cstring>
 #include <cstdio>
 #include <set>
+#include <unordered_map>
 #include <utility>
 
 #include "channel.h"
@@ -892,6 +893,10 @@ private:
         t.key = hash_bytes(t.tic.raw, sizeof(t.tic.raw), channel_.memory().pdb());
         t.key = hash_bytes(texture_runs_.data(), texture_runs_.size() * sizeof(uint64_t),
                            t.key) | 1;
+        static const bool check = std::getenv("T239_GPU_TRACK_CHECK") != nullptr;
+        if (check) {
+            check_texture(t.key, t.seq, s.address, span);
+        }
         if (channel_.core().has_texture(t.key, t.seq)) {
             return;
         }
@@ -926,6 +931,28 @@ private:
                 layer_data, t.tic.width(), t.tic.height(), 1, format->block_width,
                 format->block_height, std::span(t.data).subspan(offset));
         }
+    }
+
+    /*
+     * T239_GPU_TRACK_CHECK=1: report textures whose memory changed while its
+     * write_seq did not, which would be drawn from a stale copy.
+     */
+    void check_texture(uint64_t key, uint64_t seq, uint64_t address, uint64_t span)
+    {
+        channel_.log_once("3d: checking textures against memory");
+        std::vector<uint8_t> data(span);
+        channel_.memory().read_partial(address, data.data(), data.size());
+        const uint64_t hash = hash_bytes(data.data(), data.size(), 0);
+        auto [it, added] = checked_textures_.try_emplace(key, seq, hash);
+        if (!added && it->second.first == seq && it->second.second != hash) {
+            uint64_t now = seq;
+            channel_.memory().write_seq(address, span, now, &check_runs_);
+            if (now == seq) {
+                channel_.log_unimp("3d: stale texture at 0x%llx, %llu bytes",
+                                   (unsigned long long)address, (unsigned long long)span);
+            }
+        }
+        it->second = { seq, hash };
     }
 
     /* Write into the constant buffer being updated and advance the offset. */
@@ -1210,6 +1237,8 @@ private:
     DrawCall pending_;
     std::vector<uint32_t> inline_indices_;
     std::vector<uint64_t> texture_runs_; /* scratch */
+    std::vector<uint64_t> check_runs_;
+    std::unordered_map<uint64_t, std::pair<uint64_t, uint64_t>> checked_textures_; /* seq, hash */
     ConstBufferBindings const_buffers_;
     /* The draws log_draw() has seen: (topology and flags, format), programs. */
     std::set<std::pair<std::pair<uint64_t, uint32_t>, uint32_t>> logged_draws_;

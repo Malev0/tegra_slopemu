@@ -1123,6 +1123,12 @@ orphaned contents at boot, hence the staging in Contents/pending.
   (`on_read_runs`), and scanout looks at changed targets first.
 - Small reads (constants, vertices) of a target that another address space
   changed are still not covered.
+- Text on HOME could be garbled or old in every second state (the clock went back
+  from 4:03 to 4:02): clearing QEMU's dirty log takes whole bitmap words, so the
+  tracker lost the marks of neighbouring pages, and later writes to those went
+  unseen. It now records every page it clears. `notdirty_write()` had a race with
+  the same effect. `T239_GPU_TRACK_CHECK=1` compares cached textures and targets
+  with memory and logs "stale" ones (slow).
 - Draws no longer hash the shader code, format log lines or check GL errors
   each time (`T239_GPU_GL_CHECK=1` checks every draw).
 

@@ -95,6 +95,7 @@ private:
     };
 
     bool sync(Entry &e, bool overwrite);
+    void check(const Entry &e);
     void write_back(Entry &e);
     void drop(size_t index);
     void evict();

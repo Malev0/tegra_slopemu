@@ -1627,6 +1627,12 @@ static void notdirty_write(CPUState *cpu, vaddr mem_vaddr, unsigned size,
     if (!cpu_physical_memory_is_clean(ram_addr)) {
         trace_memory_notdirty_set_dirty(mem_vaddr);
         tlb_set_dirty(cpu, mem_vaddr);
+        /*
+         * Another thread may have cleared the bits, and set TLB_NOTDIRTY,
+         * just before tlb_set_dirty(). No later write to the page would be
+         * seen then: set them again.
+         */
+        cpu_physical_memory_set_dirty_range(ram_addr, size, DIRTY_CLIENTS_NOCODE);
     }
 }
 

@@ -88,11 +88,33 @@ bool RenderTargetCache::sync(Entry &e, bool overwrite)
             return false;
         }
         core_.upload_target(e.id, e.format, s, &window.raw());
+    } else {
+        check(e);
     }
     e.synced = true;
     e.seq = seq;
     std::swap(e.runs, runs_);
     return true;
+}
+
+/* T239_GPU_TRACK_CHECK=1: a target that is kept must be what memory has. */
+void RenderTargetCache::check(const Entry &e)
+{
+    static const bool enabled = std::getenv("T239_GPU_TRACK_CHECK") != nullptr;
+    if (!enabled) {
+        return;
+    }
+    const Surface &s = e.surface;
+    SurfaceWindow memory, kept;
+    busy_ = true;
+    const bool ok = memory.load(*e.memory, s, s.width * s.bytes_per_pixel, 0, s.height) &&
+                    kept.load(*e.memory, s, s.width * s.bytes_per_pixel, 0, s.height) &&
+                    core_.read_target(e.id, s, kept.raw());
+    busy_ = false;
+    if (ok && kept.raw() != memory.raw()) {
+        core_.log_once("gpu: stale render target at 0x%llx, %ux%u",
+                       (unsigned long long)s.address, s.width, s.height);
+    }
 }
 
 void RenderTargetCache::mark_dirty(uint64_t id)
