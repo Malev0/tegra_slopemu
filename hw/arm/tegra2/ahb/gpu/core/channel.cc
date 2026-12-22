@@ -556,6 +556,7 @@ void Channel::semaphore_ampere(uint32_t control)
 bool Channel::wait(const std::function<bool()> &ready)
 {
     if (ready()) {
+        core_.memory_changed();
         return true;
     }
     const TegraGpuHost &host = core_.host();
@@ -564,9 +565,12 @@ bool Channel::wait(const std::function<bool()> &ready)
     }
     /* What came before the acquire is visible to the others. */
     flush_pending();
-    return host.wait(host.opaque, id_, [](void *arg) {
+    const bool done = host.wait(host.opaque, id_, [](void *arg) {
         return (*static_cast<const std::function<bool()> *>(arg))();
     }, const_cast<std::function<bool()> *>(&ready));
+    /* What was waited for can be data that later work uses. */
+    core_.memory_changed();
+    return done;
 }
 
 void Channel::flush_pending()
@@ -600,6 +604,31 @@ void Channel::mem_write_words(uint64_t va, const uint32_t *words, size_t n)
     for (size_t i = 0; i < n; i++) {
         mem_write(va + i * sizeof(uint32_t), &words[i], sizeof(uint32_t));
     }
+}
+
+bool Channel::render_condition(uint64_t va, uint32_t mode)
+{
+    enum : uint32_t { kNever, kAlways, kConditional, kIfEqual, kIfNotEqual };
+    if (mode == kNever || mode == kAlways) {
+        return mode == kAlways;
+    }
+    if (mode > kIfNotEqual) {
+        log_unimp("host: render enable mode %u", mode);
+        return true;
+    }
+    /* Two reports of 16 bytes: a 64-bit value each, and a timestamp. */
+    uint32_t report[8] = {};
+    const size_t size = mode == kConditional ? 16 : 32;
+    core_.buffers().on_access(memory_.pdb(), va, size, false);
+    if (!memory_.read(va, report, size)) {
+        log_unimp("host: cannot read render condition at 0x%llx", (unsigned long long)va);
+        return true;
+    }
+    if (mode == kConditional) {
+        return report[0] || report[1];
+    }
+    const bool equal = report[0] == report[4] && report[1] == report[5];
+    return equal == (mode == kIfEqual);
 }
 
 bool Channel::release_write(uint64_t va, const void *buf, size_t len)

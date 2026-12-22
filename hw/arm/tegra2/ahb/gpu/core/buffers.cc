@@ -8,6 +8,7 @@
 #include "buffers.h"
 
 #include <algorithm>
+#include <cstring>
 
 #include "core.h"
 
@@ -129,6 +130,14 @@ void BufferCache::mark_dirty(GpuMemory &memory, uint64_t va, uint64_t size)
     core_.images().on_access(memory, va, size, true);
 
     std::lock_guard lock(mutex_);
+    GpuMemory &own = space(memory);
+    for (uint64_t at = va & ~(kPage - 1); at < va + size; at += kPage) {
+        std::unique_ptr<Bytes> &before = before_[{ memory.pdb(), at }];
+        if (!before) {
+            before = std::make_unique<Bytes>();
+            own.read(at, before->data(), kPage);
+        }
+    }
     Range range{ memory.pdb(), va, va + size };
     std::erase_if(dirty_, [&](const Range &r) {
         if (r.pdb != range.pdb || r.begin > range.end || range.begin > r.end) {
@@ -171,6 +180,8 @@ void BufferCache::flush_locked()
     }
     dirty_.clear();
     any_dirty_ = false;
+    const auto before_programs = std::move(before_);
+    before_.clear();
     if (reads.empty() || !core_.read_buffers(reads)) {
         return;
     }
@@ -186,7 +197,32 @@ void BufferCache::flush_locked()
         /* Our own write is no reason to load what was current. */
         uint64_t before = 0, after = 0;
         const bool known = memory->second->write_seq(begin, end - begin, before);
-        memory->second->write(r.begin, reads[i].data.data(), reads[i].data.size());
+        for (uint64_t at = begin; at < end; at += kPage) {
+            const uint64_t from = std::max(at, r.begin), to = std::min(at + kPage, r.end);
+            const uint8_t *now = reads[i].data.data() + (from - r.begin);
+            const auto page = before_programs.find({ r.pdb, at });
+            if (page == before_programs.end()) {
+                memory->second->write(from, now, to - from);
+                continue;
+            }
+            /* The words that changed, in runs. */
+            const uint8_t *old = reinterpret_cast<const uint8_t *>(page->second->data()) + (from - at);
+            const uint64_t size = to - from;
+            const auto same = [&](uint64_t k) {
+                return !memcmp(now + k, old + k, std::min<uint64_t>(4, size - k));
+            };
+            for (uint64_t k = 0; k < size;) {
+                if (same(k)) {
+                    k += 4;
+                    continue;
+                }
+                const uint64_t start = k;
+                while (k < size && !same(k)) {
+                    k += 4;
+                }
+                memory->second->write(from + start, now + start, std::min(k, size) - start);
+            }
+        }
         if (known && memory->second->write_seq(begin, end - begin, after)) {
             for (uint64_t at = begin; at < end; at += kPage) {
                 Page &page = page_of(window, at);
@@ -265,6 +301,7 @@ void BufferCache::reset()
 {
     std::lock_guard lock(mutex_);
     dirty_.clear();
+    before_.clear();
     any_dirty_ = false;
     drop_all();
     spaces_.clear();

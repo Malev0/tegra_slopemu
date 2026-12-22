@@ -10,6 +10,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -103,6 +104,13 @@ private:
     /* Ranges that were found current, by their hash, and the generation they were in. */
     std::unordered_map<uint64_t, uint64_t> current_;
     std::vector<Range> dirty_;
+    /*
+     * What pages of dirty_ held before the programs that may write them, by
+     * space and address: programs change less than what is bound, and the CPU
+     * can write the rest at the same time.
+     */
+    using Bytes = std::array<uint32_t, kPage / 4>;
+    std::map<std::pair<uint64_t, uint64_t>, std::unique_ptr<Bytes>> before_;
     std::atomic<bool> any_dirty_{ false };
     uint64_t epoch_ = 1;
     uint64_t generation_ = 1;

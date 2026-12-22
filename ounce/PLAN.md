@@ -5,29 +5,64 @@ system modules run unmodified; the pieces we don't have (kernel, secure monitor,
 the other boot-package modules) are replaced Atmosphère-style by faithful
 reimplementations (Ozone / Mesosphère / stratosphere, plus our own FS).
 
-## TOTK status (2026-12-22, latest): playable, slow
+## TOTK status (2026-12-22, latest): 30 fps, terrain complete
 
-The game reaches its title menu, loads an autosave and runs in game with the
-right picture: moving, turning the camera, HUD, lighting. What it took:
-- **Image cache** (`gpu/core/images.*`, `gpu/core/gl/image_store.*`): render
-  targets, depth, textures, storage images and copies share one set of host
-  textures, keyed by address space, address and layout. Guest memory is read
-  and written only when a CPU or another engine touches an image.
-- Shader opcodes 0x01d (PLOP3_SIGN) and 0x38a (ATOMG).
+The game plays with moving, camera, HUD, lighting, menus, dialogue and
+cutscenes, at the 30 fps it is made for in the cave and in menus. Turning the
+camera and larger rooms give 17-28.
 
-Save point: `logs/totk.snap` (10 GB guest, 8 cores) with `nand/totk.img`, in
-the cave under the castle, card inserted. **Restoring it is not tested yet.**
+What made it fast (real pictures per second in the cave, `changed` in `T239_PERF`):
+
+| Step | fps |
+|---|---|
+| Image cache, `gpu/core/images.*`: one set of host textures for targets, textures, storage images and copies | 6-7 |
+| Overlapping images copy on the renderer, not through guest memory | 8 |
+| Buffer cache, `gpu/core/buffers.*`: storage, vertex and index buffers stay on the renderer | 13-14 |
+| Upload ring fences per MiB, not per draw | 18-20 |
+| **GPU timestamps from the guest's clock**, not the host's uptime | **30** |
+
+The game picks 20 or 30 fps by comparing GPU timestamps with CPU time, so with
+the wrong clock it stayed at 20 however fast we were.
+Also: translations are kept until the guest invalidates the GPU's TLB, the GPU
+writes DRAM without the dirty log, and system calls, faults, exception returns
+and counter reads take no BQL.
+
+Switches: `T239_GPU_BUFFER_CACHE=0`; `T239_GPU_IMAGE_STRICT` (1: targets get
+other shapes' contents too, 2: through memory only); `T239_GPU_IMAGE_LOG=1`;
+`T239_GPU_DRAW_TRACE=<file>` (one record per draw or report);
+`T239_GPU_DRAW_LOG=<dir>` (create `<dir>/go`: the next 2200 draws with samples
+passed, clears, copies, uploads and dispatches go to `draws.txt`, with pictures
+of the color targets); `T239_TRACE_WINDOWS=1`
+(when window updates arrive and latch).
+
+Save points (10 GB guest, 8 cores, card inserted), each with its storage in
+`nand/`: `logs/totk.snap` (cave) and `logs/mural.snap` (mural cutscene).
+Restoring takes about 20 s and comes up paused (`qmp.py cont`). A restored
+machine reopens the image path saved in it, `nand/nand.img`; set
+`OUNCE_RESTORE_NAND=<copy>` to use another one.
+
+Terrain that dropped out (whole cutscenes, or a moment at camera cuts) was
+**conditional rendering**, which was missing. TOTK wraps the first clear of each
+target in SET_RENDER_ENABLE 0x1550 with mode 4: run if the values at the address
+and 16 bytes on differ. The CPU sets the value to 1 when a target is new, the GPU
+resets it to 0 after one clear. Ignoring it wiped the light buffer between the two
+halves of the light pass, so scenery was lit black. `Channel::render_condition()`
+now decides for draws, clears and compute. The draw log found it.
 
 Open:
-1. Some launches stall at the Nintendo Switch logo. In the audio module, one
+1. **The game freezes when Joy-Cons are detached**: the Controller applet waits for
+   am, am for grc, grc for capsrv2, whose main thread waits for another thread.
+2. **New shaders stall**: the driver takes 100-250 ms to link a program that is
+   not in the disk cache, and drawing waits (1.9 s for 8 of them).
+3. Some launches stall at the Nintendo Switch logo. In the audio module, one
    thread holds a lock and waits forever for an ADSP reply (send at 0x75000,
    called from 0x17f340); the game waits for that lock. On a stall, set
    `dump-state` on the t239-ape device with qom-set to log the mailboxes,
    both interrupt controllers and the ADSP cores.
-2. Performance: measure the cave scene with `T239_PERF`, then the largest cost.
-3. "cannot use target" for 0xa9b96200-0xa9b97e00, and one GL error 0x502.
-4. Not implemented: depth bounds, alpha test, quads, more than one viewport,
+4. "cannot use target" for 0xa9b96200-0xa9b97e00, and one GL error 0x502.
+5. Not implemented: depth bounds, alpha test, quads, more than one viewport,
    compute programs with global memory pointers not from a constant buffer.
+6. HOME has not been checked since the image and buffer caches.
 
 ## TOTK status (2026-12-22, later): first frames
 
@@ -840,9 +875,7 @@ Use only trusted inputs because the emulator enables native semihosting.
     textures/images are not gathered (none seen yet); many compute SSBO
     descriptors track to cbuf words that are not addresses ("cannot read
     storage buffer at 0x1"), so those buffers read as zero.
-  - Debug knobs: `T239_GPU_DRAW_LOG=1` (per-draw samples/clip/fragment
-    counts, GL state), `T239_GPU_DRAW_NOTESTS=1` (with DRAW_LOG: no depth,
-    cull, scissor), `T239_GPU_DRAW_DUMP=<dir>` (first 8 draws' inputs).
+  - Debug knobs: `T239_GPU_DRAW_LOG=<dir>` (see the top), `T239_GPU_DRAW_DUMP=<dir>` (first 8 draws' inputs).
     The shader dump dir now also gets raw SM 8.x code (`<key>.p<N>.sm80`,
     p6 = compute) and compute GLSL (`<key>.comp`).
 - **Earlier: no pixels could be produced: shaders are SM8x (Ampere), the GPU

@@ -639,38 +639,8 @@ public:
         }
 
         const DrawCall &call = in.call;
-        /* Debug: T239_GPU_DRAW_LOG=1 logs the first draws and how many samples pass. */
-        static const bool draw_log = std::getenv("T239_GPU_DRAW_LOG") != nullptr;
-        GLuint query = 0, clip_query = 0, frag_query = 0;
-        if (draw_log && draw_logs_ < 400) {
-            static const bool no_tests = std::getenv("T239_GPU_DRAW_NOTESTS") != nullptr;
-            if (no_tests) {
-                state_valid_ = false;
-                glDisable(GL_DEPTH_TEST);
-                glDisable(GL_CULL_FACE);
-                glDisable(GL_STENCIL_TEST);
-                glDisablei(GL_SCISSOR_TEST, 0);
-                glDisable(GL_RASTERIZER_DISCARD);
-            }
-            GLint sc[4] = {};
-            glGetIntegeri_v(GL_SCISSOR_BOX, 0, sc);
-            GLint depth_func = 0, cull = 0;
-            glGetIntegerv(GL_DEPTH_FUNC, &depth_func);
-            glGetIntegerv(GL_CULL_FACE_MODE, &cull);
-            GLfloat dr[2] = {};
-            glGetFloati_v(GL_DEPTH_RANGE, 0, dr);
-            core_.log("gpu: gl: state depth %d func 0x%x cull %d mode 0x%x stencil %d scissor %d "
-                      "%d,%d %dx%d rdiscard %d range %f %f",
-                      glIsEnabled(GL_DEPTH_TEST), depth_func, glIsEnabled(GL_CULL_FACE), cull,
-                      glIsEnabled(GL_STENCIL_TEST), glIsEnabledi(GL_SCISSOR_TEST, 0), sc[0],
-                      sc[1], sc[2], sc[3], glIsEnabled(GL_RASTERIZER_DISCARD), dr[0], dr[1]);
-            glCreateQueries(GL_SAMPLES_PASSED, 1, &query);
-            glBeginQuery(GL_SAMPLES_PASSED, query);
-            glCreateQueries(GL_CLIPPING_OUTPUT_PRIMITIVES, 1, &clip_query);
-            glBeginQuery(GL_CLIPPING_OUTPUT_PRIMITIVES, clip_query);
-            glCreateQueries(GL_FRAGMENT_SHADER_INVOCATIONS, 1, &frag_query);
-            glBeginQuery(GL_FRAGMENT_SHADER_INVOCATIONS, frag_query);
-        }
+        GLuint queries[3] = {};
+        const bool logged = frame_log_begin(in, queries);
         if (call.indexed) {
             static const GLenum kTypes[] = { GL_UNSIGNED_BYTE, GL_UNSIGNED_SHORT,
                                              GL_UNSIGNED_INT };
@@ -703,26 +673,8 @@ public:
             glMemoryBarrier((writes_images(in.bound_images) ? kImageBarriers : 0) |
                             (wrote_kept ? kBufferBarriers : 0));
         }
-        if (query) {
-            glEndQuery(GL_SAMPLES_PASSED);
-            glEndQuery(GL_CLIPPING_OUTPUT_PRIMITIVES);
-            glEndQuery(GL_FRAGMENT_SHADER_INVOCATIONS);
-            GLuint samples = 0, clipped = 0, frags = 0;
-            glGetQueryObjectuiv(query, GL_QUERY_RESULT, &samples);
-            glGetQueryObjectuiv(clip_query, GL_QUERY_RESULT, &clipped);
-            glGetQueryObjectuiv(frag_query, GL_QUERY_RESULT, &frags);
-            glDeleteQueries(1, &query);
-            glDeleteQueries(1, &clip_query);
-            glDeleteQueries(1, &frag_query);
-            core_.log("gpu: gl: draw %u clip out %u frag invocations %u", draw_logs_, clipped,
-                      frags);
-            GLint vp[4] = {};
-            glGetIntegeri_v(GL_VIEWPORT, 0, vp);
-            core_.log("gpu: gl: draw %u pipeline %016llx count %u inst %u vp %d,%d %dx%d "
-                      "samples %u ubos %zu ssbos %zu textures %zu",
-                      draw_logs_++, (unsigned long long)in.pipeline->id, call.count,
-                      call.instance_count, vp[0], vp[1], vp[2], vp[3], samples,
-                      in.uniform_buffers.size(), in.storage_buffers.size(), in.textures.size());
+        if (logged) {
+            frame_log_end(in, queries);
         }
         for (size_t i = 0; i < in.storage_buffers.size(); i++) {
             StorageBufferData &b = in.storage_buffers[i];
@@ -736,6 +688,100 @@ public:
         check_errors_after("a draw");
         evict_textures(in);
         return true;
+    }
+
+    /*
+     * Debug: T239_GPU_DRAW_LOG=<dir>: when <dir>/go exists, it is removed and
+     * the next draws are written to <dir>/draws.txt with the number of samples
+     * that pass, with a picture of every colour target when the next one is bound.
+     */
+    static constexpr GLenum kLogQueries[3] = { GL_SAMPLES_PASSED, GL_CLIPPING_OUTPUT_PRIMITIVES,
+                                               GL_CLIPPING_INPUT_PRIMITIVES };
+
+    bool frame_log_begin(const DrawInput &in, GLuint *queries)
+    {
+        static const char *dir = std::getenv("T239_GPU_DRAW_LOG");
+        if (!dir) {
+            return false;
+        }
+        const std::string base = dir;
+        if (!log_file_) {
+            if (++log_poll_ % 256 || std::remove((base + "/go").c_str())) {
+                return false;
+            }
+            log_file_ = fopen((base + "/draws.txt").c_str(), "w");
+            if (!log_file_) {
+                return false;
+            }
+            log_draws_ = 0;
+        }
+        glCreateQueries(kLogQueries[0], 1, &queries[0]);
+        glCreateQueries(kLogQueries[1], 1, &queries[1]);
+        glCreateQueries(kLogQueries[2], 1, &queries[2]);
+        for (int i = 0; i < 3; i++) {
+            glBeginQuery(kLogQueries[i], queries[i]);
+        }
+        return true;
+    }
+
+    void frame_log_end(const DrawInput &in, GLuint *queries)
+    {
+        GLuint n[3] = {};
+        for (int i = 0; i < 3; i++) {
+            glEndQuery(kLogQueries[i]);
+        }
+        for (int i = 0; i < 3; i++) {
+            glGetQueryObjectuiv(queries[i], GL_QUERY_RESULT, &n[i]);
+        }
+        glDeleteQueries(3, queries);
+        GLfloat vp[4] = {};
+        GLint sc[4] = {}, func = 0, cull = 0;
+        glGetFloati_v(GL_VIEWPORT, 0, vp);
+        glGetIntegeri_v(GL_SCISSOR_BOX, 0, sc);
+        glGetIntegerv(GL_DEPTH_FUNC, &func);
+        glGetIntegerv(GL_CULL_FACE_MODE, &cull);
+        const ImageView &cv = in.color_views[0], &dv = in.depth_view;
+        fprintf(log_file_,
+                "%u %016llx count %u inst %u samples %u in %u out %u vp %g,%g %gx%g sc %d "
+                "%d,%d %dx%d depth %d %x cull %d %x stencil %d color %llx %ux%u z %llx %ux%u\n",
+                log_draws_, (unsigned long long)in.pipeline->id, in.call.count,
+                in.call.instance_count, n[0], n[2], n[1], vp[0], vp[1], vp[2], vp[3],
+                glIsEnabledi(GL_SCISSOR_TEST, 0), sc[0], sc[1], sc[2], sc[3],
+                glIsEnabled(GL_DEPTH_TEST), func, glIsEnabled(GL_CULL_FACE), cull,
+                glIsEnabled(GL_STENCIL_TEST), (unsigned long long)cv.image, cv.width, cv.height,
+                (unsigned long long)dv.image, dv.width, dv.height);
+        /* A picture after every 16th draw of a pass and of every small pass. */
+        if (cv.image && cv.width >= 400 && (log_draws_ % 16 == 0 || in.call.count <= 6)) {
+            std::vector<uint8_t> rgb(size_t(cv.width) * cv.height * 3);
+            GLint pack = 4;
+            glGetIntegerv(GL_PACK_ALIGNMENT, &pack);
+            glPixelStorei(GL_PACK_ALIGNMENT, 1);
+            GLint read_fbo = 0, draw_fbo = 0, pack_buffer = 0;
+            glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read_fbo);
+            glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw_fbo);
+            glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &pack_buffer);
+            glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, draw_fbo);
+            glReadBuffer(GL_COLOR_ATTACHMENT0);
+            glReadPixels(0, 0, cv.width, cv.height, GL_RGB, GL_UNSIGNED_BYTE, rgb.data());
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, read_fbo);
+            glBindBuffer(GL_PIXEL_PACK_BUFFER, pack_buffer);
+            glPixelStorei(GL_PACK_ALIGNMENT, pack);
+            while (glGetError() != GL_NO_ERROR) {
+            }
+            char name[600];
+            snprintf(name, sizeof(name), "%s/%04u.ppm", std::getenv("T239_GPU_DRAW_LOG"),
+                     log_draws_);
+            if (FILE *f = fopen(name, "wb")) {
+                fprintf(f, "P6 %u %u 255\n", cv.width, cv.height);
+                fwrite(rgb.data(), 1, rgb.size(), f);
+                fclose(f);
+            }
+        }
+        if (++log_draws_ >= 2200) {
+            fclose(log_file_);
+            log_file_ = nullptr;
+        }
     }
 
     /*
@@ -853,7 +899,13 @@ public:
 
     bool supports_images() const override { return true; }
     void create_image(uint64_t id, const ImageDesc &desc) override { images_.create(id, desc); }
-    void upload_image(uint64_t id, const ImageData &data) override { images_.upload(id, data); }
+    void upload_image(uint64_t id, const ImageData &data) override
+    {
+        if (log_file_) {
+            fprintf(log_file_, "# upload %llx\n", (unsigned long long)id);
+        }
+        images_.upload(id, data);
+    }
     bool read_image(uint64_t id, uint32_t level, uint32_t layer,
                     std::vector<uint8_t> &raw) override
     {
@@ -862,6 +914,12 @@ public:
     void clear_image(const ImageClear &clear) override
     {
         state_valid_ = false;
+        if (log_file_) {
+            fprintf(log_file_, "# clear %llx mask %x %g %g %g %g depth %d %g stencil %d %u,%u-%u,%u\n",
+                    (unsigned long long)clear.view.image, clear.color_mask, clear.color[0],
+                    clear.color[1], clear.color[2], clear.color[3], clear.clear_depth, clear.depth,
+                    clear.clear_stencil, clear.x0, clear.y0, clear.x1, clear.y1);
+        }
         images_.clear(clear);
     }
     bool supports_buffers() const override
@@ -921,7 +979,14 @@ public:
         kept_buffers_.erase(id);
     }
 
-    void copy_image(const ImageCopy &copy) override { images_.copy_part(copy); }
+    void copy_image(const ImageCopy &copy) override
+    {
+        if (log_file_) {
+            fprintf(log_file_, "# copy %llx -> %llx\n", (unsigned long long)copy.from,
+                    (unsigned long long)copy.to);
+        }
+        images_.copy_part(copy);
+    }
     void drop_image(uint64_t id) override { images_.drop(id); }
 
     void start_image_copy(uint64_t id) override
@@ -1102,6 +1167,15 @@ private:
 
     bool dispatch(ComputeInput &in) override
     {
+        if (log_file_) {
+            fprintf(log_file_, "# dispatch %016llx %ux%ux%u:", (unsigned long long)in.pipeline->id,
+                    in.grid[0], in.grid[1], in.grid[2]);
+            for (const BoundImage &b : in.bound_images) {
+                fprintf(log_file_, " %s%llx", b.written ? "w" : "r",
+                        (unsigned long long)b.view.image);
+            }
+            fprintf(log_file_, "\n");
+        }
         const GLuint program = get_compute_program(*in.pipeline);
         if (!program) {
             return false;
@@ -1851,7 +1925,8 @@ private:
     std::unique_ptr<RenderDoc> renderdoc_;
     GLint max_attribs_ = 16;
     GLint max_bindings_ = 16;
-    uint32_t draw_logs_ = 0;
+    FILE *log_file_ = nullptr;
+    uint32_t log_draws_ = 0, log_poll_ = 0;
     GLuint vao_ = 0;
     GLuint fbo_ = 0;
     GLuint clear_fbo_ = 0;

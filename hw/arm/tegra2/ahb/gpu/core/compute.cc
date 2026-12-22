@@ -46,6 +46,8 @@ enum : uint32_t {
     kTexHeaderLimit = 0x55f,
     kReportSemaphoreA = 0x6c0, /* address high, then low at 0x6c1 */
     kReportSemaphoreC = 0x6c2, /* payload */
+    kRenderEnableA = 0x554, /* address high, low, mode */
+    kRenderEnableC = 0x556,
     kReportSemaphoreD = 0x6c3, /* operation, triggers */
 };
 
@@ -248,6 +250,9 @@ protected:
             const uint64_t address = r.u64();
             completions_.emplace_back(address, int(r.u32()));
         }
+        /* All zero: never written. */
+        render_enabled_ = (!reg(kRenderEnableC) && !reg64(kRenderEnableA)) ||
+                          channel_.render_condition(reg64(kRenderEnableA), reg(kRenderEnableC));
         return r.ok();
     }
 
@@ -284,12 +289,17 @@ protected:
         case kReportSemaphoreD:
             report_semaphore(value);
             break;
+        case kRenderEnableC:
+            render_enabled_ = channel_.render_condition(reg64(kRenderEnableA), value);
+            break;
         default:
             break;
         }
     }
 
 private:
+    bool render_enabled_ = true;
+
     struct QmdEntry {
         bool scheduled = false;
         int dependence = 0;
@@ -444,6 +454,9 @@ private:
     /* Translate the grid's SM 8.x program and run it on the host renderer. */
     void dispatch(const QmdV3 &qmd)
     {
+        if (!render_enabled_) {
+            return;
+        }
         const uint64_t program = qmd.program_address();
         ComputeConstBuffers cbufs{};
         for (uint32_t i = 0; i < kConstantBufferCount; i++) {

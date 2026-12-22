@@ -295,9 +295,15 @@ static int guestfd_post_load(void *opaque, int version_id)
         case GuestFDHost:
             if (e->path_len) {
                 char *path = g_strndup((char *)e->path, e->path_len);
-                int fd = open(path, e->flags & ~(O_CREAT | O_TRUNC | O_EXCL),
-                              0);
+                const char *image = getenv("OUNCE_RESTORE_NAND");
+                int fd;
 
+                /* Tests of a snapshot use a copy of the storage it was saved with. */
+                if (image && g_str_has_suffix(path, ".img")) {
+                    g_free(path);
+                    path = g_strdup(image);
+                }
+                fd = open(path, e->flags & ~(O_CREAT | O_TRUNC | O_EXCL), 0);
                 if (fd < 0) {
                     error_report("semihosting: cannot reopen '%s' for "
                                  "guestfd %u: %s", path,

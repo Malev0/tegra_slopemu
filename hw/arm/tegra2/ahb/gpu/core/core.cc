@@ -53,8 +53,7 @@ void Core::submit(const TegraGpuChannelDesc &desc, uint32_t get, uint32_t put)
                                            desc.arch);
         channel->memory().set_observer(observer());
     }
-    images_.next_epoch();
-    buffers_.next_epoch();
+    memory_changed();
     channel->submit(desc.gpfifo_base, desc.gpfifo_entries, get, put);
     flush_visible();
     print_stats();

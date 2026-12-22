@@ -54,6 +54,8 @@ public:
     /* A semaphore release: whatever was rendered becomes visible in memory first. */
     bool release_write(uint64_t va, const void *buf, size_t len);
     uint64_t timestamp() const;
+    /* SET_RENDER_ENABLE: whether to run what follows, with @mode of the condition at @va. */
+    bool render_condition(uint64_t va, uint32_t mode);
     void log_unimp(const char *fmt, ...) __attribute__((format(printf, 2, 3)));
     /* Log each distinct message once. */
     void log_once(const char *fmt, ...) __attribute__((format(printf, 2, 3)));

@@ -115,6 +115,12 @@ public:
         images_.flush();
         buffers_.flush();
     }
+    /* Memory may have changed since it was last looked at: at new submissions and after waits. */
+    void memory_changed()
+    {
+        images_.next_epoch();
+        buffers_.next_epoch();
+    }
     void flush_visible()
     {
         targets_.flush_visible();

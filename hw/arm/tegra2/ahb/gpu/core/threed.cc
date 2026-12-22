@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <algorithm>
 #include <cstring>
+#include <chrono>
 #include <cstdio>
 #include <set>
 #include <unordered_map>
@@ -60,6 +61,8 @@ enum : uint32_t {
     kClearControl = 0x43e,
     kRtControl = 0x487,
     kSamplerBinding = 0x48d,
+    kRenderEnableA = 0x554, /* address high, low, mode */
+    kRenderEnableC = 0x556,
     kTexSamplerAddress = 0x557,
     kTexSamplerLimit = 0x559,
     kTexHeaderAddress = 0x55d,
@@ -177,7 +180,13 @@ protected:
             }
             break;
         case kClearSurface:
-            clear(value);
+            if (render_enabled_) {
+                clear(value);
+            }
+            break;
+        case kRenderEnableC:
+            draw_deferred(); /* the same mode again, but the memory may have changed */
+            render_enabled_ = channel_.render_condition(reg64(kRenderEnableA), value);
             break;
         case kReportSemaphoreD:
             report_semaphore(value);
@@ -279,6 +288,10 @@ protected:
                 const_buffers_[st][i].size = r.u32();
             }
         }
+        if (!reg(kRenderEnableC) && !reg64(kRenderEnableA)) {
+            set_reg(kRenderEnableC, 1); /* saved before it had a default */
+        }
+        render_enabled_ = channel_.render_condition(reg64(kRenderEnableA), reg(kRenderEnableC));
         return r.ok();
     }
 
@@ -313,6 +326,7 @@ private:
             set_default(0x458 + i, 1u << 6); /* vertex attributes constant */
         }
         set_default(0xdf, 1);    /* rasterize enable */
+        set_default(kRenderEnableC, 1); /* always */
         set_default(0x3eb, 1);   /* color target MRT enable */
         set_default(0x56e, 1);   /* framebuffer sRGB */
         set_default(0x4ba, 1);     /* depth write enable */
@@ -453,6 +467,9 @@ private:
 
     void draw(const DrawCall &call)
     {
+        if (!render_enabled_) {
+            return;
+        }
         uint32_t stages = 0;
         for (uint32_t i = 0; i < 6; i++) {
             if (reg(kPipeline0 + 0x10 * i) & 1) {
@@ -599,6 +616,7 @@ private:
         Core &core = channel_.core();
         ImageCache &images = core.images();
         in.uses_images = true;
+        trace_draw(in);
         if (!gather_indices(in) || !gather_vertex_streams(in)) {
             return;
         }
@@ -823,6 +841,46 @@ private:
     }
 
     /* Debug: T239_GPU_DRAW_DUMP=<dir> writes the inputs of the first draws there. */
+    /* T239_GPU_DRAW_TRACE=<file>: one record per draw, to compare the frames of a running game. */
+    static FILE *trace_file()
+    {
+        static FILE *f = [] {
+            const char *name = std::getenv("T239_GPU_DRAW_TRACE");
+            return name ? fopen(name, "wb") : nullptr;
+        }();
+        return f;
+    }
+    static uint64_t trace_time()
+    {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::system_clock::now().time_since_epoch()).count();
+    }
+    /* Reports are records with program 0. */
+    void trace_report(uint64_t va, uint64_t control, uint64_t value)
+    {
+        if (FILE *f = trace_file()) {
+            const uint64_t record[] = { trace_time(), 0, control, va, value, samples_passed_ };
+            fwrite(record, sizeof(record), 1, f);
+        }
+    }
+    void trace_draw(const DrawInput &in)
+    {
+        FILE *f = trace_file();
+        if (!f) {
+            return;
+        }
+        const uint64_t record[] = {
+            trace_time(),
+            in.pipeline->id,
+            in.call.count | uint64_t(in.call.instance_count) << 32,
+            in.call.index_address + in.call.first,
+            reg64(kRenderTarget0 + kRtAddressHigh) | uint64_t(reg(kRenderTarget0 + kRtFormat)) << 48,
+            (reg(kZetaEnable) ? reg64(kZeta) : 0) | uint64_t(reg(kDepthTestEnable) & 1) << 62 |
+                uint64_t(reg(kDepthWriteEnable) & 1) << 63,
+        };
+        fwrite(record, sizeof(record), 1, f);
+    }
+
     void debug_dump_draw(const DrawInput &in)
     {
         static const char *dir = std::getenv("T239_GPU_DRAW_DUMP");
@@ -1491,6 +1549,7 @@ private:
         const bool short_report = control & (1u << 28);
         const uint64_t va = reg64(kReportSemaphoreA);
 
+        trace_report(va, control, reg(kReportSemaphoreC));
         if (operation == 2) {
             report_counter((control >> 23) & 0x1f, short_report);
             return;
@@ -1540,6 +1599,7 @@ private:
 
     InlineToMemory i2m_;
     uint64_t samples_passed_ = 0;
+    bool render_enabled_ = true;
     DrawMode draw_mode_ = DrawMode::General;
     Topology topology_ = Topology::Points;
     bool draw_indexed_ = false;
