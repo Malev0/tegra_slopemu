@@ -235,6 +235,9 @@ typedef struct NvDisplayImage {
     uint32_t semaphore_ctl;
     uint32_t semaphore_payload_lo;
     uint32_t semaphore_payload_hi;
+    uint32_t acquire_handle;
+    uint32_t acquire_ctl;
+    uint32_t acquire_value;
     uint32_t notifier_handle;
     uint32_t notifier_ctl;
     NvDisplayBlend blend;
@@ -257,6 +260,14 @@ typedef struct NvDisplayScanout {
     bool maxwell_sectors;
 } NvDisplayScanout;
 
+#define MAX_HELD_UPDATES 8
+
+/* An update that waits for its turn behind the armed one. */
+typedef struct NvDisplayUpdate {
+    NvDisplayImage image;
+    bool interlocked;
+} NvDisplayUpdate;
+
 typedef struct NvDisplayWindow {
     NvDisplayImage pending;
     NvDisplayImage interlocked;
@@ -271,6 +282,8 @@ typedef struct NvDisplayWindow {
     int32_t latch_as_idx;     /* migration */
     bool latch_armed;
     bool latch_interlocked;
+    NvDisplayUpdate held[MAX_HELD_UPDATES]; /* after it, oldest first, all in latch_as */
+    uint32_t num_held;
     uint32_t present_control; /* not migrated: every update sets it */
     uint8_t pending_owner;
     uint8_t owner;
@@ -430,6 +443,10 @@ struct T239NvDisplayState {
 #define WIN_SEM_WRITE_AWAKEN           (1u << 14)
 #define WIN_SEM_PAYLOAD_64BIT          (1u << 15)
 #define WIN_SEM_SIZEOF                 16
+/* Wait for a semaphore before the image latches: vi2 gives the frame's syncpoint here. */
+#define NVC67E_SET_ACQ_SEMAPHORE_CONTROL 0x0330
+#define NVC67E_SET_ACQ_SEMAPHORE_VALUE  0x0334
+#define NVC67E_SET_CONTEXT_DMA_ACQ_SEMAPHORE 0x0338
 #define NVC67E_SET_CONTEXT_DMA_NOTIFIER 0x021c
 #define NVC67E_SET_NOTIFIER_CONTROL     0x0220
 #define NVC67E_SET_SIZE                 0x0224
@@ -617,7 +634,7 @@ static void release_rg_semaphores(T239NvDisplayState *s, unsigned head)
     }
 }
 
-static void window_latch(T239NvDisplayState *s, NvDisplayWindow *w);
+static bool window_latch(T239NvDisplayState *s, NvDisplayWindow *w, bool force);
 static void update_frame_period(T239NvDisplayState *s);
 
 /* Read the scanned-out surfaces again after this many frames without a latch. */
@@ -643,7 +660,7 @@ static void vblank_tick(void *opaque)
     s->regs[RG_DPCA(0) / 4] = (frames & 0xffff) << 16;
     s->regs[FE_EVT_HEAD0 / 4] |= HEAD_FRAME_EVENTS;
     for (unsigned i = 0; i < T239_NUM_WINDOWS; i++) {
-        window_latch(s, &s->windows[i]);
+        window_latch(s, &s->windows[i], false);
     }
     release_rg_semaphores(s, 0);
     update_irq(s);
@@ -1279,7 +1296,8 @@ static bool read_window(NvDisplayRender *render, const NvDisplayScanout *image,
 /*
  * Publish the window's release after the image and its immediate state
  * have latched. A Tegra context DMA can resolve to the host1x shim.
- * The acquire-and-release path needs a separate wait before latching.
+ * Acquiring this same semaphore first (WIN_SEM_SKIP_ACQUIRE clear) is not
+ * implemented; vi2 uses the separate one of window_acquired().
  */
 static void window_release_semaphore(T239NvDisplayState *s,
                                      const NvDisplayImage *image,
@@ -1711,26 +1729,69 @@ static void window_update(T239NvDisplayState *s, NvDisplayWindow *w,
     window_present(s, w, image, as, interlocked);
 }
 
-static void window_latch(T239NvDisplayState *s, NvDisplayWindow *w)
+/* Whether what the armed update waits for has happened, usually that the GPU drew the image. */
+static bool window_acquired(T239NvDisplayState *s, NvDisplayWindow *w)
 {
-    if (w->latch_armed) {
-        w->latch_armed = false;
-        window_update(s, w, &w->latch, w->latch_as, w->latch_interlocked);
+    const NvDisplayImage *image = &w->latch;
+    uint64_t offset = (image->acquire_ctl & 0xff) * WIN_SEM_SIZEOF;
+    uint64_t base, limit;
+    uint32_t value;
+
+    if (!image->acquire_handle ||
+        !resolve_ctxdma(s, w->latch_as, image->acquire_handle, w - s->windows + 1,
+                        &base, &limit, NULL) ||
+        offset + 3 > limit - base || !dma_read32(w->latch_as, base + offset, &value)) {
+        return true;
     }
+    return (int32_t)(value - image->acquire_value) >= 0;
+}
+
+static bool window_latch(T239NvDisplayState *s, NvDisplayWindow *w, bool force)
+{
+    NvDisplayImage image = w->latch;
+    AddressSpace *as = w->latch_as;
+    bool interlocked = w->latch_interlocked;
+
+    if (!w->latch_armed || (!force && !window_acquired(s, w))) {
+        return false;
+    }
+    w->latch_armed = w->num_held > 0;
+    if (w->latch_armed) {
+        w->latch = w->held[0].image;
+        w->latch_interlocked = w->held[0].interlocked;
+        w->num_held--;
+        memmove(w->held, w->held + 1, w->num_held * sizeof(w->held[0]));
+    }
+    window_update(s, w, &image, as, interlocked);
+    return true;
 }
 
 /*
- * Updates take effect at the next vertical blank unless they may tear. The
- * channel would stop at a second one until then; here it completes the first.
+ * Updates take effect at the next vertical blank after what they wait for,
+ * unless they may tear. The channel would stop at a second one until then; here
+ * it completes the first, or holds the second if the first still has to wait.
  */
 static void window_queue_update(T239NvDisplayState *s, NvDisplayWindow *w,
                                 const NvDisplayImage *image, AddressSpace *as,
                                 bool interlocked)
 {
-    window_latch(s, w);
     if (!s->frame_period_ns ||
         PRESENT_BEGIN_MODE(w->present_control) != PRESENT_NON_TEARING) {
+        while (window_latch(s, w, true)) {
+        }
         window_update(s, w, image, as, interlocked);
+        return;
+    }
+    if (w->num_held == MAX_HELD_UPDATES || (w->latch_armed && as != w->latch_as)) {
+        while (window_latch(s, w, true)) {
+        }
+    }
+    while (window_latch(s, w, false)) {
+    }
+    if (w->latch_armed) {
+        w->held[w->num_held].image = *image;
+        w->held[w->num_held].interlocked = interlocked;
+        w->num_held++;
         return;
     }
     w->latch = *image;
@@ -1789,6 +1850,15 @@ static void window_method(T239NvDisplayState *s, NvDisplayWindow *w,
         break;
     case NVC67E_SET_SEMAPHORE_RELEASE_HI:
         image->semaphore_payload_hi = data;
+        break;
+    case NVC67E_SET_CONTEXT_DMA_ACQ_SEMAPHORE:
+        image->acquire_handle = data;
+        break;
+    case NVC67E_SET_ACQ_SEMAPHORE_CONTROL:
+        image->acquire_ctl = data;
+        break;
+    case NVC67E_SET_ACQ_SEMAPHORE_VALUE:
+        image->acquire_value = data;
         break;
     case NVC67E_SET_CONTEXT_DMA_NOTIFIER:
         image->notifier_handle = data;
@@ -2359,6 +2429,7 @@ static int t239_nvdisplay_window_pre_load(void *opaque)
     g_free(w->pixels);
     w->pixels = NULL;
     w->latch_armed = false;
+    w->num_held = 0;
     return 0;
 }
 
@@ -2399,6 +2470,7 @@ static int t239_nvdisplay_image_pre_load(void *opaque)
     NvDisplayImage *image = opaque;
 
     image->scan_direction = 0;
+    image->acquire_handle = 0;
     return 0;
 }
 
@@ -2416,6 +2488,26 @@ static const VMStateDescription vmstate_t239_nvdisplay_scan_direction = {
     .needed = t239_nvdisplay_scan_direction_needed,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32(scan_direction, NvDisplayImage),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static bool t239_nvdisplay_acquire_needed(void *opaque)
+{
+    NvDisplayImage *image = opaque;
+
+    return image->acquire_handle;
+}
+
+static const VMStateDescription vmstate_t239_nvdisplay_acquire = {
+    .name = "t239-nvdisplay-image/acquire",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = t239_nvdisplay_acquire_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(acquire_handle, NvDisplayImage),
+        VMSTATE_UINT32(acquire_ctl, NvDisplayImage),
+        VMSTATE_UINT32(acquire_value, NvDisplayImage),
         VMSTATE_END_OF_LIST()
     },
 };
@@ -2446,6 +2538,7 @@ static const VMStateDescription vmstate_t239_nvdisplay_image = {
     },
     .subsections = (const VMStateDescription * const []) {
         &vmstate_t239_nvdisplay_scan_direction,
+        &vmstate_t239_nvdisplay_acquire,
         NULL
     },
 };
@@ -2467,6 +2560,45 @@ static const VMStateDescription vmstate_t239_nvdisplay_latch = {
         VMSTATE_BOOL(latch_interlocked, NvDisplayWindow),
         VMSTATE_INT32(latch_as_idx, NvDisplayWindow),
         VMSTATE_STRUCT(latch, NvDisplayWindow, 1, vmstate_t239_nvdisplay_image, NvDisplayImage),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static bool t239_nvdisplay_held_needed(void *opaque)
+{
+    NvDisplayWindow *w = opaque;
+
+    return w->num_held;
+}
+
+static const VMStateDescription vmstate_t239_nvdisplay_update = {
+    .name = "t239-nvdisplay-update",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_STRUCT(image, NvDisplayUpdate, 1, vmstate_t239_nvdisplay_image, NvDisplayImage),
+        VMSTATE_BOOL(interlocked, NvDisplayUpdate),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static bool t239_nvdisplay_held_valid(void *opaque, int version_id)
+{
+    NvDisplayWindow *w = opaque;
+
+    return w->num_held <= MAX_HELD_UPDATES;
+}
+
+static const VMStateDescription vmstate_t239_nvdisplay_held = {
+    .name = "t239-nvdisplay-window/held",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = t239_nvdisplay_held_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(num_held, NvDisplayWindow),
+        VMSTATE_VALIDATE("held updates", t239_nvdisplay_held_valid),
+        VMSTATE_STRUCT_ARRAY(held, NvDisplayWindow, MAX_HELD_UPDATES, 1,
+                             vmstate_t239_nvdisplay_update, NvDisplayUpdate),
         VMSTATE_END_OF_LIST()
     },
 };
@@ -2498,6 +2630,7 @@ static const VMStateDescription vmstate_t239_nvdisplay_window = {
     },
     .subsections = (const VMStateDescription * const []) {
         &vmstate_t239_nvdisplay_latch,
+        &vmstate_t239_nvdisplay_held,
         NULL
     },
 };
