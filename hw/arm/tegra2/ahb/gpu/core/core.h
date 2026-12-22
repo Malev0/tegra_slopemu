@@ -115,6 +115,12 @@ public:
         images_.flush();
         buffers_.flush();
     }
+    void flush_host(const uint64_t *runs, size_t count)
+    {
+        targets_.flush();
+        images_.flush_host(runs, count);
+        buffers_.flush();
+    }
     /* Memory may have changed since it was last looked at: at new submissions and after waits. */
     void memory_changed()
     {

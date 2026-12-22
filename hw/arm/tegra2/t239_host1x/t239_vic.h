@@ -12,6 +12,8 @@
 
 typedef struct T239VicState {
     uint32_t regs[T239_VIC_NUM_METHODS];
+    uint64_t thumbnail;       /* Last recorder thumbnail: address, host time in us */
+    int64_t thumbnail_time;
 } T239VicState;
 
 void t239_vic_method(T239VicState *s, AddressSpace *as, uint32_t method, uint32_t v);

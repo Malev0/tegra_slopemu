@@ -654,6 +654,18 @@ void tegra_gpu_flush_all(void)
     }
 }
 
+void tegra_gpu_flush_host(const uint64_t *runs, size_t count)
+{
+    std::vector<Core *> cores;
+    {
+        std::lock_guard lock(tegra_gpu::g_cores_mutex);
+        cores = tegra_gpu::g_cores;
+    }
+    for (Core *c : cores) {
+        c->flush_host(runs, count);
+    }
+}
+
 bool tegra_gpu_core_init_gl(TegraGpuCore *core, const char *drm_device)
 {
     return core->core.init_gl(drm_device ? drm_device : "");

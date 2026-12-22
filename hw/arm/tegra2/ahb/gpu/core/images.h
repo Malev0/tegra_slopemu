@@ -237,6 +237,8 @@ public:
 
     /* See RenderTargetCache. */
     void flush();
+    /* Only what is in these ranges of host memory: pairs of address and length. */
+    void flush_host(const uint64_t *runs, size_t count);
     void flush_visible();
     bool start_copy(const void *host, uint32_t row_bytes, uint32_t height,
                     uint32_t block_height_log2, uint32_t &stride);

@@ -110,6 +110,12 @@ void tegra_gpu_core_submit(TegraGpuCore *core, const TegraGpuChannelDesc *desc,
 void tegra_gpu_flush_all(void);
 
 /*
+ * The same for @count ranges of guest RAM only, given as pairs of host address
+ * and length. Much cheaper when another device reads one surface.
+ */
+void tegra_gpu_flush_host(const uint64_t *runs, size_t count);
+
+/*
  * If a renderer holds the current contents of the block linear surface of
  * 32-bit pixels at @host (its first byte in guest RAM), copy its first @height
  * rows of @row_bytes bytes to a buffer and return that, tightly packed rows of

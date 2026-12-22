@@ -47,6 +47,9 @@
 #include "target/arm/cpu.h"
 #include "hw/qdev-properties.h"
 #include "qemu/timer.h"
+#include "qemu/main-loop.h"
+#include "qemu/rcu.h"
+#include "sysemu/runstate.h"
 #include "t239_host1x.h"
 #include "t239_host1x_channel.h"
 #include "../t239_smmu/t239_smmu.h"
@@ -103,6 +106,9 @@ struct T239Host1xSyncState {
     MemoryRegion shim;        /* syncpoint shim: T239_HOST1X_SHIM_STRIDE per syncpoint */
     unsigned shim_logs;
     DeviceState *smmu;
+    QemuThread thread;        /* Runs the channels, with the BQL held between long jobs */
+    QemuCond work, idle;
+    bool busy;                /* A channel runs */
     QEMUTimer *resume;        /* Continues restored channels once the VM runs */
 
     uint32_t syncpt[NUM_SYNCPTS];
@@ -154,8 +160,65 @@ static void channel_kick(T239Host1xSyncVm *vm, unsigned n)
     T239Host1xChannel *ch = &vm->ch[n];
 
     if (vm->s->smmu && !(vm->regs[(n * 0x100 + CH_DMACTRL) / 4] & CH_DMACTRL_STOP)) {
-        t239_host1x_channel_run(ch, channel_reg64(vm, n, CH_DMAPUT));
+        ch->kicked = true;
+        qemu_cond_signal(&vm->s->work);
     }
+}
+
+static void *channel_thread(void *opaque)
+{
+    T239Host1xSyncState *s = opaque;
+
+    rcu_register_thread();
+    bql_lock();
+    for (;;) {
+        bool any = false;
+
+        for (unsigned n = 0; n < T239_HOST1X_NUM_VMS * NUM_CHANNELS; n++) {
+            T239Host1xChannel *ch = &s->ch[n];
+
+            if (ch->kicked) {
+                ch->kicked = false;
+                s->busy = any = true;
+                t239_host1x_channel_run(ch, channel_reg64(ch->opaque, ch->index, CH_DMAPUT));
+            }
+        }
+        if (!any) {
+            s->busy = false;
+            qemu_cond_broadcast(&s->idle);
+            qemu_cond_wait_bql(&s->work);
+        }
+    }
+    return NULL;
+}
+
+/* Wait, with the BQL held, until the channels have run as far as they can. */
+static void channels_drain(T239Host1xSyncState *s)
+{
+    for (;;) {
+        bool any = s->busy;
+
+        for (unsigned n = 0; n < T239_HOST1X_NUM_VMS * NUM_CHANNELS && !any; n++) {
+            any = s->ch[n].kicked;
+        }
+        if (!any) {
+            return;
+        }
+        qemu_cond_wait_bql(&s->idle);
+    }
+}
+
+static void channels_vm_state_changed(void *opaque, bool running, RunState state)
+{
+    if (!running) {
+        channels_drain(opaque);
+    }
+}
+
+static int t239_host1x_sync_pre_save(void *opaque)
+{
+    channels_drain(opaque);
+    return 0;
 }
 
 /* Latches pending syncpoints into each VM's status and updates the lines. */
@@ -303,6 +366,7 @@ static void host1x_vm_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
             unsigned c = off / 0x100;
 
             if ((off & 0xff) == CH_DMACTRL && (v & CH_DMACTRL_GET_RST)) {
+                channels_drain(s);
                 memset(&vm->ch[c].get, 0, sizeof(vm->ch[c]) - offsetof(T239Host1xChannel, get));
                 vm->ch[c].get = channel_reg64(vm, c, (v & CH_DMACTRL_INIT_GET) ? CH_DMAPUT
                                                                              : CH_DMASTART);
@@ -380,6 +444,7 @@ static void t239_host1x_sync_reset(DeviceState *dev)
 {
     T239Host1xSyncState *s = T239_HOST1X_SYNC(dev);
 
+    channels_drain(s);
     memset(s->syncpt, 0, sizeof(s->syncpt));
     for (unsigned n = 0; n < T239_HOST1X_NUM_VMS; n++) {
         memset(s->vm[n].regs, 0, APERTURE_SIZE);
@@ -449,6 +514,7 @@ static const VMStateDescription vmstate_t239_host1x_sync = {
     .name = "t239-host1x-sync",
     .version_id = 3,
     .minimum_version_id = 1,
+    .pre_save = t239_host1x_sync_pre_save,
     .post_load = t239_host1x_sync_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(syncpt, T239Host1xSyncState, NUM_SYNCPTS),
@@ -503,6 +569,11 @@ static void t239_host1x_sync_realize(DeviceState *dev, Error **errp)
     memory_region_init_io(&s->shim, OBJECT(dev), &host1x_shim_ops, s, "t239-syncpt-shim",
                           T239_HOST1X_SHIM_SIZE);
     sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->shim);
+    qemu_cond_init(&s->work);
+    qemu_cond_init(&s->idle);
+    qemu_thread_create(&s->thread, "host1x", channel_thread, s, QEMU_THREAD_DETACHED);
+    /* Stop after the GPU, whose last jobs can let a channel go on. */
+    qemu_add_vm_change_state_handler_prio(channels_vm_state_changed, s, -1);
     s->resume = timer_new_ns(QEMU_CLOCK_VIRTUAL, t239_host1x_resume, s);
 }
 

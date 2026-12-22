@@ -25,6 +25,7 @@
 #include "t239_vic.h"
 
 #define CLASS_HOST1X          0x01
+#define CLASS_NVENC           0x21
 #define CLASS_VIC             0x5d
 
 /* Host1x class methods (word offsets) */
@@ -124,6 +125,8 @@ static bool class_write(T239Host1xChannel *ch, uint32_t reg, uint32_t v)
     } else if (reg == THI_METHOD1) {
         if (ch->class_id == CLASS_VIC) {
             t239_vic_method(&ch->vic, ch->as, ch->method << 2, v);
+        } else if (ch->class_id == CLASS_NVENC) {
+            t239_nvenc_method(&ch->nvenc, ch->as, ch->method << 2, v);
         } else {
             CHLOG(ch, "class 0x%x method 0x%x = 0x%08x", ch->class_id, ch->method << 2, v);
         }

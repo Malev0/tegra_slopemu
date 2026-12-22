@@ -9,6 +9,7 @@
 
 /* See tegra_gpu_flush_all() in ahb/gpu/core/gpu_core.h. */
 void tegra_gpu_flush_all(void);
+void tegra_gpu_flush_host(const uint64_t *runs, size_t count);
 
 /* Read a surface the GPU rendered, see gpu_core.h. */
 const uint8_t *tegra_gpu_read_surface(const void *host, uint32_t row_bytes, uint32_t height,

@@ -37,6 +37,7 @@
 #include "qemu/osdep.h"
 #include "qemu/log.h"
 #include "qemu/bswap.h"
+#include "qemu/main-loop.h"
 #include "sysemu/dma.h"
 #include "tegra_block_linear.h"
 #include "t239_vic.h"
@@ -87,6 +88,17 @@ typedef struct VicSurface {
     bool opaque;              /* No alpha channel */
 } VicSurface;
 
+#define THUMBNAIL_WIDTH 320
+
+/* Jobs repeat every frame: log only the first few of each kind. */
+#define vic_log(...) do {                               \
+        static unsigned logs;                           \
+        if (logs < 16) {                                \
+            logs++;                                     \
+            qemu_log_mask(LOG_UNIMP, "t239-vic: " __VA_ARGS__); \
+        }                                               \
+    } while (0)
+
 static bool surface_init(VicSurface *sf, uint32_t addr, uint32_t format, uint32_t size)
 {
     uint64_t a = (uint64_t)addr << 8;
@@ -103,8 +115,8 @@ static bool surface_init(VicSurface *sf, uint32_t addr, uint32_t format, uint32_
     if ((pixel != FORMAT_RGBA8 && pixel != FORMAT_BGRA8 && pixel != FORMAT_RGBX8) ||
         !addr || sf->block_height > 5 ||
         sf->width > MAX_DIMENSION || sf->height > MAX_DIMENSION) {
-        qemu_log_mask(LOG_UNIMP, "t239-vic: surface 0x%" PRIx64 " format 0x%08x %ux%u not modelled\n",
-                      sf->addr, format, sf->width, sf->height);
+        vic_log("surface 0x%" PRIx64 " format 0x%08x %ux%u not modelled\n",
+                sf->addr, format, sf->width, sf->height);
         return false;
     }
     if (sf->linear) {
@@ -241,6 +253,34 @@ static void vic_execute_yuv(T239VicState *s, AddressSpace *as, const uint32_t *c
     }
 }
 
+/* Have the GPU write back what it rendered to a surface. */
+static void flush_surface(AddressSpace *as, const VicSurface *sf)
+{
+    g_autoptr(GArray) runs = g_array_new(false, false, sizeof(uint64_t));
+
+    RCU_READ_LOCK_GUARD();
+    for (uint64_t done = 0; done < sf->size;) {
+        hwaddr offset, length = sf->size - done;
+        MemoryRegion *mr = address_space_translate(as, sf->addr + done, &offset, &length, false,
+                                                   MEMTXATTRS_UNSPECIFIED);
+        uint64_t *last = runs->len ? &g_array_index(runs, uint64_t, runs->len - 2) : NULL;
+        uint64_t run[2];
+
+        if (!length || !memory_region_is_ram(mr)) {
+            break;
+        }
+        run[0] = (uintptr_t)memory_region_get_ram_ptr(mr) + offset;
+        run[1] = length;
+        if (last && last[0] + last[1] == run[0]) {
+            last[1] += length;
+        } else {
+            g_array_append_vals(runs, run, 2);
+        }
+        done += length;
+    }
+    tegra_gpu_flush_host((const uint64_t *)runs->data, runs->len / 2);
+}
+
 static void vic_execute(T239VicState *s, AddressSpace *as)
 {
     const MemTxAttrs attrs = MEMTXATTRS_UNSPECIFIED;
@@ -253,8 +293,6 @@ static void vic_execute(T239VicState *s, AddressSpace *as)
     uint32_t left, right, top, bottom;
     bool yuv;
 
-    /* The GPU writes its render targets back lazily. */
-    tegra_gpu_flush_all();
     if (dma_memory_read(as, config, cfg, sizeof(cfg), attrs) != MEMTX_OK) {
         qemu_log_mask(LOG_GUEST_ERROR, "t239-vic: cannot read config 0x%" PRIx64 "\n", config);
         return;
@@ -263,7 +301,7 @@ static void vic_execute(T239VicState *s, AddressSpace *as)
         cfg[i] = le32_to_cpu(cfg[i]);
     }
     if (!(cfg[CFG_SLOT0] & 1)) {
-        qemu_log_mask(LOG_UNIMP, "t239-vic: slot 0 disabled, nothing composed\n");
+        vic_log("slot 0 disabled, nothing composed\n");
         return;
     }
     if (!surface_init(&src, s->regs[VIC_SLOT0_LUMA / 4], cfg[CFG_SLOT_FORMAT], cfg[CFG_SLOT_SIZE])) {
@@ -282,10 +320,30 @@ static void vic_execute(T239VicState *s, AddressSpace *as)
                              cfg[CFG_OUT_SIZE])) {
         return;
     }
-    qemu_log_mask(LOG_UNIMP, "t239-vic: blit 0x%" PRIx64 " %ux%u -> 0x%" PRIx64 " %ux%u%s\n",
-                  src.addr, src.width, src.height, dst.addr, dst.width, dst.height,
-                  yuv ? " YUV" : "");
+    vic_log("blit 0x%" PRIx64 " %ux%u -> 0x%" PRIx64 " %ux%u%s\n", src.addr, src.width,
+            src.height, dst.addr, dst.width, dst.height, yuv ? " YUV" : "");
 
+    /*
+     * The gameplay recorder has a thumbnail made of every frame. No video
+     * comes out of it (see t239_nvenc.c), so unlike the hardware make only two
+     * a second in the same place; reading the frames back would slow the game.
+     */
+    if (yuv && dst.width <= THUMBNAIL_WIDTH) {
+        int64_t now = g_get_monotonic_time();
+
+        if (s->thumbnail == dst.addr && now - s->thumbnail_time < G_USEC_PER_SEC / 2) {
+            return;
+        }
+        s->thumbnail = dst.addr;
+        s->thumbnail_time = now;
+    }
+
+    /*
+     * The GPU writes its render targets back lazily. This is costly, so only
+     * jobs that get this far pay for it: the gameplay recorder converts every
+     * frame to a format for the video encoder that is not modelled.
+     */
+    flush_surface(as, &src);
     src_data = g_malloc(src.size);
     if (dma_memory_read(as, src.addr, src_data, src.size, attrs) != MEMTX_OK) {
         qemu_log_mask(LOG_GUEST_ERROR, "t239-vic: cannot read the source\n");
@@ -351,7 +409,13 @@ void t239_vic_method(T239VicState *s, AddressSpace *as, uint32_t method, uint32_
     if (method == VIC_EXECUTE) {
         int64_t begin = t239_perf_begin();
 
+        /*
+         * This waits for the GPU and moves whole images: let the CPUs go on.
+         * Only the channel's thread changes the registers.
+         */
+        bql_unlock();
         vic_execute(s, as);
+        bql_lock();
         t239_perf_end(T239_PERF_VIC, begin);
     }
 }

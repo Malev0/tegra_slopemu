@@ -1076,6 +1076,31 @@ void ImageCache::flush()
     }
 }
 
+void ImageCache::flush_host(const uint64_t *runs, size_t count)
+{
+    if (!dirty_images_.load(std::memory_order_relaxed)) {
+        return;
+    }
+    std::lock_guard lock(mutex_);
+    const TegraGpuHost &host = core_.host();
+    const std::vector<Image *> dirty = dirty_list_;
+    for (Image *image : dirty) {
+        bool overlaps = false;
+        for (size_t j = 0; j < image->runs.size() && !overlaps; j += 2) {
+            const uint64_t len = image->runs[j + 1];
+            const auto begin = reinterpret_cast<uintptr_t>(
+                host.phys_ram_ptr(host.opaque, image->runs[j], len, false));
+            for (size_t i = 0; i < count && !overlaps; i++) {
+                overlaps = !begin || (begin < runs[2 * i] + runs[2 * i + 1] &&
+                                      runs[2 * i] < begin + len);
+            }
+        }
+        if (overlaps) {
+            write_back(*image, "other device");
+        }
+    }
+}
+
 void ImageCache::flush_visible()
 {
     if (!dirty_images_.load(std::memory_order_relaxed)) {
