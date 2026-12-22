@@ -1100,6 +1100,10 @@ orphaned contents at boot, hence the staging in Contents/pending.
 - Settings' System page aborts with 2002-3001 on `titles`, because
   `IsExFatSupported` is not implemented there. `stock-fidelity` has it (stock
   always answers yes).
+- GameChat opens from C up to its Nintendo Account sign-in, with no rejected
+  programs on the way.
+- Runs without a display are silent (`-Sound` turns sound on).
+- Game card support (a stub card) is on hold at the user's request.
 
 ## Next steps, in order
 

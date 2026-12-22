@@ -11,7 +11,9 @@ param(
     [long]$CntFrq = 31250000,
     [string]$Debug = "guest_errors,unimp",
     [switch]$Hidden,
+    # Open the display window. Without it the guest's sound is off too, unless -Sound is given.
     [switch]$ShowDisplay,
+    [switch]$Sound,
     # Extra QEMU arguments, e.g. "-dfilter 0xd06c0000+0x200000".
     [string]$Extra = "",
     [int]$AsidSlots = 32,
@@ -72,6 +74,10 @@ if ($ShowDisplay) {
     $qemuArgs += @("-display", "sdl3", "-serial", "mon:stdio")
 } else {
     $qemuArgs += "-nographic"
+}
+if (-not $ShowDisplay -and -not $Sound) {
+    # The guest keeps playing at its usual rate, into nothing.
+    $qemuArgs += @("-audiodev", "none,id=silent", "-global", "t239-ape-audio.audiodev=silent")
 }
 if ($Incoming) {
     $qemuArgs += @("-incoming", "defer")

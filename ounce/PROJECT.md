@@ -159,7 +159,8 @@ See "Building" in PLAN.md for the full commands. In short:
 - Cold boot with `& ounce\run-mesosphere-virt.ps1 -ColdBoot -Hidden`.
   The launcher waits for the Mesosphère banner. Use `-WaitFor <regex>`
   for a later guest milestone or `-WaitFor ''` when booting paused.
-  Use `-ShowDisplay` for the SDL display.
+  Use `-ShowDisplay` for the SDL display. Without it the sound is off as well;
+  `-Sound` turns it on.
 - The window's Joy-Con menu has every button of both controllers, and "Keep
   buttons open" leaves them in a panel. HOME is the Home key, capture F2 and C
   (GameChat) F3. `tools/pad.py` presses them from a script.
