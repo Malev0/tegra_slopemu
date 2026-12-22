@@ -6,6 +6,8 @@ param(
     [string]$Qemu = (Join-Path (Split-Path -Parent $PSScriptRoot) "build\qemu-system-aarch64.exe"),
     [string]$Msys = "C:\msys64\ucrt64\bin",
     [int]$Cpus = 4,
+    # Must match the kernel's MainMemorySize, and the snapshot's machine.
+    [string]$Memory = "4G",
     [string]$Cpu = "max",
     # The firmware converts time using a 31.25 MHz generic timer.
     [long]$CntFrq = 31250000,
@@ -57,7 +59,7 @@ $qemuArgs = @(
     "-accel", "tcg,thread=multi,asid-tlb-slots=$AsidSlots",
     "-cpu", "$Cpu,cntfrq=$CntFrq",
     "-smp", "$Cpus",
-    "-m", "4G",
+    "-m", $Memory,
     "-kernel", $Image,
     "-semihosting-config", "enable=on,target=native,userspace=on",
     "-nic", "none",

@@ -1132,8 +1132,46 @@ orphaned contents at boot, hence the staging in Contents/pending.
 - Draws no longer hash the shader code, format log lines or check GL errors
   each time (`T239_GPU_GL_CHECK=1` checks every draw).
 
+### Switch 1 games (2026-12-21)
+
+Goal: start a Switch 1 game from the user's own card image. How a console does it
+([SwitchBrew](https://switchbrew.org/wiki/Switch_2:_Compatibility_Mode)):
+
+- The loader puts three modules between main and the sdk modules: `compat0`
+  (patches for single games), `compat1` (sdk hooks) and `compat2` (a new NVN,
+  OpenGL and Vulkan driver with its shader compiler). They are in system program
+  0x0400000000000837 (0x0400000000000843 for 32-bit games).
+- A parameter block follows the program arguments: the sdk names of each module
+  and four control words from ApplicationCompatibilityInfo.json (system data 0848,
+  about 1000 games).
+- The process also gets cores 0-5 and svcs 0x54 and 0x80.
+- `cmptldr` (0x0400000000000052) patches the code of some games through `ldr:cmpt`.
+
+Ozone branch `nx-compat` does this in our loader, except the control words (zero)
+and `ldr:cmpt`. It tells Switch 1 games by program id (0x01...), because our pm
+does not know the platform. Not run with a game yet.
+
+Its kernel uses 8 GiB (4864 MiB for games); start it with `-Memory 8G`. HOME
+boots with it. Expect Switch 1 surfaces in the older GOB layout: ounce-emu found
+bit 24 of texture header word 2 marks it for textures.
+
+Game card commands of Switch 2 (stock ns and FS 23.0.1):
+
+- IDeviceOperator has only 300-304, 501 and 800. 800 OpenStorageDeviceManager(3)
+  is the game card. An unknown command closes the session.
+- IStorageDeviceManager: 0 IsInserted, 1 IsHandleValid, 10 OpenOperator,
+  20 OpenDevice. IStorageDeviceOperator: 0 Operate, 10 OperateOut. The handle is
+  Operate(4), IsInserted, then OperateOut(2).
+- fsp-srv 30 and 31 are as on Switch 1. Opening the normal or secure area switches
+  the card's mode and changes the handle; an old handle gives 2002-2960 or 2961.
+
+Snapshots reopen the NAND image by the path saved in them. Save a checkpoint while
+it runs on `nand/nand.img`, and keep a copy to restore from.
+
 ## Next steps, in order
 
+0. Start a Switch 1 game from a card image: finish the card support (Ozone branch
+   `game-card`), merge it with `nx-compat`, then follow the game's start.
 1. Run the GameChat compute programs that choose between several pointers. They
    are skipped now, which is safe; GameChat itself is untested.
 2. Performance of games. HOME runs at 60 fps. Needed: a title that may
