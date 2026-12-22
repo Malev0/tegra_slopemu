@@ -486,7 +486,7 @@ private:
         DrawInput in;
         in.pipeline = &pipeline;
         in.pipeline_owner = pipeline.shared_from_this();
-        in.regs = regs();
+        in.regs = snapshot();
         in.call = call;
 
         RenderTargetCache &targets = core.targets();
