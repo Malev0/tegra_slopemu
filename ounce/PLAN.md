@@ -1366,9 +1366,15 @@ sources, build it from scratch: stale objects gave a kernel that did not start.
 3. Performance: 20 to 30 fps in heavy scenes, stalls when shaders first link,
    dips when the camera turns.
 4. Video: decode with NVDEC; VIC output format 0x44 (NV12).
-5. Package the kaihen branch: its own image and launcher, PROJECT.md. Untested:
-   homebrew through a Switch 2 game, the attach module.
-6. Replace guessed firmware values with those of the console dump (item 3 below).
+5. kaihen branch (setup: SETUP.md). Untested: homebrew through a Switch 2 game, the
+   attach module.
+6. Firmware accuracy. Done from the console dump: clock flags, rates and errors,
+   application threads (300), zeroed reply padding, FS error numbers through ectx:w,
+   the SD card accepted by ns, boot partitions, no old device operator commands.
+   Left: the system content list (ours 1, a console 150), clock limits of three
+   devices, about 60 fs commands, `fs:stcfg`, device operator command 500, SD manager
+   operations 1, 8, 9, 14, 16, 20 and 21 (not supported here), boost mode clocks.
+   FS error numbers run behind a console's: FS there also numbers errors it handles.
 7. HOME details: slow user page, Edit Icon preview, Quick Settings sleep, power
    off, restart, empty recorded clips.
 
@@ -1402,8 +1408,7 @@ The firmware is 23.0.1 although homebrew shows 20.0.0.
    (2026-0002), GetFsVariant 2, BIS partition sizes, FS stack usage and the clkrst
    state tables. Still different from stock:
    - spl: fs uses private commands from 100000 instead of key slots.
-   - fs: about 60 commands missing, `fs:stcfg` missing, IDeviceOperator still
-     serves commands Switch 2 removed (0-117, 400-402); 820, 830 and 831 are new.
+   - fs: about 60 commands missing, `fs:stcfg` missing; 820, 830 and 831 are new.
    - bpmpmr: some per-device clock ranges are guesses.
    - pm: unsafe reserve, applet transfer memories, start-up boost and thread
      targets are guesses.

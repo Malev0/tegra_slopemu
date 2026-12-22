@@ -1,7 +1,7 @@
 # Switch 2 ("Ounce") research emulator: project guide
 
-Read this first, then `PLAN.md` in this folder (current status, findings and next
-steps). This file explains what the project is, how the pieces fit, and the
+To set the emulator up, follow [SETUP.md](../SETUP.md). To work on it, read this first,
+then `PLAN.md` in this folder (current status, findings and next steps). This file explains what the project is, how the pieces fit, and the
 things that are not obvious from the code.
 
 ## Goal and approach
@@ -18,9 +18,7 @@ system as possible**, for research into how the system works.
 - Behaviour is matched to the console, not approximated. When guessing is
   unavoidable (memory carveouts, pool sizes, partition order), mark it
   provisional in code comments and in PLAN.md.
-- Current milestone: stock HOME menu rendering with CPU rendering. Full Ampere
-  GPU emulation is deferred; implement only the GPU behaviour the firmware
-  needs to get there.
+- HOME, the system applets and Switch 1 games run, drawn by the PC's graphics card.
 
 "Ounce" is the Switch 2's internal platform name (`ATMOSPHERE_BOARD_NINTENDO_OUNCE`,
 board `ounce-bee-001`, CPU Cortex-A78C). The SoC is NVIDIA T239 with an Ampere
@@ -34,7 +32,7 @@ not committed):
 | Folder | What it is |
 |---|---|
 | `tegra_slopemu_fork` | QEMU 9.1.1 fork (branch `slop`). T239 device models under `hw/arm/tegra2/`, the virt-board changes in `hw/arm/virt.c`. The `ounce/` folder holds the plan, launch scripts and tools. Fork of alula/tegra_slopemu; remote `fork` = Malev0/tegra_slopemu. |
-| `Ozone` | Atmosphère fork with Ounce support: Mesosphère kernel (qemu-virt board) and the reimplemented system modules under `stratosphere/`. Fork of alula/Ozone; remote `fork` = Malev0/Ozone. |
+| `Ozone` | Atmosphère fork with Ounce support: Mesosphère kernel (qemu-virt board) and the reimplemented system modules under `stratosphere/`. Fork of alula/Ozone; remote `fork` = Malev0/Ozone. Branches: `master` has only the console's behaviour, `nx-compat` adds installing titles from the PC and `romfs-override`, `kaihen` adds what kaiHEN needs to `nx-compat`. Carry fixes between them by cherry-picking: a merge of `master` would remove the extras. |
 | `libnx-ounce`, `libnx-ounce-stage` | libnx for Ounce, used **only** to build Ozone, via `LIBNX=`. Never `make install` it. |
 | `fsdump` | A kaiHEN homebrew app that dumped FS's memory on the real console. Built with **libounce** (homebrew for the console uses libounce, not libnx-ounce). |
 
@@ -104,6 +102,10 @@ table 75 s into the boot, useful for deadlocks).
   (`title=` names it) and `nand/<name>.img`, and runs on a copy, `nand/session.img`.
   Each console is a new QEMU started by `console-launch.ps1`; Machine > Shut down
   console returns to the launcher, Quit ends both (`ui/sdl3-launcher.cc`).
+- "Install or remove titles" runs `title-manager.ps1`, which uses `tools/nand_install.py` on
+  `nand/nand.img`: `add` stages NSPs in USER:/Contents/pending, `remove` drops a staged title or
+  leaves `<application id>.remove` there. boot_ounce's `install_titles` variant does the rest at
+  the next cold boot, through ncm, es and ns. Tickets are checked by the stock es.
 - The Game card menu mounts and demounts an .xci at any time, as does the machine
   property `t239-game-card`. `semihosting/game-card.c` answers for the slot's file
   (line 5 of `ounce-hostfs.cfg`) and keeps the choice in `ounce/gamecard.txt`. The
@@ -149,6 +151,21 @@ table 75 s into the boot, useful for deadlocks).
   four emulated Cortex-A9 cores (`hw/arm/tegra2/t239_ape`).
 - **Memory pools**: the qemu-virt board's pool split (see "Guest RAM") is a
   guess sized to let HOME and Overlay start.
+
+## Firmware accuracy
+
+`console-dumper` runs the same calls on a console and in the emulator; compare the two
+results to find what differs. Code comments mark each behaviour [STOCK] or [NOT STOCK].
+
+- **FS error numbers.** From fsp-srv command 1400 on, stock FS registers each error it raises
+  (2002-1000 and above; lower ones are ordinary answers) with glue's `ectx:w`, and returns it
+  with bit 31 set and the context number in bits 22 to 30. Ours does the same when it replies
+  with an error (`fssrv_emulator_error_context.cpp`). The numbers come from the stock service,
+  but FS on a console also numbers the errors it handles itself, so they run ahead of ours.
+- **SD card.** ns only marks a card accessible when the storage device manager (type 2) has it
+  inserted and operation 19 (`IsSdExpress`) answers yes. The SD folder is such a card.
+- **Not done:** the system content list (a console has 150 entries with real NCA paths, ours
+  one), the encryption of the raw user area, and clock limits of three devices.
 
 ## Reverse-engineering workflow
 
