@@ -6,6 +6,9 @@ param(
     [string]$Qemu = (Join-Path (Split-Path -Parent $PSScriptRoot) "build\qemu-system-aarch64.exe"),
     [string]$Msys = "C:\msys64\ucrt64\bin",
     [int]$Cpus = 4,
+    # Guest RAM, 4 to 24 GiB (e.g. 8G). Default: the choice stored by the window's
+    # Hardware > DRAM menu, else 8G. A snapshot restores with the size it was saved with.
+    [string]$Memory,
     [string]$Cpu = "max",
     # The firmware converts time using a 31.25 MHz generic timer.
     [long]$CntFrq = 31250000,
@@ -49,15 +52,60 @@ $logDir = Split-Path $Log
 New-Item -ItemType Directory -Force $logDir | Out-Null
 $env:PATH = "$Msys;$env:PATH"
 
+# The DRAM menu's settings file and a snapshot's record have the same key=value lines.
+function Read-MemoryFile([string]$Path) {
+    $values = @{}
+    if (Test-Path -LiteralPath $Path -PathType Leaf) {
+        foreach ($line in Get-Content -LiteralPath $Path) {
+            if ($line -match '^\s*(\w+)\s*=\s*(.*?)\s*$') { $values[$Matches[1]] = $Matches[2] }
+        }
+    }
+    $values
+}
+
+$requested = 0
+if ($Memory) {
+    if ($Memory -match '^(\d+)\s*(G|GB|GiB)?$') {
+        $requested = [int]$Matches[1]
+    } elseif ($Memory -match '^(\d+)M$' -and ([int]$Matches[1] % 1024) -eq 0) {
+        $requested = [int]$Matches[1] / 1024
+    }
+    if ($requested -lt 4 -or $requested -gt 24) {
+        throw "-Memory '$Memory': the RAM size must be 4 to 24 GiB in steps of 1 GiB, e.g. 8G"
+    }
+}
+if ($Incoming) {
+    # Snapshots saved without a record are from the 4 GiB machine.
+    $dram = Read-MemoryFile "$Incoming.memory"
+    $ramGib = if ($dram.ram_gib) { [int]$dram.ram_gib } else { 4 }
+    if ($requested -and $requested -ne $ramGib) {
+        throw "$Incoming was saved with $ramGib GiB of RAM; drop -Memory, or use -ColdBoot"
+    }
+} else {
+    # g_get_user_config_dir(), where the menu writes.
+    $configDir = if ($env:XDG_CONFIG_HOME) { $env:XDG_CONFIG_HOME } else { $env:LOCALAPPDATA }
+    $dram = Read-MemoryFile (Join-Path $configDir "slopemu\memory.ini")
+    $ramGib = if ($requested) { $requested } elseif ($dram.ram_gib) { [int]$dram.ram_gib } else { 8 }
+}
+# The retail modules are 12 GiB; any other size is a custom DRAM.
+$machine = "virt,virtualization=on,gic-version=2,num-spis=672,t239-memmap=on"
+$dramName = "custom"
+if ($dram.dram -and $dram.dram -ne "custom" -and $ramGib -eq 12) {
+    $dramName = $dram.dram
+    $machine += ",t239-dram=$dramName"
+} elseif ($dram.max_mhz -and $dram.max_mhz -ne "3750") {
+    $machine += ",t239-dram-max-mhz=$($dram.max_mhz)"
+}
+
 $instance = "mesosphere-" + [guid]::NewGuid().ToString("N")
 $qemuArgs = @(
     "-name", $instance,
-    "-machine", "virt,virtualization=on,gic-version=2,num-spis=672,t239-memmap=on",
+    "-machine", $machine,
     # Keep the TLBs of the processes that ran last, instead of flushing at each switch.
     "-accel", "tcg,thread=multi,asid-tlb-slots=$AsidSlots",
     "-cpu", "$Cpu,cntfrq=$CntFrq",
     "-smp", "$Cpus",
-    "-m", "4G",
+    "-m", "${ramGib}G",
     "-kernel", $Image,
     "-semihosting-config", "enable=on,target=native,userspace=on",
     "-nic", "none",
@@ -111,6 +159,12 @@ if (Test-Path -LiteralPath $pidFile) {
             }
         }
     }
+}
+
+Write-Output "RAM $ramGib GiB, DRAM $dramName"
+$os = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue
+if ($os -and $ramGib * 1MB -gt $os.FreePhysicalMemory) {
+    Write-Warning ("The host has {0:N1} GiB of physical memory free; a $ramGib GiB guest may swap" -f ($os.FreePhysicalMemory / 1MB))
 }
 
 # Remove the previous log's boot markers before polling the new process.
