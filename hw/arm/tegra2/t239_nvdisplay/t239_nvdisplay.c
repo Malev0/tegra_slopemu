@@ -377,6 +377,11 @@ struct T239NvDisplayState {
     uint64_t frame_period_ns;
     QEMUTimer *vblank_timer;
     int64_t vblank_ns;                    /* when the next one is due, not migrated */
+    /* One-shot refresh: the raster waits after each frame for an update that releases it. */
+    bool raster_stalled;
+    bool release_pending;
+    uint32_t release_windows;             /* interlocked windows whose updates it waits for */
+    int64_t stall_limit_ns;               /* the frame repeats at this time, 0 for never */
     qemu_irq irq;
     NvDisplayRender render;
     bool scanout_visible;
@@ -427,6 +432,7 @@ struct T239NvDisplayState {
 /* Core channel methods (clc67d.h). */
 #define NVC67D_UPDATE                    0x0200
 #define NVC67D_SET_CONTEXT_DMA_NOTIFIER  0x0208
+#define NVC67D_SET_WINDOW_INTERLOCK_FLAGS 0x021c
 #define NVC67D_SET_NOTIFIER_CONTROL      0x020c
 #define NOTIFIER_CONTROL_NOTIFY          (1u << 12)
 #define NOTIFIER_CONTROL_OFFSET(v)       (((v) >> 4) & 0xff)
@@ -553,6 +559,14 @@ static bool resolve_ctxdma(T239NvDisplayState *s, AddressSpace *as, uint32_t han
 
 #define NVC67D_WINDOW_SET_CONTROL(i) (0x1000 + (i) * 0x80)
 #define NVC67D_HEAD0_PIXEL_CLOCK       0x200c
+#define NVC67D_HEAD0_DISPLAY_RATE      0x21a8
+#define DISPLAY_RATE_ONE_SHOT          (1u << 0)
+#define DISPLAY_RATE_MIN_REFRESH       (1u << 2)
+#define DISPLAY_RATE_INTERVAL_US(v)    (((v) >> 4) & 0x3fffff)
+/* Core and window UPDATE: let a raster that waits in the extended blank go on. */
+#define UPDATE_RELEASE_ELV             (1u << 0)
+/* How often a release looks again at the semaphores its windows wait for. */
+#define RELEASE_POLL_NS                (250 * SCALE_US)
 #define NVC67D_HEAD0_VIEWPORT_SIZE_IN 0x204c
 #define NVC67D_HEAD0_RASTER_SIZE       0x2064
 #define NVC67B_UPDATE                  0x0200
@@ -642,15 +656,50 @@ static void update_frame_period(T239NvDisplayState *s);
 /* Read the scanned-out surfaces again after this many frames without a latch. */
 #define NVDISP_REFRESH_FRAMES 6
 
-static void vblank_tick(void *opaque)
+static bool window_acquired(T239NvDisplayState *s, NvDisplayWindow *w);
+
+/*
+ * One-shot refresh [STOCK]: vi2 selects it for layers that may present at a
+ * varying rate. After each frame the raster stops in the vertical blank until
+ * an UPDATE with RELEASE_ELV, or until the minimum refresh interval has passed.
+ */
+static bool raster_one_shot(T239NvDisplayState *s)
 {
-    T239NvDisplayState *s = opaque;
-    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-    int64_t due = s->vblank_ns;
-    int64_t next;
+    return s->regs[(CORE_STATE_ARMED + NVC67D_HEAD0_DISPLAY_RATE) / 4] & DISPLAY_RATE_ONE_SHOT;
+}
+
+/* An update released the raster and all that is interlocked with it is ready. */
+static bool raster_released(T239NvDisplayState *s)
+{
+    if (!s->release_pending) {
+        return false;
+    }
+    for (unsigned i = 0; i < T239_NUM_WINDOWS; i++) {
+        if ((s->release_windows & (1u << i)) &&
+            (!s->windows[i].latch_armed || !window_acquired(s, &s->windows[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void raster_release(T239NvDisplayState *s, uint32_t windows)
+{
+    if (!raster_one_shot(s)) {
+        return;
+    }
+    s->release_pending = true;
+    s->release_windows |= windows & MAKE_64BIT_MASK(0, T239_NUM_WINDOWS);
+    if (s->raster_stalled && s->frame_period_ns) {
+        timer_mod(s->vblank_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+    }
+}
+
+/* Head 0 starts a frame (load-v): counters advance and updates take effect. */
+static void raster_start(T239NvDisplayState *s)
+{
     uint32_t frames;
 
-    /* Head 0 finished a frame: its load-v and frame counters advance. */
     s->regs[HEAD_LOADV_COUNTER(0) / 4]++;
     /* The head has reached the boundary at which a raster update latches. */
     if (s->regs[HEAD_RASTER_UPDATE(0) / 4] & HEAD_RASTER_UPDATE_PENDING) {
@@ -660,15 +709,64 @@ static void vblank_tick(void *opaque)
     s->regs[RG_IN_LOADV_COUNTER(0) / 4]++;
     frames = (s->regs[RG_DPCA(0) / 4] >> 16) + 1;
     s->regs[RG_DPCA(0) / 4] = (frames & 0xffff) << 16;
-    s->regs[FE_EVT_HEAD0 / 4] |= HEAD_FRAME_EVENTS;
-    trace_update(s, &s->windows[0], "vblank", NULL, NULL);
+    if (raster_released(s)) {
+        s->release_pending = false;
+        s->release_windows = 0;
+    }
     for (unsigned i = 0; i < T239_NUM_WINDOWS; i++) {
-        window_latch(s, &s->windows[i], false);
+        if (window_latch(s, &s->windows[i], false)) {
+            s->release_windows &= ~(1u << i);
+        }
     }
     release_rg_semaphores(s, 0);
+}
+
+static void vblank_tick(void *opaque)
+{
+    T239NvDisplayState *s = opaque;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    int64_t due = s->vblank_ns;
+    int64_t next;
+
+    if (!s->raster_stalled) {
+        s->regs[FE_EVT_HEAD0 / 4] |= HEAD_FRAME_EVENTS;
+        trace_update(s, &s->windows[0], "vblank", NULL, NULL);
+        s->refresh_tick++;
+        t239_perf_end(T239_PERF_VBLANK, t239_perf_begin());
+        if (raster_one_shot(s)) {
+            uint32_t rate = s->regs[(CORE_STATE_ARMED + NVC67D_HEAD0_DISPLAY_RATE) / 4];
+
+            s->raster_stalled = true;
+            s->stall_limit_ns = 0;
+            if (rate & DISPLAY_RATE_MIN_REFRESH) {
+                /* The interval counts from the start of the frame that just ended. */
+                s->stall_limit_ns = MAX(now, now - (int64_t)s->frame_period_ns +
+                                        DISPLAY_RATE_INTERVAL_US(rate) * (int64_t)SCALE_US);
+            }
+            update_irq(s);
+        }
+    }
+    if (s->raster_stalled) {
+        bool expired = s->stall_limit_ns && now >= s->stall_limit_ns;
+
+        if (raster_one_shot(s) && !expired && !raster_released(s)) {
+            next = s->release_pending ? now + RELEASE_POLL_NS : INT64_MAX;
+            if (s->stall_limit_ns) {
+                next = MIN(next, s->stall_limit_ns);
+            }
+            if (next != INT64_MAX) {
+                timer_mod(s->vblank_timer, next);
+            }
+            return;
+        }
+        s->raster_stalled = false;
+        due = now;
+    }
+    raster_start(s);
     update_irq(s);
-    s->refresh_tick++;
-    t239_perf_end(T239_PERF_VBLANK, t239_perf_begin());
+    if (!s->frame_period_ns) {
+        return;
+    }
     /* Keep the rate: a late tick must not delay all that follow. */
     next = due + s->frame_period_ns;
     if (next <= now || next > now + s->frame_period_ns) {
@@ -837,6 +935,15 @@ static void core_update_finish(T239NvDisplayState *s, AddressSpace *as,
     memset(s->rg_sem_fired, 0, sizeof(s->rg_sem_fired));
     s->viewport = s->pending_viewport;
     update_frame_period(s);
+    if (!raster_one_shot(s)) {
+        s->release_pending = false;
+        s->release_windows = 0;
+        if (s->raster_stalled && s->frame_period_ns) {
+            timer_mod(s->vblank_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+        }
+    } else if (data & UPDATE_RELEASE_ELV) {
+        raster_release(s, s->regs[(CORE_STATE_ARMED + NVC67D_SET_WINDOW_INTERLOCK_FLAGS) / 4]);
+    }
     for (unsigned i = 0; i < T239_NUM_WINDOWS; i++) {
         NvDisplayWindow *w = &s->windows[i];
 
@@ -1853,6 +1960,9 @@ static void window_method(T239NvDisplayState *s, NvDisplayWindow *w,
             w->position_interlocked = false;
         }
         window_queue_update(s, w, image, as, interlocked);
+        if (data & UPDATE_RELEASE_ELV) {
+            raster_release(s, 1u << (w - s->windows));
+        }
         break;
     case NVC67E_SET_PRESENT_CONTROL:
         w->present_control = data;
@@ -2241,6 +2351,10 @@ static void t239_nvdisplay_reset(DeviceState *dev)
     s->pending_raster_size = 0;
     s->raster_extend = 0;
     s->frame_period_ns = 0;
+    s->raster_stalled = false;
+    s->release_pending = false;
+    s->release_windows = 0;
+    s->stall_limit_ns = 0;
     timer_del(s->vblank_timer);
     for (unsigned i = 0; i < T239_NUM_WINDOWS; i++) {
         g_free(s->windows[i].pixels);
@@ -2662,6 +2776,27 @@ static const VMStateDescription vmstate_t239_nvdisplay_window = {
     },
 };
 
+static bool t239_nvdisplay_stall_needed(void *opaque)
+{
+    T239NvDisplayState *s = opaque;
+
+    return s->raster_stalled || s->release_pending;
+}
+
+static const VMStateDescription vmstate_t239_nvdisplay_stall = {
+    .name = "t239-nvdisplay/stall",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = t239_nvdisplay_stall_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(raster_stalled, T239NvDisplayState),
+        VMSTATE_BOOL(release_pending, T239NvDisplayState),
+        VMSTATE_UINT32(release_windows, T239NvDisplayState),
+        VMSTATE_INT64(stall_limit_ns, T239NvDisplayState),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static const VMStateDescription vmstate_t239_nvdisplay = {
     .name = "t239-nvdisplay",
     .version_id = 2,
@@ -2691,6 +2826,10 @@ static const VMStateDescription vmstate_t239_nvdisplay = {
         VMSTATE_INT32(core_as_idx, T239NvDisplayState),
         VMSTATE_INT32(supervisor_as_idx, T239NvDisplayState),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_t239_nvdisplay_stall,
+        NULL
     },
 };
 
