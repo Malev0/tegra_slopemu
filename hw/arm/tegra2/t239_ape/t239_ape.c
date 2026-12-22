@@ -63,6 +63,7 @@
 
 #define RESET_PORT_DEVICE   0x0
 #define RESET_PORT_OP       0x4
+#define RESET_PORT_DRAM_MHZ 0x8   /* read by bpmpmr: the DRAM's maximum clock */
 enum {
     RESET_OP_ASSERT = 1,
     RESET_OP_DEASSERT = 2,
@@ -280,7 +281,14 @@ static uint64_t t239_ape_reset_port_read(void *opaque, hwaddr offset, unsigned s
 {
     T239ApeState *s = opaque;
 
-    return offset == RESET_PORT_DEVICE ? s->reset_device : 0;
+    switch (offset) {
+    case RESET_PORT_DEVICE:
+        return s->reset_device;
+    case RESET_PORT_DRAM_MHZ:
+        return s->dram_max_mhz;
+    default:
+        return 0;
+    }
 }
 
 static void t239_ape_reset_port_write(void *opaque, hwaddr offset, uint64_t value,
@@ -942,6 +950,7 @@ static const VMStateDescription vmstate_t239_ape = {
 };
 
 static Property t239_ape_properties[] = {
+    DEFINE_PROP_UINT32("dram-max-mhz", T239ApeState, dram_max_mhz, 0),
     DEFINE_PROP_LINK("smmu", T239ApeState, smmu, TYPE_DEVICE, DeviceState *),
     DEFINE_PROP_UINT32("device-name", T239ApeState, device_name, 1),
     DEFINE_PROP_LINK("sysmem", T239ApeState, sysmem, TYPE_MEMORY_REGION, MemoryRegion *),
