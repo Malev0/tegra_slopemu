@@ -20,4 +20,11 @@ void tegra_write_tracker_init(MemoryRegion *dram);
  */
 uint64_t tegra_write_seq(AddressSpace *as, hwaddr addr, hwaddr len);
 
+/*
+ * Write to DRAM and take note of it directly: clearing the dirty log after a
+ * write through the memory API makes every vCPU look through its TLB. False
+ * if [@addr, @addr + @len) is not all DRAM; some of it may be written then.
+ */
+bool tegra_write_dram(AddressSpace *as, hwaddr addr, const void *buf, hwaddr len);
+
 #endif

@@ -294,6 +294,8 @@ private:
     static int64_t same_part(const Image &from, size_t part, const Image &to);
     void copy_parts(Image &from, Image &to);
     void clean_part(Image &image, size_t part);
+    void list_dirty(Image &image, bool dirty);
+    bool maybe_dirty(uint64_t va, uint64_t len) const;
     static bool contains(const Image &image, const ImageDesc &desc, uint32_t &level,
                          uint32_t &layer);
     Image *create(GpuMemory &from, const ImageDesc &desc);
@@ -320,6 +322,8 @@ private:
     /* Images by the 1 MiB pieces of address space they touch. */
     std::unordered_map<uint64_t, std::vector<Image *>> pieces_;
     std::vector<Image *> dirty_list_;
+    /* How many of them touch each piece, by the low bits of its number. */
+    std::array<std::atomic<uint32_t>, 4096> dirty_pieces_{};
     /*
      * Our own views of the address spaces, by page directory: channels share
      * them, and accesses through these do not recurse into on_access().

@@ -13,6 +13,7 @@
 #include "qemu/lockable.h"
 #include "qemu/rcu.h"
 #include "qemu/thread.h"
+#include "exec/exec-all.h"
 #include "exec/ram_addr.h"
 #include "write_tracker.h"
 
@@ -107,4 +108,51 @@ uint64_t tegra_write_seq(AddressSpace *as, hwaddr addr, hwaddr len)
         seq = MAX(seq, tegra_dram_write_seq(run_start, run_len));
     }
     return seq;
+}
+
+bool tegra_write_dram(AddressSpace *as, hwaddr addr, const void *buf, hwaddr len)
+{
+    const uint8_t *in = buf;
+
+    if (!tracker.dram) {
+        return false;
+    }
+    RCU_READ_LOCK_GUARD();
+    while (len) {
+        hwaddr xlat, plen = len;
+        MemoryRegion *mr = address_space_translate(as, addr, &xlat, &plen, true,
+                                                   MEMTXATTRS_UNSPECIFIED);
+
+        if (mr != tracker.dram || plen == 0) {
+            return false;
+        }
+        memcpy((uint8_t *)memory_region_get_ram_ptr(mr) + xlat, in, plen);
+
+        /* As invalidate_and_set_dirty() of the memory API, without the VGA log. */
+        ram_addr_t ram = memory_region_get_ram_addr(mr) + xlat;
+        uint8_t mask = memory_region_get_dirty_log_mask(mr) & ~(1 << DIRTY_MEMORY_VGA);
+
+        if (mask) {
+            mask = cpu_physical_memory_range_includes_clean(ram, plen, mask);
+        }
+        if (mask & (1 << DIRTY_MEMORY_CODE)) {
+            tb_invalidate_phys_range(ram, ram + plen - 1);
+            mask &= ~(1 << DIRTY_MEMORY_CODE);
+        }
+        if (mask) {
+            cpu_physical_memory_set_dirty_range(ram, plen, mask);
+        }
+        WITH_QEMU_LOCK_GUARD(&tracker.lock) {
+            uint64_t next = ++tracker.seq;
+
+            for (uint64_t page = xlat >> TARGET_PAGE_BITS;
+                 page <= (xlat + plen - 1) >> TARGET_PAGE_BITS; page++) {
+                tracker.page_seq[page] = next;
+            }
+        }
+        in += plen;
+        addr += plen;
+        len -= plen;
+    }
+    return true;
 }

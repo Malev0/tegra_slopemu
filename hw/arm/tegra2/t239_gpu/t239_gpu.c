@@ -848,6 +848,9 @@ static bool t239_host_phys_write(void *opaque, uint64_t addr, const void *buf, u
     if (t239_host_is_shim(addr, len)) {
         return t239_host_mmio_access(addr, (void *)buf, len, true);
     }
+    if (tegra_write_dram(&address_space_memory, addr, buf, len)) {
+        return true;
+    }
     /* Through the memory API, which marks the pages dirty and drops stale TBs. */
     return t239_host_is_ram(addr, len, true) &&
            address_space_write(&address_space_memory, addr, MEMTXATTRS_UNSPECIFIED,

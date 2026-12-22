@@ -492,13 +492,40 @@ int64_t ImageCache::same_part(const Image &from, size_t part, const Image &to)
     return -1;
 }
 
+/* Put an image on the list of changed ones, or take it off. */
+void ImageCache::list_dirty(Image &image, bool dirty)
+{
+    if (dirty) {
+        dirty_list_.push_back(&image);
+    } else {
+        std::erase(dirty_list_, &image);
+    }
+    for (uint64_t p = image.begin >> kPieceShift; p <= (image.end - 1) >> kPieceShift; p++) {
+        dirty_pieces_[p % dirty_pieces_.size()] += dirty ? 1 : -1;
+    }
+    dirty_images_ = uint32_t(dirty_list_.size());
+}
+
+/* Whether a changed image may be in [va, va + len) of some address space; without the lock. */
+bool ImageCache::maybe_dirty(uint64_t va, uint64_t len) const
+{
+    if (!dirty_images_.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    for (uint64_t p = va >> kPieceShift; p <= (va + len - 1) >> kPieceShift; p++) {
+        if (dirty_pieces_[p % dirty_pieces_.size()].load(std::memory_order_relaxed)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void ImageCache::clean_part(Image &image, size_t part)
 {
     if (image.dirty[part]) {
         image.dirty[part] = 0;
         if (!--image.dirty_count) {
-            std::erase(dirty_list_, &image);
-            dirty_images_ = uint32_t(dirty_list_.size());
+            list_dirty(image, false);
         }
     }
 }
@@ -534,8 +561,7 @@ void ImageCache::copy_parts(Image &from, Image &to)
             if (!to.dirty[same]) {
                 to.dirty[same] = 1;
                 if (!to.dirty_count++) {
-                    dirty_list_.push_back(&to);
-                    dirty_images_ = uint32_t(dirty_list_.size());
+                    list_dirty(to, true);
                 }
             }
         }
@@ -579,8 +605,7 @@ void ImageCache::drop_dirty(Image &image)
     if (image.dirty_count) {
         std::fill(image.dirty.begin(), image.dirty.end(), 0);
         image.dirty_count = 0;
-        std::erase(dirty_list_, &image);
-        dirty_images_ = uint32_t(dirty_list_.size());
+        list_dirty(image, false);
     }
 }
 
@@ -839,8 +864,7 @@ void ImageCache::mark_dirty(const ImageView &view)
     }
     image->rendered = true;
     if (first && image->dirty_count) {
-        dirty_list_.push_back(image);
-        dirty_images_ = uint32_t(dirty_list_.size());
+        list_dirty(*image, true);
     }
     if (image->shared) {
         /* Views of the others that were looked up before have to be again. */
@@ -1112,12 +1136,14 @@ bool ImageCache::start_copy(const void *host, uint32_t row_bytes, uint32_t heigh
 void ImageCache::reset()
 {
     std::lock_guard lock(mutex_);
+    while (!dirty_list_.empty()) {
+        list_dirty(*dirty_list_.back(), false);
+    }
     for (auto &[id, image] : images_) {
         core_.drop_image(id);
     }
     images_.clear();
     pieces_.clear();
-    dirty_list_.clear();
     headers_.clear();
     dirty_images_ = 0;
     bytes_ = 0;
@@ -1150,7 +1176,7 @@ void ImageCache::next_epoch()
 
 void ImageCache::on_access(GpuMemory &memory, uint64_t va, size_t len, bool is_write)
 {
-    if (!len || (!is_write && !dirty_images_.load(std::memory_order_relaxed))) {
+    if (!len || (!is_write && !maybe_dirty(va, len))) {
         return;
     }
     std::lock_guard lock(mutex_);
