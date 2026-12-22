@@ -50,6 +50,19 @@ struct ComputePipeline : std::enable_shared_from_this<ComputePipeline> {
 /* The constant buffers of a compute dispatch (QMD CONSTANT_BUFFER_*). */
 using ComputeConstBuffers = std::array<ConstBufferBinding, kNumConstBuffers>;
 
+/*
+ * What a translation asked about a texture. The handle is noted as where it
+ * is, not as its value: that changes from draw to draw, the answer rarely.
+ */
+struct TextureQuery {
+    enum class Kind : uint32_t { Type, PixelFormat, Integer };
+    std::array<uint64_t, 2> source; /* stage/index/offset of the handle's parts */
+    std::array<uint32_t, 2> shift;  /* left, of each */
+    Kind kind;
+    uint32_t answer;
+    bool operator==(const TextureQuery &) const = default;
+};
+
 class ShaderCache {
 public:
     explicit ShaderCache(Core &core);
@@ -85,7 +98,7 @@ public:
 private:
     /* What a translation read besides the code, to validate cache hits. */
     struct Dependencies {
-        std::vector<std::pair<uint32_t, uint32_t>> texture_types; /* handle, type */
+        std::vector<TextureQuery> textures;
         std::vector<std::pair<uint64_t, uint32_t>> cbuf_values;   /* stage/index/offset, value */
     };
     struct Variant {
@@ -94,8 +107,8 @@ private:
     };
     /*
      * The same code translates differently depending on what it read, e.g.
-     * the texture handles in a constant buffer, which change from draw to
-     * draw: keep a translation per combination seen, most recent first.
+     * the type of a texture: keep a translation per combination seen, most
+     * recent first.
      */
     struct Entry {
         std::vector<std::vector<uint64_t>> code;

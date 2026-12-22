@@ -1085,6 +1085,22 @@ verify (0x291), so such a title has no licence and does not start. We do not wor
 around that: use a dump with a valid ticket, or a game card dump. ns deletes
 orphaned contents at boot, hence the staging in Contents/pending.
 
+## Settings at 60 fps, and what the button test found (2026-12-21)
+
+- Settings ran at 12-25 fps and missed presses shorter than about 150 ms. The
+  shader cache kept one translation per texture *handle* found in the constant
+  buffers (32 at most), so every draw with a new handle was translated again.
+  Only the texture's type or pixel format reaches the code. A translation now
+  notes where the handle is and what the answer was (`TextureQuery` in
+  `core/shader.h`): Settings runs at 53-60 fps and takes 100 ms presses.
+- All 20 buttons of the firmware's controller test, HOME, C (GameChat) and the
+  stick work through the Joy-Con menu's path.
+- Capture crashes capsrv (fatal 2011-0301): it calls `spl:mig` command 8000,
+  the first of the Switch 2 key-slot commands 8000-8012, which our spl lacks.
+- Settings' System page aborts with 2002-3001 on `titles`, because
+  `IsExFatSupported` is not implemented there. `stock-fidelity` has it (stock
+  always answers yes).
+
 ## Next steps, in order
 
 1. Run the GameChat compute programs that choose between several pointers. They

@@ -20,6 +20,15 @@ public:
 
     [[nodiscard]] virtual u32 ReadCbufValue(u32 cbuf_index, u32 cbuf_offset) = 0;
 
+    /// Reads the texture handle that the queries below are then asked about. Unlike a value from
+    /// ReadCbufValue, it does not reach the translated code, only the answers do.
+    [[nodiscard]] virtual u32 ReadTextureHandle(u32 cbuf_index, u32 cbuf_offset, u32 shift_left,
+                                                u32 secondary_index, u32 secondary_offset,
+                                                u32 secondary_shift_left) {
+        return (ReadCbufValue(cbuf_index, cbuf_offset) << shift_left) |
+               (ReadCbufValue(secondary_index, secondary_offset) << secondary_shift_left);
+    }
+
     [[nodiscard]] virtual TextureType ReadTextureType(u32 raw_handle) = 0;
 
     [[nodiscard]] virtual TexturePixelFormat ReadTexturePixelFormat(u32 raw_handle) = 0;

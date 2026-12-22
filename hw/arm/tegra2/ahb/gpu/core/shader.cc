@@ -202,15 +202,47 @@ bool read_cbuf(GpuMemory &memory, const ConstBufferBindings &cbufs, uint32_t sta
     return offset >= b.size || memory.read32(b.address + offset, value);
 }
 
+/* The texture handle at the places @query names. */
+uint32_t read_handle(GpuMemory &memory, const ConstBufferBindings &cbufs,
+                     const TextureQuery &query)
+{
+    uint32_t handle = 0;
+    for (uint32_t i = 0; i < query.source.size(); i++) {
+        const uint64_t k = query.source[i];
+        uint32_t value;
+        read_cbuf(memory, cbufs, uint32_t(k >> 40), uint32_t(k >> 32) & 0xff, uint32_t(k), value);
+        handle |= value << query.shift[i];
+    }
+    return handle;
+}
+
+uint32_t answer_query(GpuMemory &memory, const EngineRegs &regs, TextureQuery::Kind kind,
+                      uint32_t handle)
+{
+    uint32_t tic[8] = {};
+    read_tic(memory, regs, handle, tic);
+    const uint32_t r_type = (tic[0] >> 7) & 7;
+    switch (kind) {
+    case TextureQuery::Kind::PixelFormat:
+        /* Only used to fix up SNORM texel fetches from buffers. */
+        return uint32_t(r_type == 1 ? Shader::TexturePixelFormat::A8B8G8R8_SNORM
+                                    : Shader::TexturePixelFormat::A8B8G8R8_UNORM);
+    case TextureQuery::Kind::Integer:
+        return r_type == 3 || r_type == 4; /* SINT, UINT */
+    default:
+        return uint32_t(texture_type(tic));
+    }
+}
+
 class Environment final : public Shader::Environment {
 public:
     Environment(GpuMemory &memory, const EngineRegs &regs, const ConstBufferBindings &cbufs,
                 uint32_t program, const std::vector<uint64_t> &code, uint64_t base,
                 uint32_t start, bool sm80,
-                std::vector<std::pair<uint32_t, uint32_t>> &texture_types,
+                std::vector<TextureQuery> &textures,
                 std::vector<std::pair<uint64_t, uint32_t>> &cbuf_values)
         : memory_(memory), regs_(regs), cbufs_(cbufs), code_(code),
-          program_base_(base), texture_types_(texture_types),
+          program_base_(base), textures_(textures),
           cbuf_values_(cbuf_values)
     {
         static constexpr Shader::Stage kStages[kNumPrograms] = {
@@ -259,30 +291,28 @@ public:
         return value;
     }
 
+    u32 ReadTextureHandle(u32 cbuf_index, u32 cbuf_offset, u32 shift_left, u32 secondary_index,
+                          u32 secondary_offset, u32 secondary_shift_left) override
+    {
+        query_.source = { cbuf_key(cbuf_stage_, cbuf_index, cbuf_offset),
+                          cbuf_key(cbuf_stage_, secondary_index, secondary_offset) };
+        query_.shift = { shift_left, secondary_shift_left };
+        return read_handle(memory_, cbufs_, query_);
+    }
+
     Shader::TextureType ReadTextureType(u32 raw_handle) override
     {
-        uint32_t tic[8] = {};
-        read_tic(memory_, regs_, raw_handle, tic);
-        const Shader::TextureType type = texture_type(tic);
-        texture_types_.emplace_back(raw_handle, uint32_t(type));
-        return type;
+        return Shader::TextureType(ask(TextureQuery::Kind::Type, raw_handle));
     }
 
     Shader::TexturePixelFormat ReadTexturePixelFormat(u32 raw_handle) override
     {
-        /* Only used to fix up SNORM texel fetches from buffers. */
-        uint32_t tic[8] = {};
-        read_tic(memory_, regs_, raw_handle, tic);
-        return ((tic[0] >> 7) & 7) == 1 ? Shader::TexturePixelFormat::A8B8G8R8_SNORM
-                                        : Shader::TexturePixelFormat::A8B8G8R8_UNORM;
+        return Shader::TexturePixelFormat(ask(TextureQuery::Kind::PixelFormat, raw_handle));
     }
 
     bool IsTexturePixelFormatInteger(u32 raw_handle) override
     {
-        uint32_t tic[8] = {};
-        read_tic(memory_, regs_, raw_handle, tic);
-        const uint32_t r_type = (tic[0] >> 7) & 7;
-        return r_type == 3 || r_type == 4; /* SINT, UINT */
+        return ask(TextureQuery::Kind::Integer, raw_handle);
     }
 
     u32 ReadViewportTransformState() override { return regs_[kViewportScaleOffsetEnabled]; }
@@ -298,6 +328,16 @@ public:
     void Dump(u64, u64) override {}
 
 private:
+    uint32_t ask(TextureQuery::Kind kind, uint32_t handle)
+    {
+        query_.kind = kind;
+        query_.answer = answer_query(memory_, regs_, kind, handle);
+        if (std::find(textures_.begin(), textures_.end(), query_) == textures_.end()) {
+            textures_.push_back(query_);
+        }
+        return query_.answer;
+    }
+
     GpuMemory &memory_;
     const EngineRegs &regs_;
     const ConstBufferBindings &cbufs_;
@@ -306,7 +346,8 @@ private:
     uint32_t cbuf_stage_ = 0;
     uint32_t local_memory_size_ = 0;
     uint32_t texture_bound_ = 0;
-    std::vector<std::pair<uint32_t, uint32_t>> &texture_types_;
+    TextureQuery query_ = {}; /* where the last handle came from */
+    std::vector<TextureQuery> &textures_;
     std::vector<std::pair<uint64_t, uint32_t>> &cbuf_values_;
 };
 
@@ -353,7 +394,8 @@ public:
         return value;
     }
 
-    /* TODO: the compute engine's texture header pool. */
+    /* TODO: the compute engine's texture header pool. Until then no answer depends on the handle. */
+    u32 ReadTextureHandle(u32, u32, u32, u32, u32, u32) override { return 0; }
     Shader::TextureType ReadTextureType(u32) override { return Shader::TextureType::Color2D; }
     Shader::TexturePixelFormat ReadTexturePixelFormat(u32) override
     {
@@ -650,10 +692,9 @@ const ComputePipeline *ShaderCache::get_compute(GpuMemory &memory, uint64_t prog
 bool ShaderCache::still_valid(const Dependencies &deps, GpuMemory &memory,
                               const EngineRegs &regs, const ConstBufferBindings &cbufs)
 {
-    for (const auto &[handle, type] : deps.texture_types) {
-        uint32_t tic[8] = {};
-        read_tic(memory, regs, handle, tic);
-        if (uint32_t(texture_type(tic)) != type) {
+    for (const TextureQuery &query : deps.textures) {
+        if (answer_query(memory, regs, query.kind, read_handle(memory, cbufs, query)) !=
+            query.answer) {
             return false;
         }
     }
@@ -694,7 +735,7 @@ bool ShaderCache::translate(const Entry &entry, Variant &variant, GpuMemory &mem
                 dump_code(key, i, entry.code[i]);
             }
             Environment env(memory, regs, cbufs, i, entry.code[i], base, start, sm80,
-                            variant.deps.texture_types, variant.deps.cbuf_values);
+                            variant.deps.textures, variant.deps.cbuf_values);
             /* SM 8.x instruction 0 is at Location 8 (see frontend/sm80/instruction.h). */
             Shader::Maxwell::Flow::CFG cfg(env, flow_pool_,
                                            sm80 ? 8u
