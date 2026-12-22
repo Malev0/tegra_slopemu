@@ -6,6 +6,10 @@ Sub-commands:
   grow <src.img> <dst.img>      sparse copy of a NAND image with a bigger USER partition
   install <img> <nsp...>        place the NCAs, tickets and a registration manifest into USER:/Contents
   list <img>                    show partitions and the USER:/Contents tree
+  titles <img>                  the titles this tool put on the image, one line each (see cmd_titles)
+  add <img> --from <list>       install the NSPs named in a text file, growing the image when it is too small
+  remove <img> <application id> take a title off: at once if it only waits, else at the next boot
+  keep <img> <application id>   take back a removal that has not been done yet
 
 Image layout (see tools/mknand/mknand.c and Ozone/stratosphere/fs/source/fs_nand.cpp): sparse GPT image,
 PRODINFOF/SAFE/SYSTEM/USER are FAT volumes mounted by FatFs (512 byte sectors).
@@ -27,6 +31,7 @@ import ctypes
 import hashlib
 import json
 import os
+import re
 import struct
 import sys
 import time
@@ -45,6 +50,7 @@ FAT_EOC = 0x0FFFFFFF
 FAT_MASK = 0x0FFFFFFF
 ATTR_RO, ATTR_HID, ATTR_SYS, ATTR_VOL, ATTR_DIR, ATTR_ARC = 0x01, 0x02, 0x04, 0x08, 0x10, 0x20
 ATTR_LFN = 0x0F
+PROGRESS_SECONDS = 20
 FAT_TIME = ((2026 - 1980) << 25) | (1 << 21) | (1 << 16)   # same constant as mknand's get_fattime
 
 # Same table as mknand.c (name, size, is FAT, cluster size).
@@ -70,6 +76,12 @@ ENC_TYPES = {0: "Auto", 1: "None", 2: "AesXts", 3: "AesCtr", 4: "AesCtrEx", 5: "
 
 class ToolError(Exception):
     pass
+
+
+class NoSpaceError(ToolError):
+    def __init__(self, missing):
+        super().__init__("not enough free space in the USER partition")
+        self.missing = missing
 
 
 # --------------------------------------------------------------------------------------------- keys
@@ -1257,7 +1269,7 @@ def grow_image(src, dst, user_bytes, cluster_size=None, log=print):
         log("source USER: %d MiB, %d clusters of %d bytes, %d in use" % (user["size"] // MiB, old.nclus, old.csize, used))
         disk_size = user["offset"] + user_bytes + MiB
         spc = old.spc if not cluster_size else cluster_size // SECTOR
-        approx = copy_estimate(fs_, user["offset"])
+        approx = copy_estimate(fs_, user["offset"]) + used * old.csize
         need = approx + (user_bytes // (spc * SECTOR) + 2) * 4 * 2 + 64 * MiB
         free = free_bytes(dst)
         log("destination free: %.1f GiB, needed about %.1f GiB" % (free / GiB, need / GiB))
@@ -1334,6 +1346,13 @@ def plan_package(pk):
     return items
 
 
+def display_name(path):
+    """A name for people, from the file's: "Game (EU) [0100...][v0].nsp" is "Game"."""
+    stem = os.path.splitext(os.path.basename(path))[0]
+    name = re.sub(r"\[[^\]]*\]|\([^)]*\)", " ", stem)
+    return re.sub(r"[\s\"\\]+", " ", name).strip() or stem.replace('"', "").replace("\\", "")
+
+
 def manifest_for(pk, items):
     cn = pk.cnmt
     rid = None
@@ -1343,6 +1362,7 @@ def manifest_for(pk, items):
     meta_cid = items[0][0].hex()
     m = {
         "title_id": "%016x" % cn.title_id,
+        "name": display_name(pk.path),
         "version": cn.version,
         "meta_type": cn.type,
         "meta_type_name": META_TYPES.get(cn.type, "Unknown"),
@@ -1387,7 +1407,7 @@ def install_packages(img, nsps, keys, force=False, log=print, allow_live=False):
             free = fat.free_clusters() * fat.csize
             log("USER free: %.2f GiB; needed: %.2f GiB" % (free / GiB, need / GiB))
             if need + 16 * fat.csize > free:
-                raise ToolError("not enough free space in the USER partition")
+                raise NoSpaceError(need + 16 * fat.csize - free)
             reg_cache = {}
             for pk, items in plans:
                 cn = pk.cnmt
@@ -1459,7 +1479,7 @@ def install_one(fat, dcl, fname, srcf, entry, cid, log):
             h.update(b)
             left -= len(b)
             done_ += len(b)
-            if time.time() - last[0] > 20:
+            if time.time() - last[0] > PROGRESS_SECONDS:
                 last[0] = time.time()
                 log("    %s %d%%" % (fname, (off + done_) * 100 // size))
             yield b
@@ -1477,6 +1497,166 @@ def install_one(fat, dcl, fname, srcf, entry, cid, log):
     if h.digest()[:16] != expected:
         raise ToolError("SHA-256 of %s does not match its content id; image left with a bad file, delete it" % fname)
     log("  %s: %d bytes%s" % (fname, size, " (split into %d parts)" % nparts if size > SPLIT_SIZE else ""))
+
+
+# ----------------------------------------------------------------------------------- manage titles
+
+PENDING_DIR = "/Contents/pending"
+DONE_DIR = "/Contents/pending/done"
+MAX_PENDING = 16    # boot_install_titles.cpp takes this many manifests
+GROW_STEP = 8 * GiB
+
+
+def application_id(title_id, meta_type):
+    return {0x81: (title_id - 0x800) & ~0xFFF, 0x82: (title_id - 0x1000) & ~0xFFF}.get(meta_type, title_id)
+
+
+def read_manifests(fat, path):
+    """The manifests in a directory: (directory cluster, entry, manifest)."""
+    d = fat.resolve(path)
+    out = []
+    for e in fat.listdir(d[0]) if d else ():
+        if e["name"].endswith(".json") and not e["attr"] & ATTR_DIR:
+            try:
+                m = json.loads(b"".join(fat.iter_file(e))[:e["size"]])
+                m["application_id"] = application_id(int(m["title_id"], 16), m["meta_type"])
+                out.append((d[0], e, m))
+            except (ValueError, KeyError):
+                pass
+    return out
+
+
+def is_registered(fat, m):
+    path, name = registered_path(bytes.fromhex(m["meta_content_id"]))
+    return fat.resolve(path + "/" + name) is not None
+
+
+def installed_titles(fat):
+    """Those the console has taken over, unless it deleted them since."""
+    return [t for t in read_manifests(fat, DONE_DIR) if is_registered(fat, t[2])]
+
+
+def removal_name(app):
+    return "%016x.remove" % app
+
+
+def removals(fat):
+    """Applications to be removed at the next boot."""
+    d = fat.resolve(PENDING_DIR)
+    there = {m["application_id"] for _, _, m in installed_titles(fat)}
+    return there & {int(e["name"][:16], 16) for e in (fat.listdir(d[0]) if d else ())
+            if re.fullmatch(r"[0-9a-fA-F]{16}\.remove", e["name"])}
+
+
+def remove_file(fat, path, name):
+    d = fat.resolve(path)
+    e = fat.lookup(d[0], name) if d else None
+    if e is not None:
+        fat.delete(d[0], e)
+        fat.flush()
+    return e is not None
+
+
+def drop_unused_staging(fat):
+    """Delete staged contents no manifest asks for, such as those of an install that was cut off."""
+    d = fat.resolve(STAGING_DIR)
+    used = {c["id"] for _, _, m in read_manifests(fat, PENDING_DIR) for c in m["content_infos"]}
+    for e in fat.listdir(d[0]) if d else ():
+        if e["name"].split(".")[0].lower() not in used:
+            fat.delete(d[0], e)
+            fat.flush()
+
+
+def pending_titles(fat):
+    return read_manifests(fat, PENDING_DIR)
+
+
+def add_packages(img, nsps, keys, log=print):
+    new = []
+    for p in nsps:
+        pk = Package(p, keys)
+        try:
+            plan_package(pk)
+            if pk.cnmt.type not in (0x80, 0x81, 0x82):
+                raise ToolError("%s is not a game, an update or additional content" % os.path.basename(p))
+            new.append((application_id(pk.cnmt.title_id, pk.cnmt.type), "%016x_%d.json" % (pk.cnmt.title_id, pk.cnmt.version)))
+        finally:
+            pk.close()
+    with open_image(img, True) as f:
+        fat = open_user(f)[2]
+        drop_unused_staging(fat)
+        waiting = {e["name"].lower() for _, e, _ in pending_titles(fat)} | {n for _, n in new}
+        if len(waiting) > MAX_PENDING:
+            raise ToolError("the console installs at most %d files in one boot; boot it before adding more" % MAX_PENDING)
+        if {a for a, _ in new} & removals(fat):
+            raise ToolError("a title you are adding is to be removed at the next boot; choose Keep for it, or boot the console first")
+        for app, _ in new:      # of a title that is gone already
+            remove_file(fat, PENDING_DIR, removal_name(app))
+    try:
+        install_packages(img, nsps, keys, log=log, allow_live=True)
+    except NoSpaceError as e:
+        with open_image(img, False) as f:
+            size = open_user(f)[1]["size"]
+        size = (size + e.missing + 64 * MiB + GROW_STEP - 1) // GROW_STEP * GROW_STEP
+        bigger = img + ".grown"
+        if os.path.exists(bigger):
+            os.remove(bigger)   # left by one that was cut off
+        log("Making the storage bigger (%d GiB for users)" % (size // GiB))
+        try:
+            grow_image(img, bigger, size, log=lambda *a: None)
+            with open_image(img, False) as a, open_image(bigger, False) as b:
+                if tree_of(open_user(a)[2]) != tree_of(open_user(b)[2]):
+                    raise ToolError("the bigger storage does not match the old one, which is unchanged")
+        except BaseException:
+            if os.path.exists(bigger):
+                os.remove(bigger)
+            raise
+        os.replace(bigger, img)
+        install_packages(img, nsps, keys, log=log, allow_live=True)
+
+
+def tree_of(fat, cl=None):
+    out = []
+    for e in fat.listdir(fat.root if cl is None else cl):
+        out.append((e["name"], e["attr"], e["size"], tree_of(fat, e["first"]) if e["attr"] & ATTR_DIR else None))
+    return out
+
+
+def remove_application(img, app, log=print):
+    with open_image(img, True) as f:
+        fat = open_user(f)[2]
+        found = False
+        for dcl, e, m in pending_titles(fat):
+            if m["application_id"] != app:
+                continue
+            found = True
+            fat.delete(dcl, e)
+            fat.flush()
+            if m.get("rights_id") and not any(o.get("rights_id") == m["rights_id"] for _, _, o in pending_titles(fat)):
+                remove_file(fat, PENDING_DIR, m["rights_id"] + ".tik")
+                remove_file(fat, PENDING_DIR, m["rights_id"] + ".cert")
+        drop_unused_staging(fat)
+        if any(m["application_id"] == app for _, _, m in installed_titles(fat)):
+            found = True
+            put_small(fat, fat.ensure_dir(PENDING_DIR), removal_name(app), b"remove\n", True)
+            fat.flush()
+        if not found:
+            raise ToolError("%016x is not on this storage" % app)
+
+
+def print_titles(img):
+    """Lines "title <TAB> application id <TAB> title id <TAB> type <TAB> version <TAB> state <TAB> name"."""
+    with open_image(img, False) as f:
+        fat = open_user(f)[2]
+        gone = removals(fat)
+        rows = {}
+        for state, titles in (("installed", installed_titles(fat)), ("waiting", pending_titles(fat))):
+            for _, _, m in titles:
+                shown = "removing" if state == "installed" and m["application_id"] in gone else state
+                rows[(m["application_id"], m["meta_type"], int(m["title_id"], 16), m["version"])] = (
+                    m.get("meta_type_name", ""), shown, m.get("name", ""))
+        for (app, _, tid, version), (kind, state, name) in sorted(rows.items()):
+            print("title\t%016x\t%016x\t%s\t%d\t%s\t%s" % (app, tid, kind, version, state, name))
 
 
 # ------------------------------------------------------------------------------------------- list
@@ -1544,6 +1724,33 @@ def cmd_install(args):
     return 0
 
 
+def cmd_titles(args):
+    print_titles(args.img)
+    return 0
+
+
+def cmd_add(args):
+    global PROGRESS_SECONDS
+    PROGRESS_SECONDS = 1
+    with open(args.list, encoding="utf-8-sig") as f:
+        nsps = [line.strip() for line in f if line.strip()]
+    # The title keys are only needed for packages without a ticket.
+    keys = Keys(args.keys, args.title_keys if os.path.exists(args.title_keys) else None)
+    add_packages(args.img, nsps, keys, log=lambda *a: print(*a, flush=True))
+    return 0
+
+
+def cmd_remove(args):
+    remove_application(args.img, int(args.application, 16))
+    return 0
+
+
+def cmd_keep(args):
+    with open_image(args.img, True) as f:
+        remove_file(open_user(f)[2], PENDING_DIR, removal_name(int(args.application, 16)))
+    return 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1575,6 +1782,19 @@ def main(argv=None):
     p.add_argument("--verify", action="store_true", help="hash every registered NCA back out of the image")
     p.add_argument("--depth", type=int, default=None)
     p.set_defaults(fn=cmd_list)
+    p = sub.add_parser("titles")
+    p.add_argument("img")
+    p.set_defaults(fn=cmd_titles)
+    p = sub.add_parser("add")
+    p.add_argument("img")
+    p.add_argument("--from", dest="list", required=True, help="text file with the path of one NSP per line")
+    keyopts(p)
+    p.set_defaults(fn=cmd_add)
+    for name, fn in (("remove", cmd_remove), ("keep", cmd_keep)):
+        p = sub.add_parser(name)
+        p.add_argument("img")
+        p.add_argument("application")
+        p.set_defaults(fn=fn)
     args = ap.parse_args(argv)
     try:
         return args.fn(args)

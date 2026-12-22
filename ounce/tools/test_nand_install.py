@@ -3,6 +3,7 @@
 Run:  python test_nand_install.py
 """
 import base64
+import contextlib
 import hashlib
 import io
 import json
@@ -356,6 +357,96 @@ class TestInfoInstall(Base):
         os.mkdir(d2)
         p = make_image(os.path.join(d2, "nand.img"))
         self.assertEqual(ni.main(["install", p, self.nsp, "--keys", self.kp, "--title-keys", self.tp]), 2)
+
+
+class TestTitles(TestInfoInstall):
+    """The window's title manager: titles, add, remove, keep."""
+    APP = "0100000000001000"
+
+    def run_tool(self, *args):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = ni.main(list(args))
+        return rc, [l.split("\t")[1:] for l in out.getvalue().splitlines() if l.startswith("title\t")]
+
+    def add(self, img, *nsps):
+        lst = os.path.join(self.d, "list.txt")
+        with open(lst, "w", encoding="utf-8") as f:
+            f.write("\n".join(nsps))
+        return self.run_tool("add", img, "--from", lst, "--keys", self.kp, "--title-keys", self.tp)[0]
+
+    def console_boot(self, img):
+        """What boot_install_titles.cpp does with a waiting title."""
+        with open(img, "r+b", buffering=0) as f:
+            fat = ni.open_user(f)[2]
+            done = fat.ensure_dir(ni.DONE_DIR)
+            for dcl, e, m in ni.pending_titles(fat):
+                for c in m["content_infos"]:
+                    path, name = ni.registered_path(bytes.fromhex(c["id"]))
+                    src = fat.resolve(ni.STAGING_DIR + "/" + name)
+                    ni.put_small(fat, fat.ensure_dir(path), name, b"".join(fat.iter_content(src[1])), True)
+                    ni.remove_file(fat, ni.STAGING_DIR, name)
+                ni.put_small(fat, done, e["name"], b"".join(fat.iter_file(e)), True)
+                fat.delete(dcl, e)
+            fat.flush()
+
+    def setUp(self):
+        super().setUp()
+        self.img = make_image(os.path.join(self.d, "nand.img"))
+        self.game = os.path.join(self.d, "My Game (EU) [%s][v0].nsp" % self.APP)
+        shutil.copy(self.nsp, self.game)
+
+    def test_add_then_remove_waiting(self):
+        with open(self.img, "rb") as f:
+            free = ni.open_user(f)[2].free_clusters()
+        self.assertEqual(self.add(self.img, self.game), 0)
+        self.assertEqual(self.run_tool("titles", self.img)[1],
+                         [[self.APP, self.APP, "Application", "65536", "waiting", "My Game"]])
+        self.assertEqual(self.run_tool("remove", self.img, self.APP)[0], 0)
+        self.assertEqual(self.run_tool("titles", self.img)[1], [])
+        with open(self.img, "rb") as f:
+            self.assertGreater(ni.open_user(f)[2].free_clusters(), free - 16)    # only the directories stay
+
+    def test_remove_and_keep_installed(self):
+        self.assertEqual(self.add(self.img, self.game), 0)
+        self.console_boot(self.img)
+        state = lambda: [t[4] for t in self.run_tool("titles", self.img)[1]]
+        self.assertEqual(state(), ["installed"])
+        self.assertEqual(self.run_tool("remove", self.img, self.APP)[0], 0)
+        self.assertEqual(state(), ["removing"])
+        self.assertEqual(self.add(self.img, self.game), 2)
+        self.assertEqual(self.run_tool("keep", self.img, self.APP)[0], 0)
+        self.assertEqual(state(), ["installed"])
+        self.assertEqual(self.run_tool("remove", self.img, "0100000000002000")[0], 2)
+
+    def test_title_deleted_on_the_console(self):
+        self.assertEqual(self.add(self.img, self.game), 0)
+        self.console_boot(self.img)
+        with open(self.img, "r+b", buffering=0) as f:
+            path, name = ni.registered_path(bytes.fromhex(self.meta_id))
+            ni.remove_file(ni.open_user(f)[2], path, name)
+        self.assertEqual(self.run_tool("titles", self.img)[1], [])
+
+    def test_leftovers_of_a_cut_off_install_go(self):
+        with open(self.img, "r+b", buffering=0) as f:
+            fat = ni.open_user(f)[2]
+            big = [c for c, n in self.ncas.items() if len(n) > ni.SPLIT_SIZE][0]
+            d = fat.mkdir(fat.ensure_dir(ni.STAGING_DIR), big + ".nca", ni.ATTR_DIR | ni.ATTR_ARC)
+            fat.create_file(d, "00", 1000, iter([b"x" * 1000]))
+        self.assertEqual(self.add(self.img, self.game), 0)
+        self.assertEqual(self.run_tool("list", self.img, "--verify")[0], 0)
+
+    def test_grows_when_full(self):
+        old, ni.GROW_STEP = ni.GROW_STEP, 64 * MiB
+        self.addCleanup(setattr, ni, "GROW_STEP", old)
+        big = os.path.join(self.d, "Big.nsp")
+        with open(big, "wb") as f:
+            f.write(make_package(self.keys, [70 * MiB], 0x0100000000002000)[0])
+        self.assertEqual(self.add(self.img, self.game), 0)
+        self.assertEqual(self.add(self.img, big), 0)
+        self.assertEqual([t[5] for t in self.run_tool("titles", self.img)[1]], ["My Game", "Big"])
+        self.assertEqual(self.run_tool("list", self.img, "--verify")[0], 0)
+        self.assertFalse(os.path.exists(self.img + ".grown"))
 
 
 class TestGrow(Base):
