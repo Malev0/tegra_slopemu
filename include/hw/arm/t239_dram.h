@@ -19,13 +19,19 @@ typedef struct T239DramModule {
     bool confirmed;         /* max_mhz comes from the vendor */
 } T239DramModule;
 
-/* The retail parts, from https://switchbrew.org/wiki/Switch_2:_Hardware */
+/*
+ * The retail parts, from https://switchbrew.org/wiki/Switch_2:_Hardware
+ *
+ * The consoles report one of three top clocks, 3200, 3750 or 4266 MHz, depending
+ * on their DRAM (https://github.com/Horizon-OC/Sky-OC, board_freq_table.cpp). Which
+ * part has which is only certain for Samsung.
+ */
 static const T239DramModule t239_dram_modules[] = {
     /* Samsung's product page: 7500 Mbps. */
     { "K3KL2L20DM-JGCT", "Samsung", 12, 3750, true },
-    /* Micron speed grade -026: 7500 Mbps. A distributor lists rev. B at 3200 MHz. */
-    { "MT62F768M64D4EK-026", "Micron", 12, 3750, true },
-    /* Inferred: 8533 Mbps as for other SK hynix LPDDR5X parts, no source for this one. */
+    /* Distributors list rev. B at 3200 MHz, though the -026 grade reads as 7500 Mbps. */
+    { "MT62F768M64D4EK-026", "Micron", 12, 3200, false },
+    /* The remaining step; other SK hynix LPDDR5X parts are 8533 Mbps. */
     { "H58GE6AK8BX107", "SK hynix", 12, 4266, false },
 };
 
