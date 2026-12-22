@@ -2459,15 +2459,31 @@ static void create_t239_misc(VirtMachineState *vms, DeviceState *smmu)
     create_t239_regs("t239-ptm-0d28", 0x0d280000, 0x2000, 0);
     create_t239_regs_init("t239-host1x-common", 0x13e00000, 0x10000,
                           host1x_common_init, ARRAY_SIZE(host1x_common_init));
-    /* VIC (host1x video image compositor): its Falcon is answered, not run. */
+    /*
+     * host1x engines: their Falcons are answered, not run. Jobs come through
+     * the host1x channels: VIC's are done there, the others' only complete.
+     * NVENC is booted for gameplay recording as soon as a game starts.
+     */
     {
-        DeviceState *vic = qdev_new(TYPE_T239_FALCON);
+        static const struct {
+            const char *name;
+            hwaddr base;
+            uint32_t size;
+        } engines[] = {
+            { "t239-vic",   0x15340000, 0x10000 },
+            { "t239-nvdec", 0x15480000, 0x40000 },
+            { "t239-nvenc", 0x154c0000, 0x40000 },
+        };
 
-        qdev_prop_set_string(vic, "name", "t239-vic");
-        qdev_prop_set_uint32(vic, "size", 0x10000);
-        qdev_prop_set_uint32(vic, "falcon", 0x1000);
-        sysbus_realize_and_unref(SYS_BUS_DEVICE(vic), &error_fatal);
-        sysbus_mmio_map(SYS_BUS_DEVICE(vic), 0, 0x15340000);
+        for (i = 0; i < ARRAY_SIZE(engines); i++) {
+            DeviceState *engine = qdev_new(TYPE_T239_FALCON);
+
+            qdev_prop_set_string(engine, "name", engines[i].name);
+            qdev_prop_set_uint32(engine, "size", engines[i].size);
+            qdev_prop_set_uint32(engine, "falcon", 0x1000);
+            sysbus_realize_and_unref(SYS_BUS_DEVICE(engine), &error_fatal);
+            sysbus_mmio_map(SYS_BUS_DEVICE(engine), 0, engines[i].base);
+        }
     }
     /* DisplayPort AUX channel (the dock's HDMI bridge): nothing attached. */
     sysbus_create_simple(TYPE_T239_DPAUX, 0x155c0000, NULL);
