@@ -1278,6 +1278,19 @@ A caller whose fsp-srv session was closed for an unknown command aborts with
 Account, device, cache and temporary saves are directories with ids counted up
 from 1, found by the attribute in their extra data.
 
+The save manager (`ui/save-manager.cc`, branch `save-manager`) reads this layout
+from the host. Seen in a real image:
+- Profiles: SYSTEM save 8000000000000010, `su/avators/profiles.dat` (0x10
+  header, eight 0xC8 entries: id, id, time, nickname[0x20], data[0x80]). The
+  user id in save attributes is that id with the UUID's fields byte-swapped,
+  the last six bytes as one field.
+- Title names without keys: ns's control cache, SYSTEM save 8000000000000041,
+  `cache0/<title id, little endian, 16 hex><8 zeros><language>.val`: name
+  (0x200), publisher (0x100), icon.
+- Account saves carry no timestamp (extra data 0, FAT time fixed).
+- A guest that is killed leaves SYSTEM's FSInfo free count stale (and some
+  lost clusters).
+
 Snapshots reopen the NAND image by the path saved in them. Save a checkpoint while
 it runs on `nand/nand.img`, and keep a copy to restore from.
 

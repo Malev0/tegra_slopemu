@@ -10,6 +10,7 @@
 #include "cpu.h"
 #include "gdbstub/syscalls.h"
 #include "semihosting/guestfd.h"
+#include "semihosting/open-hook.h"
 #include "semihosting/syscalls.h"
 #include "semihosting/console.h"
 #ifdef CONFIG_USER_ONLY
@@ -284,6 +285,12 @@ static void host_open(CPUState *cs, gdb_syscall_complete_cb complete,
     if (gdb_flags & GDB_O_EXCL) {
         host_flags |= O_EXCL;
     }
+
+#ifndef CONFIG_USER_ONLY
+    if (host_flags & (O_WRONLY | O_RDWR)) {
+        semihost_before_open(p);
+    }
+#endif
 
     ret = open(p, host_flags, mode);
     if (ret < 0) {
