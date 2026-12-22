@@ -186,6 +186,9 @@ def run_display_test(repo, qemu, out):
                 finish_modeset()
                 assert get(phys + notify + 0x60, 4) == finished
                 submit("core", (0x20c, 0))
+                # Let updates tear: they apply at once instead of at the vertical blank.
+                submit("base", (0x308, 0x10))
+                submit("overlay", (0x308, 0x10))
                 submit("base", (0x224, 24 << 16 | 32), (0x22c, 0xe6), (0x230, 2),
                        (0x240, handle), (0x260, 0), (0x2ec, 200 << 4), (0x200, 0))
                 check("nvdisplay-multi-base", frame())
@@ -272,13 +275,20 @@ def run_display_test(repo, qemu, out):
                 finish_modeset(expect_clock=True)
                 qmp("cont")
                 frame_events = 0x6C
-                wr(0x6364, 0xc7980000)
+                wr(0x6364, 0xc0180000)      # 24 more lines from the next frame on
                 qt("clock_step 9999999")
                 assert read_reg(0x1800) == 0
-                assert read_reg(0x6364) == 0xc7980000
+                assert read_reg(0x6364) == 0xc0180000
                 qt("clock_step 1")
                 assert read_reg(0x1800) == frame_events
-                assert read_reg(0x6364) == 0x47980000
+                assert read_reg(0x6364) == 0x40180000
+                wr(0x1800, frame_events)
+                wr(0x6364, 0x80000000)      # and off again after that frame
+                qt("clock_step 19999999")
+                assert read_reg(0x1800) == 0
+                qt("clock_step 1")
+                assert read_reg(0x1800) == frame_events
+                assert read_reg(0x6364) == 0
                 assert read_reg(0x1ec0) == 0
                 assert_display_irq(False)
 
@@ -303,6 +313,18 @@ def run_display_test(repo, qemu, out):
                 qt("clock_step 10000000")
                 assert read_reg(0x1ec0) == 1
                 assert_display_irq(True)
+
+                # A non-tearing update waits for the vertical blank to release.
+                put(phys + notify + 0x80, bytes(8))
+                submit("overlay", (0x308, 0), (0x218, notify_handle), (0x20c, 0x8808),
+                       (0x214, 7), (0x23c, 0), (0x200, 1))
+                assert get(phys + notify + 0x80, 8) == bytes(8)
+                qt("clock_step 9999999")
+                assert get(phys + notify + 0x80, 8) == bytes(8)
+                qt("clock_step 1")
+                assert get(phys + notify + 0x80, 8) == struct.pack("<Q", 7)
+                submit("overlay", (0x308, 0x10), (0x218, 0))
+                wr(0x1858, 2)
 
                 wr(0x1800, frame_events)
                 submit("core", (0x200c, 0), (0x200, 0))

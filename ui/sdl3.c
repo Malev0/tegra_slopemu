@@ -9,6 +9,7 @@
 #include "qemu/osdep.h"
 #include "qemu/error-report.h"
 #include "qemu/module.h"
+#include "qemu/main-loop.h"
 #include "ui/console.h"
 #include "ui/input.h"
 #include "ui/kbd-state.h"
@@ -63,6 +64,8 @@ static int sdl3_num_consoles;
 static int sdl3_active;
 static bool sdl3_fullscreen;
 static SDL_FRect sdl3_screen;
+static QEMUBH *sdl3_frame_bh;
+static int64_t sdl3_frame_ms; /* when the window was last drawn */
 static bool sdl3_touching; /* the left mouse button touches the screen */
 static SDL_FingerID sdl3_fingers[10]; /* multi-touch slot -> finger, 0 if free */
 
@@ -145,22 +148,35 @@ static void sdl3_update(DisplayChangeListener *dcl, int x, int y, int w, int h)
         scon->dirty = rect;
         scon->pixels_pending = true;
     }
+    if (scon == sdl3_active_console() && sdl3_frame_bh) {
+        /* Show a new picture now, not when the next refresh is due. */
+        qemu_bh_schedule(sdl3_frame_bh);
+    }
 }
 
 static void sdl3_upload_pending(Sdl3Console *scon)
 {
     DisplaySurface *surface = scon->surface;
-    const SDL_Rect *rect = &scon->dirty;
+    const SDL_Rect dirty = scon->dirty;
+    const SDL_Rect *rect = &dirty;
+    /* Guest CPUs write to the text consoles; graphic ones change on this thread. */
+    bool unlock = QEMU_IS_GRAPHIC_CONSOLE(scon->dcl.con);
 
     scon->pixels_pending = false;
     if (sdl3_bind_metal_texture(scon) || !scon->texture || !surface) {
         return;
+    }
+    if (unlock) {
+        bql_unlock();
     }
     SDL_UpdateTexture(scon->texture, rect,
                       (uint8_t *)surface_data(surface) +
                       surface_bytes_per_pixel(surface) * rect->x +
                       surface_stride(surface) * rect->y,
                       surface_stride(surface));
+    if (unlock) {
+        bql_lock();
+    }
 }
 
 static SDL_PixelFormat sdl3_pixel_format(pixman_format_code_t format)
@@ -499,6 +515,34 @@ void sdl3_qmp_free(char *response)
 
 /* Virtual controllers of the machine (see hw/arm/tegra2/t239_virtual_input). */
 static const char *const sdl3_joycon_props[] = { "left-attached", "right-attached" };
+static const char *const sdl3_joycon_held_props[] = { "left-held", "right-held" };
+
+/* New pictures the T239 display showed in the last second, -1 if there is none. */
+static float sdl3_guest_fps(void)
+{
+    static Object *display;
+    static bool looked;
+    static int64_t since;
+    static uint32_t count;
+    static float fps;
+    int64_t now = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
+
+    if (!looked) {
+        looked = true;
+        display = object_resolve_path_type("", "t239-nvdisplay", NULL);
+    }
+    if (!display) {
+        return -1;
+    }
+    if (now - since >= 1000) {
+        uint32_t frames = object_property_get_uint(display, "frame-count", &error_abort);
+
+        fps = since ? (frames - count) * 1000.0f / (now - since) : 0;
+        count = frames;
+        since = now;
+    }
+    return fps;
+}
 
 static void sdl3_frame(void)
 {
@@ -512,7 +556,9 @@ static void sdl3_frame(void)
         .rotate = 0,
         .has_rotate = false,
         .rotate_auto = true,
+        .guest_fps = sdl3_guest_fps(),
     };
+    static uint64_t joycon_held[2];
     Sdl3GuiActions actions;
     SDL_Event ev;
     bool text;
@@ -556,7 +602,11 @@ static void sdl3_frame(void)
         }
     }
 
+    /* This can wait for the host's display; the guest should not. */
+    bql_unlock();
     sdl3_gui_frame(&state, &actions);
+    SDL_RenderPresent(sdl3_renderer);
+    bql_lock();
     sdl3_screen = actions.screen;
 
     sdl3_select(actions.select_console);
@@ -567,6 +617,11 @@ static void sdl3_frame(void)
         if (joycons && actions.toggle_joycon[i]) {
             object_property_set_bool(joycons, sdl3_joycon_props[i],
                                      !state.joycon_attached[i], &error_abort);
+        }
+        if (joycons && actions.joycon_held[i] != joycon_held[i]) {
+            joycon_held[i] = actions.joycon_held[i];
+            object_property_set_uint(joycons, sdl3_joycon_held_props[i],
+                                     joycon_held[i], &error_abort);
         }
     }
     if (actions.toggle_pause) {
@@ -597,12 +652,20 @@ static void sdl3_frame(void)
     }
 }
 
+static void sdl3_draw(void *opaque)
+{
+
+    sdl3_frame_ms = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
+    sdl3_frame();
+}
+
 static void sdl3_refresh(DisplayChangeListener *dcl)
 {
     graphic_hw_update(dcl->con);
     /* All consoles share the window, so it is drawn once per refresh. */
-    if (dcl == &sdl3_consoles[0].dcl) {
-        sdl3_frame();
+    if (dcl == &sdl3_consoles[0].dcl &&
+        qemu_clock_get_ms(QEMU_CLOCK_REALTIME) - sdl3_frame_ms >= SDL3_REFRESH_INTERVAL - 2) {
+        sdl3_draw(NULL);
     }
 }
 
@@ -660,12 +723,16 @@ static void sdl3_display_init(DisplayState *ds, DisplayOptions *o)
         error_report("sdl3: cannot create a window: %s", SDL_GetError());
         exit(1);
     }
+    /* Of SDL's drivers OpenGL uploads a frame fastest; SDL_RENDER_DRIVER overrides. */
+    SDL_SetHintWithPriority(SDL_HINT_RENDER_DRIVER,
+                            "opengl,direct3d11,vulkan,software", SDL_HINT_DEFAULT);
     sdl3_renderer = SDL_CreateRenderer(sdl3_window, NULL);
     if (!sdl3_renderer) {
         error_report("sdl3: cannot create a renderer: %s", SDL_GetError());
         exit(1);
     }
     sdl3_gui_init(sdl3_window, sdl3_renderer);
+    sdl3_frame_bh = qemu_bh_new(sdl3_draw, NULL);
 
     for (i = 0; qemu_console_lookup_by_index(i); i++) {
     }

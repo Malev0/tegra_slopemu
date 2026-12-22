@@ -503,7 +503,7 @@ struct CPUState {
 
     struct CPUJumpCache *tb_jmp_cache;
     /*
-     * XORed into the PC of jump cache entries, to keep the entries of
+     * XORed into the PC (of the lower half) of jump cache entries, to keep the entries of
      * different address spaces apart (see tlb_switch_asid()).
      */
     vaddr tb_jmp_cache_tag;

@@ -94,6 +94,16 @@ void tegra_gpu_core_submit(TegraGpuCore *core, const TegraGpuChannelDesc *desc,
 void tegra_gpu_flush_all(void);
 
 /*
+ * If a renderer holds the current contents of the block linear surface of
+ * 32-bit pixels at @host (its first byte in guest RAM), copy its first @height
+ * rows of @row_bytes bytes to a buffer and return that, tightly packed rows of
+ * *@stride bytes. It is valid until the next call. Returns NULL otherwise.
+ * One thread at a time may use this; it must not hold the BQL.
+ */
+const uint8_t *tegra_gpu_read_surface(const void *host, uint32_t row_bytes, uint32_t height,
+                                      uint32_t block_height_log2, uint32_t *stride);
+
+/*
  * Serialize the channels and engine state (not caches or renderer objects).
  * Allocates *out with g_malloc; the caller frees it. Call while no
  * submission is running.

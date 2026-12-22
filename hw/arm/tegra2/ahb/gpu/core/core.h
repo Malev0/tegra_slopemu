@@ -76,6 +76,9 @@ public:
     void upload_target(uint64_t id, uint32_t format, const Surface &surface,
                        std::vector<uint8_t> *raw);
     bool read_target(uint64_t id, const Surface &surface, std::vector<uint8_t> &raw);
+    /* Copy target @id for the CPU to read, without waiting for the GPU; see Renderer. */
+    bool start_copy(uint64_t id);
+    const uint8_t *finish_copy();
     void clear_target(uint64_t id, const TargetClear &clear);
     bool clear_depth_target(const DepthClear &clear);
     void drop_target(uint64_t id);

@@ -165,6 +165,39 @@ def test_pad(qmp, qt):
     assert sticks() == (32767, 0, 0, 0), "unplugged"
 
 
+def test_held(qmp, qt):
+    """The display's Joy-Con panel: every button bit and the sticks."""
+    _, _, sticks, advance = pad_helpers(qmp, qt)
+
+    def hold(side, bits):
+        qmp("qom-set", path="/machine/virtual-input", property=f"{side}-held", value=bits)
+
+    def read(side):
+        words = [int(qt(f"readl {base + (side == 'right') * 4:#x}"), 16) & 0xffffffff
+                 for base in (LEFT_BUTTONS, LEFT_BUTTONS + 0x24)]
+        return words[0] | words[1] << 32
+
+    for side, bits in (("left", (4, 6, 8, 11, 12, 13, 14, 15, 19, 33, 34)),
+                       ("right", (0, 1, 2, 3, 5, 7, 9, 10, 18, 35, 36, 41))):
+        for bit in bits:
+            hold(side, 1 << bit)
+            assert read(side) == 1 << bit, f"{side} bit {bit}"
+            advance(200)
+            assert read(side) == 1 << bit, f"{side} bit {bit} held"
+            hold(side, 0)
+            assert read(side) == 0, f"{side} bit {bit} released"
+            advance(40)
+        axis = 2 * (side == "right")
+        for bit, index, value in ((60, 0, -0x7fff), (61, 1, 0x7fff),
+                                  (62, 0, 0x7fff), (63, 1, -0x7fff)):
+            hold(side, 1 << bit)
+            expected = [0] * 4
+            expected[axis + index] = value
+            assert sticks() == tuple(expected), f"{side} stick bit {bit}"
+            hold(side, 0)
+        assert sticks() == (0, 0, 0, 0)
+
+
 def test_label_layout(qmp, qt):
     pad, buttons, _, advance = pad_helpers(qmp, qt)
 
@@ -238,5 +271,6 @@ if __name__ == "__main__":
     qemu = args.qemu.resolve()
     run(repo, qemu, test_presses)
     run(repo, qemu, test_pad)
+    run(repo, qemu, test_held)
     run(repo, qemu, test_label_layout, "gamepad-layout=label")
     print("Virtual controller button taps, holds and gamepad mapping passed")

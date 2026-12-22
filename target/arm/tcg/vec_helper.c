@@ -1358,6 +1358,124 @@ static float32 float32_rsqrts_nf(float32 op1, float32 op2, float_status *stat)
     return float32_div(op1, float32_two, stat);
 }
 
+/*
+ * Four single precision lanes on the host's FPU, with the results and flags
+ * of softfloat. Returns false, with nothing changed, for what the host might
+ * do differently: special values, tiny results and other rounding modes.
+ */
+#if defined(__x86_64__) && defined(__FMA__)
+#include <immintrin.h>
+#define F32X4 1
+
+enum { F32X4_ADD, F32X4_SUB, F32X4_MUL, F32X4_FMA };
+
+static inline QEMU_ALWAYS_INLINE bool
+f32x4_op(int op, __m128 a, __m128 b, __m128 c, __m128 *out, float_status *s)
+{
+    const __m128 zero = _mm_setzero_ps();
+    const __m128 sign = _mm_set1_ps(-0.0f);
+    bool inexact = s->float_exception_flags & float_flag_inexact;
+    __m128 r, abs, ok, zero_ok, err;
+
+    if (unlikely(s->float_rounding_mode != float_round_nearest_even)) {
+        return false;
+    }
+    if (s->flush_inputs_to_zero) {
+        /* Without denormal inputs there is nothing to flush. */
+        const __m128 min = _mm_set1_ps(0x1p-126f);
+        __m128 tiny = _mm_and_ps(_mm_cmplt_ps(_mm_andnot_ps(sign, a), min),
+                                 _mm_cmpneq_ps(a, zero));
+
+        tiny = _mm_or_ps(tiny, _mm_and_ps(_mm_cmplt_ps(_mm_andnot_ps(sign, b), min),
+                                          _mm_cmpneq_ps(b, zero)));
+        tiny = _mm_or_ps(tiny, _mm_and_ps(_mm_cmplt_ps(_mm_andnot_ps(sign, c), min),
+                                          _mm_cmpneq_ps(c, zero)));
+        if (unlikely(_mm_movemask_ps(tiny))) {
+            return false;
+        }
+    }
+    if (op == F32X4_ADD || op == F32X4_SUB) {
+        if (op == F32X4_SUB) {
+            b = _mm_xor_ps(b, sign);
+        }
+        r = _mm_add_ps(a, b);
+        zero_ok = _mm_cmpeq_ps(zero, zero); /* it is exact */
+    } else {
+        if (op == F32X4_MUL) {
+            r = _mm_mul_ps(a, b);
+        } else if (inexact) {
+            r = _mm_fmadd_ps(a, b, c);
+        } else {
+            return false;
+        }
+        zero_ok = _mm_or_ps(_mm_cmpeq_ps(a, zero), _mm_cmpeq_ps(b, zero));
+    }
+    abs = _mm_andnot_ps(sign, r);
+    /* The bound keeps the error of a product representable. */
+    ok = _mm_and_ps(_mm_cmpgt_ps(abs, _mm_set1_ps(inexact ? 0x1p-126f : 0x1p-100f)),
+                    _mm_cmplt_ps(abs, _mm_set1_ps(__builtin_inff())));
+    ok = _mm_or_ps(ok, _mm_and_ps(_mm_cmpeq_ps(r, zero), zero_ok));
+    if (unlikely(_mm_movemask_ps(ok) != 15)) {
+        return false;
+    }
+    if (unlikely(!inexact)) {
+        if (op == F32X4_MUL) {
+            err = _mm_fmsub_ps(a, b, r);
+        } else {
+            __m128 bb = _mm_sub_ps(r, a);
+
+            err = _mm_add_ps(_mm_sub_ps(a, _mm_sub_ps(r, bb)), _mm_sub_ps(b, bb));
+        }
+        if (_mm_movemask_ps(_mm_cmpneq_ps(err, zero))) {
+            float_raise(float_flag_inexact, s);
+        }
+    }
+    *out = r;
+    return true;
+}
+
+/* A vector may also be 8 bytes long; the other lanes are then 0. */
+static inline __m128 f32x4_load(const void *p, intptr_t size)
+{
+    return size < 16 ? _mm_castsi128_ps(_mm_loadl_epi64(p)) : _mm_loadu_ps(p);
+}
+
+static inline void f32x4_store(void *p, __m128 v, intptr_t size)
+{
+    if (size < 16) {
+        _mm_storel_epi64(p, _mm_castps_si128(v));
+    } else {
+        _mm_storeu_ps(p, v);
+    }
+}
+#else
+#define F32X4 0
+#endif
+
+#if F32X4
+#define DO_3OP_S(NAME, OP, FUNC) \
+void HELPER(NAME)(void *vd, void *vn, void *vm, void *stat, uint32_t desc) \
+{                                                                          \
+    intptr_t i, j, oprsz = simd_oprsz(desc);                               \
+    float32 *d = vd, *n = vn, *m = vm;                                     \
+    for (i = 0; i < oprsz / 4; i += 4) {                                   \
+        __m128 r;                                                          \
+        if (likely(f32x4_op(OP, f32x4_load(n + i, oprsz),                  \
+                            f32x4_load(m + i, oprsz), _mm_setzero_ps(),    \
+                            &r, stat))) {                                  \
+            f32x4_store(d + i, r, oprsz);                                  \
+            continue;                                                      \
+        }                                                                  \
+        for (j = i; j < MIN(i + 4, oprsz / 4); j++) {                      \
+            d[j] = FUNC(n[j], m[j], stat);                                 \
+        }                                                                  \
+    }                                                                      \
+    clear_tail(d, oprsz, simd_maxsz(desc));                                \
+}
+#else
+#define DO_3OP_S(NAME, OP, FUNC) DO_3OP(NAME, FUNC, float32)
+#endif
+
 #define DO_3OP(NAME, FUNC, TYPE) \
 void HELPER(NAME)(void *vd, void *vn, void *vm, void *stat, uint32_t desc) \
 {                                                                          \
@@ -1370,15 +1488,15 @@ void HELPER(NAME)(void *vd, void *vn, void *vm, void *stat, uint32_t desc) \
 }
 
 DO_3OP(gvec_fadd_h, float16_add, float16)
-DO_3OP(gvec_fadd_s, float32_add, float32)
+DO_3OP_S(gvec_fadd_s, F32X4_ADD, float32_add)
 DO_3OP(gvec_fadd_d, float64_add, float64)
 
 DO_3OP(gvec_fsub_h, float16_sub, float16)
-DO_3OP(gvec_fsub_s, float32_sub, float32)
+DO_3OP_S(gvec_fsub_s, F32X4_SUB, float32_sub)
 DO_3OP(gvec_fsub_d, float64_sub, float64)
 
 DO_3OP(gvec_fmul_h, float16_mul, float16)
-DO_3OP(gvec_fmul_s, float32_mul, float32)
+DO_3OP_S(gvec_fmul_s, F32X4_MUL, float32_mul)
 DO_3OP(gvec_fmul_d, float64_mul, float64)
 
 DO_3OP(gvec_ftsmul_h, float16_ftsmul, float16)
@@ -1513,6 +1631,32 @@ static float64 float64_mulsub_f(float64 dest, float64 op1, float64 op2,
     return float64_muladd(float64_chs(op1), op2, dest, 0, stat);
 }
 
+#if F32X4
+#define DO_MULADD_S(NAME, FUNC, NEG)                                       \
+void HELPER(NAME)(void *vd, void *vn, void *vm, void *stat, uint32_t desc) \
+{                                                                          \
+    const __m128 sign = _mm_set1_ps(NEG ? -0.0f : 0.0f);                   \
+    intptr_t i, j, oprsz = simd_oprsz(desc);                               \
+    float32 *d = vd, *n = vn, *m = vm;                                     \
+    for (i = 0; i < oprsz / 4; i += 4) {                                   \
+        __m128 r;                                                          \
+        if (likely(f32x4_op(F32X4_FMA,                                     \
+                            _mm_xor_ps(f32x4_load(n + i, oprsz), sign),    \
+                            f32x4_load(m + i, oprsz),                      \
+                            f32x4_load(d + i, oprsz), &r, stat))) {        \
+            f32x4_store(d + i, r, oprsz);                                  \
+            continue;                                                      \
+        }                                                                  \
+        for (j = i; j < MIN(i + 4, oprsz / 4); j++) {                      \
+            d[j] = FUNC(d[j], n[j], m[j], stat);                           \
+        }                                                                  \
+    }                                                                      \
+    clear_tail(d, oprsz, simd_maxsz(desc));                                \
+}
+#else
+#define DO_MULADD_S(NAME, FUNC, NEG) DO_MULADD(NAME, FUNC, float32)
+#endif
+
 #define DO_MULADD(NAME, FUNC, TYPE)                                     \
 void HELPER(NAME)(void *vd, void *vn, void *vm, void *stat, uint32_t desc) \
 {                                                                          \
@@ -1531,11 +1675,11 @@ DO_MULADD(gvec_fmls_h, float16_mulsub_nf, float16)
 DO_MULADD(gvec_fmls_s, float32_mulsub_nf, float32)
 
 DO_MULADD(gvec_vfma_h, float16_muladd_f, float16)
-DO_MULADD(gvec_vfma_s, float32_muladd_f, float32)
+DO_MULADD_S(gvec_vfma_s, float32_muladd_f, 0)
 DO_MULADD(gvec_vfma_d, float64_muladd_f, float64)
 
 DO_MULADD(gvec_vfms_h, float16_mulsub_f, float16)
-DO_MULADD(gvec_vfms_s, float32_mulsub_f, float32)
+DO_MULADD_S(gvec_vfms_s, float32_mulsub_f, 1)
 DO_MULADD(gvec_vfms_d, float64_mulsub_f, float64)
 
 /* For the indexed ops, SVE applies the index per 128-bit vector segment.
@@ -1609,7 +1753,33 @@ void HELPER(NAME)(void *vd, void *vn, void *vm, void *stat, uint32_t desc) \
 #define nop(N, M, S) (M)
 
 DO_FMUL_IDX(gvec_fmul_idx_h, nop, float16_mul, float16, H2)
+#if F32X4
+void HELPER(gvec_fmul_idx_s)(void *vd, void *vn, void *vm, void *stat, uint32_t desc)
+{
+    intptr_t i, j, oprsz = simd_oprsz(desc);
+    intptr_t segment = MIN(16, oprsz) / 4;
+    intptr_t idx = simd_data(desc);
+    float32 *d = vd, *n = vn, *m = vm;
+
+    for (i = 0; i < oprsz / 4; i += segment) {
+        float32 mm = m[i + idx];
+        __m128 r;
+
+        if (likely(f32x4_op(F32X4_MUL, f32x4_load(n + i, oprsz),
+                            _mm_castsi128_ps(_mm_set1_epi32(mm)), _mm_setzero_ps(),
+                            &r, stat))) {
+            f32x4_store(d + i, r, oprsz);
+            continue;
+        }
+        for (j = 0; j < segment; j++) {
+            d[i + j] = float32_mul(n[i + j], mm, stat);
+        }
+    }
+    clear_tail(d, oprsz, simd_maxsz(desc));
+}
+#else
 DO_FMUL_IDX(gvec_fmul_idx_s, nop, float32_mul, float32, H4)
+#endif
 DO_FMUL_IDX(gvec_fmul_idx_d, nop, float64_mul, float64, H8)
 
 #ifdef TARGET_AARCH64
@@ -1654,7 +1824,37 @@ void HELPER(NAME)(void *vd, void *vn, void *vm, void *va,                  \
 }
 
 DO_FMLA_IDX(gvec_fmla_idx_h, float16, H2)
+#if F32X4
+void HELPER(gvec_fmla_idx_s)(void *vd, void *vn, void *vm, void *va,
+                             void *stat, uint32_t desc)
+{
+    intptr_t i, j, oprsz = simd_oprsz(desc);
+    intptr_t segment = MIN(16, oprsz) / 4;
+    float32 op1_neg = extract32(desc, SIMD_DATA_SHIFT, 1) << 31;
+    intptr_t idx = desc >> (SIMD_DATA_SHIFT + 1);
+    float32 *d = vd, *n = vn, *m = vm, *a = va;
+
+    for (i = 0; i < oprsz / 4; i += segment) {
+        float32 mm = m[i + idx];
+        __m128 r;
+
+        if (likely(f32x4_op(F32X4_FMA,
+                            _mm_xor_ps(f32x4_load(n + i, oprsz),
+                                       _mm_castsi128_ps(_mm_set1_epi32(op1_neg))),
+                            _mm_castsi128_ps(_mm_set1_epi32(mm)),
+                            f32x4_load(a + i, oprsz), &r, stat))) {
+            f32x4_store(d + i, r, oprsz);
+            continue;
+        }
+        for (j = 0; j < segment; j++) {
+            d[i + j] = float32_muladd(n[i + j] ^ op1_neg, mm, a[i + j], 0, stat);
+        }
+    }
+    clear_tail(d, oprsz, simd_maxsz(desc));
+}
+#else
 DO_FMLA_IDX(gvec_fmla_idx_s, float32, H4)
+#endif
 DO_FMLA_IDX(gvec_fmla_idx_d, float64, H8)
 
 #undef DO_FMLA_IDX

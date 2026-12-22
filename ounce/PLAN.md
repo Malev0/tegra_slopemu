@@ -989,8 +989,31 @@ console answers, to replace our guesses. Its output is private.
 
 ### HOME at 60 fps (2026-12-21, night)
 
-HOME presents 57 to 59 frames a second without a display and about 50 with one;
-it was 7 to 8. No host thread was busy before: every window update read,
+HOME runs at 60 fps in a real window and shows each frame for one 60 Hz refresh
+(353 of 358 frames in a 6 second run). Earlier numbers here counted window
+updates, not pictures, and the picture was visibly uneven.
+
+- The panel has one DSC timing, 1080x1920 at 120 Hz with 1944 lines. vi2 gets
+  lower rates by lengthening the vertical front porch through PDISP 0x616364:
+  bit 31 pending, bit 30 enable, bits 29:16 extra lines. HOME uses 1944 more, so
+  60 Hz. The model ignored that and ran at 120 Hz. vi2 then takes a refresh event
+  only 8.33 ms or more after the last one, so frames lasted 1, 2 or 3 refreshes
+  at random. vi2's mode is at +0x30 of its display object, with the rate in mHz.
+- Window updates now take effect at the vertical blank, as on hardware, unless
+  SET_PRESENT_CONTROL allows tearing.
+- Windows ran timers about 1 ms late. `main-loop.c` uses a high-resolution timer
+  and polls for the last half millisecond.
+- The scheduler's sync request (syncpoint 193 to 176) is answered at once and not
+  from a 1 ms timer.
+- The SDL window uploads and draws without the big QEMU lock. SDL's OpenGL driver
+  uploads fastest and is the default; `SDL_RENDER_DRIVER` overrides it.
+- TCG: `asid-tlb-slots` is on in the launcher (`-AsidSlots`, default 32). It
+  stopped about 5,000 full TLB flushes a second. The jump cache is larger, and
+  single-precision vector operations use host SIMD when the result is exact in
+  value and flags (6 million random cases matched softfloat).
+- `T239_PERF_EVENTS=<file>` logs when each measured step began and ended.
+
+Before that, HOME presented 7 to 8 frames a second. No host thread was busy before: every window update read,
 converted and blended the surfaces while holding the big QEMU lock, so all guest
 CPUs waited, and this was repeated ten times a second without an update.
 
@@ -1046,6 +1069,14 @@ swallow Guide. The trigger threshold is 25% and the stick dead zone 15%.
 Tried with an Xbox Series X pad over Bluetooth: it works. Presses were lost while
 HOME ran at 8 fps; with pad.py none are lost at 60 fps.
 
+### Virtual Joy-Con buttons
+
+The virtual input device has 64-bit button registers and the properties
+`left-held` and `right-held`. hid's bits: HOME 18, capture 19, left SL 33 and SR
+34, right SL 35 and SR 36, C (GameChat) 41. C needs the Joy-Con 2 device types,
+33 for right and 34 for left. The Joy-Con menu in the window has every button of
+both controllers. C at HOME opens GameChat's user selection.
+
 ### Titles
 
 HOME shows a title installed by the `titles` branch, and starting it no longer
@@ -1058,8 +1089,13 @@ orphaned contents at boot, hence the staging in Contents/pending.
 
 1. Run the GameChat compute programs that choose between several pointers. They
    are skipped now, which is safe; GameChat itself is untested.
-2. Performance of games. HOME is at the panel's rate. Needed: a title that may
+2. Performance of games. HOME runs at 60 fps. Needed: a title that may
    start (valid licence) or homebrew with a real 3D load, then `T239_PERF`.
+   Ideas from reading lichii (GPL-3.0, so ideas only), best first: bind resident
+   render targets as textures instead of writing them back and uploading them;
+   find shaders by address instead of hashing the code on every draw; skip
+   unchanged GL state and per-draw debug checks; pass constant buffer data in
+   runs; written storage buffers without a stall; a shader cache on disk.
 3. Boot-test the Ozone `stock-fidelity` branch and merge it with `titles`. Then
    replace guesses with the console dump's values: GetConfig failures
    (2026-0002), GetFsVariant 2, BIS partition sizes, FS stack usage and the clkrst

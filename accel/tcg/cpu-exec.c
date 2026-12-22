@@ -262,7 +262,7 @@ static inline TranslationBlock *tb_lookup(CPUState *cpu, vaddr pc,
 
     tb = qatomic_read(&jc->array[hash].tb);
     if (likely(tb &&
-               jc->array[hash].pc == (pc ^ cpu->tb_jmp_cache_tag) &&
+               jc->array[hash].pc == tb_jmp_cache_pc(cpu, pc) &&
                tb->cs_base == cs_base &&
                tb->flags == flags &&
                tb_cflags(tb) == cflags)) {
@@ -274,7 +274,7 @@ static inline TranslationBlock *tb_lookup(CPUState *cpu, vaddr pc,
         return NULL;
     }
 
-    jc->array[hash].pc = pc ^ cpu->tb_jmp_cache_tag;
+    jc->array[hash].pc = tb_jmp_cache_pc(cpu, pc);
     qatomic_set(&jc->array[hash].tb, tb);
 
 hit:
@@ -999,7 +999,7 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
                  */
                 h = tb_jmp_cache_hash_func(pc);
                 jc = cpu->tb_jmp_cache;
-                jc->array[h].pc = pc ^ cpu->tb_jmp_cache_tag;
+                jc->array[h].pc = tb_jmp_cache_pc(cpu, pc);
                 qatomic_set(&jc->array[h].tb, tb);
             }
 

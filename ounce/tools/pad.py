@@ -5,6 +5,7 @@
   pad.py right right a     press buttons in turn
   pad.py l+r --hold 1.5    press buttons together, for 1.5 seconds
   pad.py ls-down           push the left stick down (ls-/rs- left right up down)
+  pad.py c sl-right        C (GameChat); the rail buttons are sl-/sr- left right
   pad.py touch:960,540     tap the 1920x1080 screen
   pad.py detach-right      take a Joy-Con off (attach-/detach- left right)
   pad.py wait:2            pause between actions
@@ -22,10 +23,27 @@ KEYS = {
     "a": "z", "b": "x", "x": "c", "y": "v", "lstick": "f", "rstick": "h",
     "l": "q", "r": "e", "zl": "1", "zr": "3", "plus": "equal", "minus": "minus",
     "left": "left", "up": "up", "right": "right", "down": "down",
-    "home": "home", "capture": "f2",
+    "home": "home", "capture": "f2", "c": "f3",
     "ls-left": "a", "ls-right": "d", "ls-down": "s", "ls-up": "w",
     "rs-left": "j", "rs-right": "l", "rs-down": "k", "rs-up": "i",
 }
+
+
+# Buttons without a key: the controller and its bit in the button registers.
+HELD = {"sl-left": ("left", 33), "sr-left": ("left", 34),
+        "sl-right": ("right", 35), "sr-right": ("right", 36)}
+
+
+def hold(port, action, down):
+    held = {"left": 0, "right": 0}
+    for part in action.lower().split("+"):
+        if part in HELD:
+            side, bit = HELD[part]
+            held[side] |= 1 << bit
+    for side, bits in held.items():
+        if bits:
+            execute(port, "qom-set", {"path": "/machine/virtual-input", "property": side + "-held",
+                                      "value": bits if down else 0})
 
 
 def events(action, down):
@@ -38,11 +56,13 @@ def events(action, down):
                     value = max(0, min(0x7FFF, value * 0x8000 // size))
                     result.append({"type": "abs", "data": {"axis": axis, "value": value}})
             result.append({"type": "btn", "data": {"button": "left", "down": down}})
+        elif part in HELD:
+            pass
         elif part in KEYS:
             result.append({"type": "key", "data": {
                 "down": down, "key": {"type": "qcode", "data": KEYS[part]}}})
         else:
-            raise SystemExit(f"unknown action {part!r}; buttons: {' '.join(KEYS)}")
+            raise SystemExit(f"unknown action {part!r}; buttons: {' '.join([*KEYS, *HELD])}")
     return result
 
 
@@ -94,10 +114,12 @@ def main():
             time.sleep(args.gap)
             continue
         send(args.port, events(action, True))
+        hold(args.port, action, True)
         try:
             time.sleep(args.hold)
         finally:
             send(args.port, events(action, False))
+            hold(args.port, action, False)
         time.sleep(args.gap)
 
 

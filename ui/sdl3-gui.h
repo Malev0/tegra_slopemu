@@ -33,6 +33,7 @@ typedef struct Sdl3GuiState {
     bool rotate_auto; /* the rotation follows the guest */
     bool has_joycons;
     bool joycon_attached[2]; /* left, right; valid if has_joycons */
+    float guest_fps; /* new pictures a second, negative if not known */
 } Sdl3GuiState;
 
 /* What the user asked for during a frame. */
@@ -44,6 +45,11 @@ typedef struct Sdl3GuiActions {
     bool quit;
     bool toggle_fullscreen;
     bool toggle_joycon[2]; /* attach or detach left, right */
+    /*
+     * Buttons held in the Joy-Con panel, left and right: HidNpadButton bits,
+     * and from bit 60 the stick pushed left, up, right or down.
+     */
+    uint64_t joycon_held[2];
     SDL_FRect screen; /* where the console is drawn, in window points; empty if not */
 } Sdl3GuiActions;
 
@@ -69,7 +75,7 @@ bool sdl3_gui_wants_mouse(void);
 /* True if the GUI has a text field focused. */
 bool sdl3_gui_wants_text_input(void);
 
-/* Lay out, render and present one frame. */
+/* Lay out and render one frame; the caller presents it. */
 void sdl3_gui_frame(const Sdl3GuiState *state, Sdl3GuiActions *actions);
 
 #ifdef __cplusplus

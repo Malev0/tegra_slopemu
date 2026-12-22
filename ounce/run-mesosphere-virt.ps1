@@ -14,6 +14,7 @@ param(
     [switch]$ShowDisplay,
     # Extra QEMU arguments, e.g. "-dfilter 0xd06c0000+0x200000".
     [string]$Extra = "",
+    [int]$AsidSlots = 32,
     [string]$Incoming,
     [switch]$ColdBoot,
     [ValidateRange(1, 65535)][int]$QmpPort = 4444,
@@ -50,6 +51,8 @@ $instance = "mesosphere-" + [guid]::NewGuid().ToString("N")
 $qemuArgs = @(
     "-name", $instance,
     "-machine", "virt,virtualization=on,gic-version=2,num-spis=672,t239-memmap=on",
+    # Keep the TLBs of the processes that ran last, instead of flushing at each switch.
+    "-accel", "tcg,thread=multi,asid-tlb-slots=$AsidSlots",
     "-cpu", "$Cpu,cntfrq=$CntFrq",
     "-smp", "$Cpus",
     "-m", "4G",

@@ -82,6 +82,7 @@
 #include "qapi/error.h"
 #include "hw/sysbus.h"
 #include "hw/irq.h"
+#include "migration/misc.h"
 #include "migration/vmstate.h"
 #include "exec/address-spaces.h"
 #include "qemu/main-loop.h"
@@ -400,6 +401,7 @@ struct T239GpuState {
      * on demand, then runs the other channels. All under queue_lock.
      */
     bool worker_busy;           /* a submission is running */
+    NotifierWithReturn migration_notifier;
     bool drain;                 /* waits return at once, to empty the queue */
     unsigned idle_workers;
     unsigned waiting_channels;
@@ -425,6 +427,8 @@ struct T239GpuState {
     bool trace_regs;            /* log every access; qom-set trace-regs */
     uint8_t *gsp_emem;
     QEMUTimer *gsp_sync_timer;
+    QEMUBH *gsp_sync_bh;
+    Notifier gsp_sync_notifier;
     uint64_t gsp_sync_request;
     uint64_t gsp_sync_completion;
     uint64_t pmu_pdb;           /* PMU address space; 0: the PMU is not running */
@@ -920,19 +924,11 @@ static void gsp_syncpoint_tick(void *opaque)
 {
     T239GpuState *s = opaque;
     uint32_t request, completion;
-    bool busy;
 
     if (!s->gsp_sync_request || !s->gsp_sync_completion) {
         return;
     }
     timer_mod(s->gsp_sync_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + SCALE_MS);
-
-    qemu_mutex_lock(&s->queue_lock);
-    busy = s->worker_busy || gpu_next_submit(s);
-    qemu_mutex_unlock(&s->queue_lock);
-    if (busy) {
-        return;
-    }
 
     request = t239_rd32(s->gsp_sync_request);
     completion = t239_rd32(s->gsp_sync_completion);
@@ -943,6 +939,18 @@ static void gsp_syncpoint_tick(void *opaque)
     for (int32_t i = 0; i < MIN(pending, 64); i++) {
         uint32_t payload = cpu_to_le32(completion + i + 1);
         t239_host_phys_write(s, s->gsp_sync_completion, &payload, sizeof(payload));
+    }
+}
+
+/* The guest waits for the answer in each frame, so do not wait for the timer. */
+static void gsp_syncpoint_set(Notifier *notifier, void *data)
+{
+    T239GpuState *s = container_of(notifier, T239GpuState, gsp_sync_notifier);
+    uint64_t pa = T239_HOST1X_SHIM_BASE +
+                  (uint64_t)*(unsigned *)data * T239_HOST1X_SHIM_STRIDE;
+
+    if (pa == s->gsp_sync_request) {
+        qemu_bh_schedule(s->gsp_sync_bh);
     }
 }
 
@@ -1103,11 +1111,55 @@ static void pmu_run_queues(T239GpuState *s)
 }
 
 /* A paused VM is inspected (gdb, memory dumps): show what the GPU rendered. */
+/* Finish the work in flight, for a snapshot. */
+static void gpu_drain(T239GpuState *s)
+{
+    /* The VM is stopped, so no doorbell adds work: let the worker finish. */
+    qemu_mutex_lock(&s->queue_lock);
+    if (!QSIMPLEQ_EMPTY(&s->queue) || s->worker_busy || s->waiting_channels) {
+        /* The worker may need the BQL (MMIO accesses). */
+        bool had_bql = bql_locked();
+
+        if (had_bql) {
+            bql_unlock();
+        }
+        /* A stopped CPU releases nothing: waiting channels go on. */
+        s->drain = true;
+        while (!QSIMPLEQ_EMPTY(&s->queue) || s->worker_busy || s->waiting_channels) {
+            qemu_cond_wait(&s->idle_cond, &s->queue_lock);
+        }
+        s->drain = false;
+        qemu_mutex_unlock(&s->queue_lock);
+        if (had_bql) {
+            bql_lock();
+        }
+    } else {
+        qemu_mutex_unlock(&s->queue_lock);
+    }
+}
+
 static void t239_gpu_vm_state_changed(void *opaque, bool running, RunState state)
 {
     if (!running) {
+        if (state == RUN_STATE_FINISH_MIGRATE || state == RUN_STATE_SAVE_VM) {
+            /* Before RAM is saved for the last time, which pre_save is not. */
+            gpu_drain(opaque);
+        }
         tegra_gpu_flush_all();
     }
+}
+
+/* The same for a VM that was already stopped. */
+static int t239_gpu_migration_event(NotifierWithReturn *notifier, MigrationEvent *event,
+                                    Error **errp)
+{
+    T239GpuState *s = container_of(notifier, T239GpuState, migration_notifier);
+
+    if (event->type == MIG_EVENT_PRECOPY_SETUP && !runstate_is_running()) {
+        gpu_drain(s);
+        tegra_gpu_flush_all();
+    }
+    return 0;
 }
 
 static void *t239_gpu_worker(void *opaque);
@@ -1610,6 +1662,9 @@ static void t239_gpu_realize(DeviceState *dev, Error **errp)
     }
     s->gsp_emem = g_malloc0(GSP_EMEM_SIZE);
     s->gsp_sync_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, gsp_syncpoint_tick, s);
+    s->gsp_sync_bh = qemu_bh_new(gsp_syncpoint_tick, s);
+    s->gsp_sync_notifier.notify = gsp_syncpoint_set;
+    t239_host1x_add_syncpt_notifier(&s->gsp_sync_notifier);
     s->read_seen = bitmap_new(GPU_SIZE / 4);
     object_property_add_bool(OBJECT(dev), "trace-regs", t239_gpu_get_trace_regs,
                              t239_gpu_set_trace_regs);
@@ -1641,6 +1696,7 @@ static void t239_gpu_realize(DeviceState *dev, Error **errp)
         QSIMPLEQ_INIT(&s->queue);
         gpu_start_worker(s);
         qemu_add_vm_change_state_handler(t239_gpu_vm_state_changed, s);
+        migration_add_notifier(&s->migration_notifier, t239_gpu_migration_event);
     }
     memory_region_init_io(&s->iomem, OBJECT(dev), &t239_gpu_ops, s, "t239-gpu", GPU_SIZE);
     sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem);
@@ -1665,29 +1721,7 @@ static int t239_gpu_pre_save(void *opaque)
     uint8_t *p;
     uint8_t *core_buf = NULL;
 
-    /* The VM is stopped, so no doorbell adds work: let the worker finish. */
-    qemu_mutex_lock(&s->queue_lock);
-    if (!QSIMPLEQ_EMPTY(&s->queue) || s->worker_busy || s->waiting_channels) {
-        /* The worker may need the BQL (MMIO accesses). */
-        bool had_bql = bql_locked();
-
-        if (had_bql) {
-            bql_unlock();
-        }
-        /* A stopped CPU releases nothing: waiting channels go on. */
-        s->drain = true;
-        while (!QSIMPLEQ_EMPTY(&s->queue) || s->worker_busy || s->waiting_channels) {
-            qemu_cond_wait(&s->idle_cond, &s->queue_lock);
-        }
-        s->drain = false;
-        qemu_mutex_unlock(&s->queue_lock);
-        if (had_bql) {
-            bql_lock();
-        }
-    } else {
-        qemu_mutex_unlock(&s->queue_lock);
-    }
-
+    gpu_drain(s);
     for (size_t i = 0; i < GPU_SIZE / 4; i++) {
         if (s->regs[i]) {
             n++;

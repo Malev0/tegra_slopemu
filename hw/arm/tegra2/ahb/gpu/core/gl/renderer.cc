@@ -722,6 +722,52 @@ public:
         return true;
     }
 
+    void start_copy(uint64_t id) override
+    {
+        auto it = targets_.find(id);
+        glDeleteSync(copy_fence_);
+        copy_fence_ = nullptr;
+        if (it == targets_.end()) {
+            return;
+        }
+        const Target &t = it->second;
+        const GlFormat f = *render_target_format(t.format);
+        const size_t size = size_t(t.width) * t.height * rt_format_bytes(t.format);
+        if (size > copy_capacity_) {
+            const GLbitfield flags = GL_MAP_READ_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
+            glDeleteBuffers(1, &copy_);
+            glCreateBuffers(1, &copy_);
+            glNamedBufferStorage(copy_, size, nullptr, flags | GL_CLIENT_STORAGE_BIT);
+            copy_map_ = static_cast<const uint8_t *>(glMapNamedBufferRange(copy_, 0, size, flags));
+            copy_capacity_ = copy_map_ ? size : 0;
+        }
+        if (!copy_map_) {
+            return;
+        }
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, copy_);
+        glPixelStorei(GL_PACK_ALIGNMENT, 1);
+        glGetTextureImage(t.texture, 0, f.format, f.type, size, nullptr);
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+        copy_fence_ = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        glFlush();
+    }
+
+    const uint8_t *finish_copy(bool &pending) override
+    {
+        pending = false;
+        if (!copy_fence_) {
+            return nullptr;
+        }
+        const GLenum status = glClientWaitSync(copy_fence_, 0, 0);
+        if (status == GL_TIMEOUT_EXPIRED) {
+            pending = true;
+            return nullptr;
+        }
+        glDeleteSync(copy_fence_);
+        copy_fence_ = nullptr;
+        return status == GL_WAIT_FAILED ? nullptr : copy_map_;
+    }
+
     void clear_target(uint64_t id, const TargetClear &c) override
     {
         auto it = targets_.find(id);
@@ -1297,6 +1343,11 @@ private:
 
     Core &core_;
     Detiler detiler_;
+    /* For start_copy(), in system memory. */
+    GLuint copy_ = 0;
+    const uint8_t *copy_map_ = nullptr;
+    size_t copy_capacity_ = 0;
+    GLsync copy_fence_ = nullptr;
     std::unique_ptr<RenderDoc> renderdoc_;
     GLint max_attribs_ = 16;
     GLint max_bindings_ = 16;

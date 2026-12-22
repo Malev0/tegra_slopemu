@@ -20,6 +20,7 @@
 #include "hw/irq.h"
 #include "qemu/module.h"
 #include "qapi/error.h"
+#include "qapi/visitor.h"
 #include "hw/sysbus.h"
 #include "migration/vmstate.h"
 #include "hw/qdev-properties.h"
@@ -141,6 +142,9 @@ OBJECT_DECLARE_SIMPLE_TYPE(T239NvDisplayState, T239_NVDISPLAY)
 /* Per-head frame counters, 0x800 apart (dev_disp.h v03_00/v05_01). */
 #define HEAD_RASTER_UPDATE(h) PDISP(0x616364 + (h) * 0x800)
 #define HEAD_RASTER_UPDATE_PENDING (1u << 31)
+/* Lines added to the vertical front porch: how one timing serves several rates. */
+#define HEAD_RASTER_EXTEND_ENABLE  (1u << 30)
+#define HEAD_RASTER_EXTEND_LINES(v) (((v) >> 16) & 0x3fff)
 #define HEAD_LOADV_COUNTER(h)  PDISP(0x61611c + (h) * 0x800)
 #define RG_IN_LOADV_COUNTER(h) PDISP(0x616320 + (h) * 0x800)
 #define RG_DPCA(h)             PDISP(0x616330 + (h) * 0x800)
@@ -260,6 +264,13 @@ typedef struct NvDisplayWindow {
     uint32_t position;
     uint32_t interlocked_position;
     bool position_interlocked;
+    /* An update that waits for the next vertical blank. */
+    NvDisplayImage latch;
+    AddressSpace *latch_as;
+    int32_t latch_as_idx;     /* migration */
+    bool latch_armed;
+    bool latch_interlocked;
+    uint32_t present_control; /* not migrated: every update sets it */
     uint8_t pending_owner;
     uint8_t owner;
     NvDisplayBlend blend;
@@ -306,7 +317,11 @@ typedef struct NvDisplayRender {
     const NvDisplayLayer *layer;
     void (*work)(struct NvDisplayRender *render, uint32_t row0, uint32_t row1);
     uint32_t rows;            /* for work() */
+    uint64_t hash;
+    bool changed;             /* the picture differs from the last one */
 
+    const uint8_t *source;    /* linear pixels of the layer */
+    size_t source_stride;
     uint8_t *buffer;
     size_t buffer_size;
     uint32_t *offsets;
@@ -344,12 +359,17 @@ struct T239NvDisplayState {
     uint32_t viewport;
     uint32_t pending_pixel_clock;
     uint32_t pending_raster_size;
+    uint32_t raster_extend;     /* HEAD_RASTER_UPDATE in effect */
     uint64_t frame_period_ns;
     QEMUTimer *vblank_timer;
+    int64_t vblank_ns;                    /* when the next one is due, not migrated */
     qemu_irq irq;
     NvDisplayRender render;
     bool scanout_visible;
     bool scanout_dirty;                   /* latched since the last picture */
+    QEMUBH *latch_bh;
+    int64_t watched_ns;                   /* when a display last asked for a picture */
+    uint32_t frame_count;                 /* pictures shown that differ from the last */
     unsigned update_logs;
     unsigned rg_sem_logs;
     unsigned compose_logs;                /* debug only, not migrated */
@@ -422,6 +442,9 @@ struct T239NvDisplayState {
 #define SCAN_FROM_BOTTOM                (1u << 1)
 #define SCAN_COLUMNS                    (1u << 2)
 #define NVC67E_SET_POINT_IN             0x0290
+#define NVC67E_SET_PRESENT_CONTROL      0x0308
+#define  PRESENT_BEGIN_MODE(v)          (((v) >> 4) & 7)
+#define   PRESENT_NON_TEARING           0
 #define NVC67E_SET_SIZE_IN              0x0298
 #define NVC67E_SET_SIZE_OUT             0x02a4
 #define NVC67E_FORMAT_A8R8G8B8          0xcf
@@ -591,27 +614,45 @@ static void release_rg_semaphores(T239NvDisplayState *s, unsigned head)
     }
 }
 
+static void window_latch(T239NvDisplayState *s, NvDisplayWindow *w);
+static void update_frame_period(T239NvDisplayState *s);
+
 /* Read the scanned-out surfaces again after this many frames without a latch. */
 #define NVDISP_REFRESH_FRAMES 6
 
 static void vblank_tick(void *opaque)
 {
     T239NvDisplayState *s = opaque;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    int64_t due = s->vblank_ns;
+    int64_t next;
     uint32_t frames;
 
     /* Head 0 finished a frame: its load-v and frame counters advance. */
     s->regs[HEAD_LOADV_COUNTER(0) / 4]++;
     /* The head has reached the boundary at which a raster update latches. */
-    s->regs[HEAD_RASTER_UPDATE(0) / 4] &= ~HEAD_RASTER_UPDATE_PENDING;
+    if (s->regs[HEAD_RASTER_UPDATE(0) / 4] & HEAD_RASTER_UPDATE_PENDING) {
+        s->regs[HEAD_RASTER_UPDATE(0) / 4] &= ~HEAD_RASTER_UPDATE_PENDING;
+        update_frame_period(s);
+    }
     s->regs[RG_IN_LOADV_COUNTER(0) / 4]++;
     frames = (s->regs[RG_DPCA(0) / 4] >> 16) + 1;
     s->regs[RG_DPCA(0) / 4] = (frames & 0xffff) << 16;
     s->regs[FE_EVT_HEAD0 / 4] |= HEAD_FRAME_EVENTS;
+    for (unsigned i = 0; i < T239_NUM_WINDOWS; i++) {
+        window_latch(s, &s->windows[i]);
+    }
     release_rg_semaphores(s, 0);
     update_irq(s);
     s->refresh_tick++;
-    timer_mod(s->vblank_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-              s->frame_period_ns);
+    t239_perf_end(T239_PERF_VBLANK, t239_perf_begin());
+    /* Keep the rate: a late tick must not delay all that follow. */
+    next = due + s->frame_period_ns;
+    if (next <= now || next > now + s->frame_period_ns) {
+        next = now + s->frame_period_ns;
+    }
+    s->vblank_ns = next;
+    timer_mod(s->vblank_timer, next);
 }
 
 static void update_frame_period(T239NvDisplayState *s)
@@ -620,6 +661,16 @@ static void update_frame_period(T239NvDisplayState *s)
     uint32_t clock = s->pending_pixel_clock & 0x7fffffff;
     uint32_t width = s->pending_raster_size & 0x7fff;
     uint32_t height = (s->pending_raster_size >> 16) & 0x7fff;
+    uint32_t extend = s->regs[HEAD_RASTER_UPDATE(0) / 4];
+
+    /* A pending extension takes effect at the next frame boundary. */
+    if (extend & HEAD_RASTER_UPDATE_PENDING) {
+        extend = s->raster_extend;
+    }
+    s->raster_extend = extend;
+    if (height && (extend & HEAD_RASTER_EXTEND_ENABLE)) {
+        height += HEAD_RASTER_EXTEND_LINES(extend);
+    }
 
     if (clock && width && height && s->viewport) {
         period = ((uint64_t)width * height * NANOSECONDS_PER_SECOND) / clock;
@@ -636,7 +687,8 @@ static void update_frame_period(T239NvDisplayState *s)
     }
     s->frame_period_ns = period;
     if (period) {
-        timer_mod(s->vblank_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + period);
+        s->vblank_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + period;
+        timer_mod(s->vblank_timer, s->vblank_ns);
     } else {
         timer_del(s->vblank_timer);
     }
@@ -1116,6 +1168,42 @@ static bool render_start(T239NvDisplayState *s)
     return true;
 }
 
+/* The first byte of an image in guest RAM. */
+static const void *image_host(const NvDisplayScanout *image)
+{
+    hwaddr offset, length = 1;
+    MemoryRegion *mr;
+
+    RCU_READ_LOCK_GUARD();
+    mr = address_space_translate(image->as, image->addr, &offset, &length, false,
+                                 MEMTXATTRS_UNSPECIFIED);
+    if (!memory_region_is_ram(mr)) {
+        return NULL;
+    }
+    return (uint8_t *)memory_region_get_ram_ptr(mr) + offset;
+}
+
+/* Take an image that the GPU rendered from there instead of from memory. */
+static bool read_target(NvDisplayRender *render, const NvDisplayScanout *image,
+                        size_t row_bytes)
+{
+    const void *host;
+    uint32_t stride;
+
+    if (!image->tiled || image->format == NVC67E_FORMAT_R5G6B5 ||
+        image->pitch != ROUND_UP(row_bytes, 1 << TEGRA_GOB_WIDTH_SHIFT)) {
+        return false;
+    }
+    host = image_host(image);
+    if (!host) {
+        return false;
+    }
+    render->source = tegra_gpu_read_surface(host, row_bytes, image->height,
+                                            image->block_height, &stride);
+    render->source_stride = stride;
+    return render->source;
+}
+
 static bool read_window(NvDisplayRender *render, const NvDisplayScanout *image,
                         size_t row_bytes)
 {
@@ -1241,6 +1329,7 @@ static void window_present(T239NvDisplayState *s, NvDisplayWindow *w,
         w->position = w->interlocked_position;
     }
     s->scanout_dirty = true;
+    qemu_bh_schedule(s->latch_bh);
     t239_perf_end(T239_PERF_PRESENT, t239_perf_begin());
 
     window_release_semaphore(s, image, as, channel);
@@ -1355,7 +1444,6 @@ static void render_sample(NvDisplayRender *render, uint32_t row0, uint32_t row1)
     const bool opaque = image->format == NVC67E_FORMAT_X8R8G8B8 ||
                         image->format == NVC67E_FORMAT_X8B8G8R8 || rgb565;
     const unsigned bpp = rgb565 ? sizeof(uint16_t) : sizeof(uint32_t);
-    const size_t row_bytes = image->width * bpp;
     uint32_t *pixels = render->window[render->layer->window].pixels;
 
     for (uint32_t y0 = row0; y0 < row1; y0 += SQUARE) {
@@ -1368,14 +1456,14 @@ static void render_sample(NvDisplayRender *render, uint32_t row0, uint32_t row1)
             for (uint32_t y = y0; y < y1; y++) {
                 uint32_t line = y * (columns ? src_w : src_h) / dst_h;
                 uint32_t *dst = pixels + (size_t)y * dst_w;
-                const uint8_t *src = render->buffer;
+                const uint8_t *src = render->source;
 
                 if (columns) {
                     line = image->src_x + (from_right ? src_w - 1 - line : line);
                     src += line * bpp;
                 } else {
                     line = image->src_y + (from_bottom ? src_h - 1 - line : line);
-                    src += line * row_bytes;
+                    src += line * render->source_stride;
                 }
                 for (uint32_t x = x0; x < x1; x++) {
                     const uint8_t *from = src + render->offsets[x];
@@ -1416,8 +1504,14 @@ static void render_fetch(NvDisplayRender *render, const NvDisplayLayer *layer)
     const size_t pixels = (size_t)dst_w * dst_h;
     typeof(&render->window[0]) w = &render->window[layer->window];
 
-    if (!read_window(render, image, row_bytes)) {
-        return;
+    if (!read_target(render, image, row_bytes)) {
+        /* The GPU writes its render targets back lazily. */
+        tegra_gpu_flush_all();
+        if (!read_window(render, image, row_bytes)) {
+            return;
+        }
+        render->source = render->buffer;
+        render->source_stride = row_bytes;
     }
     if (pixels > w->capacity) {
         w->pixels = g_renew(uint32_t, w->pixels, pixels);
@@ -1436,7 +1530,7 @@ static void render_fetch(NvDisplayRender *render, const NvDisplayLayer *layer)
 
         if (columns) {
             sample = image->src_y + (from_bottom ? src_h - 1 - sample : sample);
-            render->offsets[x] = sample * row_bytes;
+            render->offsets[x] = sample * render->source_stride;
         } else {
             sample = image->src_x + (from_right ? src_w - 1 - sample : sample);
             render->offsets[x] = sample * bpp;
@@ -1448,9 +1542,28 @@ static void render_fetch(NvDisplayRender *render, const NvDisplayLayer *layer)
     w->height = dst_h;
 }
 
+/* To tell a new picture from a repeated one. */
+static uint64_t picture_hash(DisplaySurface *surface)
+{
+    size_t words = surface_width(surface) / 2;
+    uint64_t hash = 0;
+
+    for (int y = 0; y < surface_height(surface); y++) {
+        const uint64_t *row = (const uint64_t *)((uint8_t *)surface_data(surface) +
+                                                 (size_t)y * surface_stride(surface));
+
+        for (size_t x = 0; x < words; x++) {
+            hash = (hash ^ row[x]) * 0x9e3779b97f4a7c15ULL;
+            hash ^= hash >> 29;
+        }
+    }
+    return hash;
+}
+
 static void *render_thread(void *opaque)
 {
     NvDisplayRender *render = opaque;
+    uint64_t hash;
 
     rcu_register_thread();
     qemu_mutex_lock(&render->lock);
@@ -1466,9 +1579,7 @@ static void *render_thread(void *opaque)
         render->queued = false;
         qemu_mutex_unlock(&render->lock);
 
-        /* The GPU writes its render targets back lazily. */
         begin = t239_perf_begin();
-        tegra_gpu_flush_all();
         for (unsigned i = 0; i < render->count; i++) {
             render_fetch(render, &render->layers[i]);
         }
@@ -1481,6 +1592,12 @@ static void *render_thread(void *opaque)
             render_split(render, render->height, compose_window);
         }
         t239_perf_end(T239_PERF_COMPOSE, begin);
+        hash = picture_hash(render->surface);
+        render->changed = hash != render->hash;
+        render->hash = hash;
+        if (render->changed) {
+            t239_perf_end(T239_PERF_CHANGED, t239_perf_begin());
+        }
         qemu_bh_schedule(render->done);
         qemu_mutex_lock(&render->lock);
     }
@@ -1495,6 +1612,7 @@ static void render_done(void *opaque)
     T239NvDisplayState *s = opaque;
     DisplaySurface *surface = s->render.surface;
     DisplaySurface *shown = qemu_console_surface(s->console);
+    int64_t begin = t239_perf_begin();
 
     s->render.busy = false;
     if (s->scanout_visible && surface_width(shown) == surface_width(surface) &&
@@ -1507,8 +1625,36 @@ static void render_done(void *opaque)
         dpy_gfx_replace_surface(s->console, surface);
         s->scanout_visible = true;
     }
+    if (s->render.changed) {
+        s->frame_count++;
+    }
     dpy_gfx_update_full(s->console);
     graphic_hw_update_done(s->console);
+    t239_perf_end(T239_PERF_SHOW, begin);
+    if (s->scanout_dirty) {
+        qemu_bh_schedule(s->latch_bh);
+    }
+}
+
+static void render_picture(T239NvDisplayState *s)
+{
+    s->scanout_dirty = false;
+    s->refresh_tick = 0;
+    s->render.busy = render_start(s);
+}
+
+/*
+ * After an update, once all windows of the frame have latched: while a display
+ * is watching, make the picture now instead of when the display asks for it.
+ */
+static void latch_done(void *opaque)
+{
+    T239NvDisplayState *s = opaque;
+
+    if (!s->render.busy && s->scanout_dirty && s->watched_ns &&
+        qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - s->watched_ns < 100 * SCALE_MS) {
+        render_picture(s);
+    }
 }
 
 /* A display wants the current picture. */
@@ -1516,13 +1662,12 @@ static void nvdisplay_gfx_update(void *opaque)
 {
     T239NvDisplayState *s = opaque;
 
+    s->watched_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
     if (s->render.busy) {
         return; /* render_done() answers */
     }
     if (s->scanout_dirty || s->refresh_tick >= NVDISP_REFRESH_FRAMES) {
-        s->scanout_dirty = false;
-        s->refresh_tick = 0;
-        s->render.busy = render_start(s);
+        render_picture(s);
     }
     if (!s->render.busy) {
         graphic_hw_update_done(s->console);
@@ -1561,6 +1706,34 @@ static void window_update(T239NvDisplayState *s, NvDisplayWindow *w,
     window_present(s, w, image, as, interlocked);
 }
 
+static void window_latch(T239NvDisplayState *s, NvDisplayWindow *w)
+{
+    if (w->latch_armed) {
+        w->latch_armed = false;
+        window_update(s, w, &w->latch, w->latch_as, w->latch_interlocked);
+    }
+}
+
+/*
+ * Updates take effect at the next vertical blank unless they may tear. The
+ * channel would stop at a second one until then; here it completes the first.
+ */
+static void window_queue_update(T239NvDisplayState *s, NvDisplayWindow *w,
+                                const NvDisplayImage *image, AddressSpace *as,
+                                bool interlocked)
+{
+    window_latch(s, w);
+    if (!s->frame_period_ns ||
+        PRESENT_BEGIN_MODE(w->present_control) != PRESENT_NON_TEARING) {
+        window_update(s, w, image, as, interlocked);
+        return;
+    }
+    w->latch = *image;
+    w->latch_as = as;
+    w->latch_interlocked = interlocked;
+    w->latch_armed = true;
+}
+
 static void window_method(T239NvDisplayState *s, NvDisplayWindow *w,
                           AddressSpace *as, uint32_t method, uint32_t data)
 {
@@ -1586,7 +1759,10 @@ static void window_method(T239NvDisplayState *s, NvDisplayWindow *w,
         if (interlocked) {
             w->position_interlocked = false;
         }
-        window_update(s, w, image, as, interlocked);
+        window_queue_update(s, w, image, as, interlocked);
+        break;
+    case NVC67E_SET_PRESENT_CONTROL:
+        w->present_control = data;
         break;
     case NVC67E_SET_COMPOSITION_CONTROL:
         image->blend.control = data;
@@ -1669,7 +1845,7 @@ static void immediate_method(T239NvDisplayState *s, NvDisplayWindow *w,
         } else {
             w->interlocked_position = w->pending_position;
             if (w->interlocked_as) {
-                window_update(s, w, &w->interlocked, w->interlocked_as, true);
+                window_queue_update(s, w, &w->interlocked, w->interlocked_as, true);
                 w->interlocked_as = NULL;
             } else {
                 w->position_interlocked = true;
@@ -1961,6 +2137,7 @@ static void t239_nvdisplay_reset(DeviceState *dev)
     s->viewport = 0;
     s->pending_pixel_clock = 0;
     s->pending_raster_size = 0;
+    s->raster_extend = 0;
     s->frame_period_ns = 0;
     timer_del(s->vblank_timer);
     for (unsigned i = 0; i < T239_NUM_WINDOWS; i++) {
@@ -2025,6 +2202,7 @@ static void t239_nvdisplay_realize(DeviceState *dev, Error **errp)
     s->render.helpers = g_thread_pool_new(render_helper, &s->render, RENDER_THREADS - 1,
                                           FALSE, NULL);
     s->render.done = qemu_bh_new(render_done, s);
+    s->latch_bh = qemu_bh_new(latch_done, s);
     qemu_thread_create(&s->render.thread, "t239-scanout", render_thread, &s->render,
                        QEMU_THREAD_JOINABLE);
 }
@@ -2046,6 +2224,7 @@ static void t239_nvdisplay_finalize(Object *obj)
         qemu_mutex_unlock(&s->render.lock);
         qemu_thread_join(&s->render.thread);
         qemu_bh_delete(s->render.done);
+        qemu_bh_delete(s->latch_bh);
         g_thread_pool_free(s->render.helpers, FALSE, TRUE);
         qemu_sem_destroy(&s->render.helped);
         qemu_mutex_destroy(&s->render.lock);
@@ -2101,6 +2280,7 @@ static int t239_nvdisplay_pre_save(void *opaque)
 
     for (unsigned i = 0; i < T239_NUM_WINDOWS; i++) {
         s->interlocked_as_idx[i] = as_to_index(s, s->windows[i].interlocked_as);
+        s->windows[i].latch_as_idx = as_to_index(s, s->windows[i].latch_as);
     }
     s->core_as_idx = as_to_index(s, s->core_as);
     s->supervisor_as_idx = as_to_index(s, s->supervisor_as);
@@ -2114,6 +2294,10 @@ static int t239_nvdisplay_post_load(void *opaque, int version_id)
     /* -1 means "unset"; any other index must resolve to a DMA address space. */
     for (unsigned i = 0; i < T239_NUM_WINDOWS; i++) {
         s->windows[i].interlocked_as = index_to_as(s, s->interlocked_as_idx[i]);
+        if (s->windows[i].latch_armed) {
+            s->windows[i].latch_as = index_to_as(s, s->windows[i].latch_as_idx);
+            s->windows[i].latch_armed = s->windows[i].latch_as;
+        }
         if (s->interlocked_as_idx[i] >= 0 && !s->windows[i].interlocked_as) {
             error_report("t239-nvdisplay: bad interlocked_as_idx[%u] = %d", i,
                          s->interlocked_as_idx[i]);
@@ -2147,6 +2331,9 @@ static int t239_nvdisplay_post_load(void *opaque, int version_id)
     /* The console surface is not migrated: rebuild it from the windows. */
     s->scanout_visible = false;
     s->scanout_dirty = true;
+    /* The rate follows from registers; older snapshots saved a wrong one. */
+    s->raster_extend = s->regs[HEAD_RASTER_UPDATE(0) / 4] & ~HEAD_RASTER_UPDATE_PENDING;
+    update_frame_period(s);
     update_irq(s);
     return 0;
 }
@@ -2166,6 +2353,7 @@ static int t239_nvdisplay_window_pre_load(void *opaque)
     /* VBUFFER_ALLOC allocates a fresh buffer: drop the live one first. */
     g_free(w->pixels);
     w->pixels = NULL;
+    w->latch_armed = false;
     return 0;
 }
 
@@ -2257,6 +2445,27 @@ static const VMStateDescription vmstate_t239_nvdisplay_image = {
     },
 };
 
+static bool t239_nvdisplay_latch_needed(void *opaque)
+{
+    NvDisplayWindow *w = opaque;
+
+    return w->latch_armed;
+}
+
+static const VMStateDescription vmstate_t239_nvdisplay_latch = {
+    .name = "t239-nvdisplay-window/latch",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = t239_nvdisplay_latch_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(latch_armed, NvDisplayWindow),
+        VMSTATE_BOOL(latch_interlocked, NvDisplayWindow),
+        VMSTATE_INT32(latch_as_idx, NvDisplayWindow),
+        VMSTATE_STRUCT(latch, NvDisplayWindow, 1, vmstate_t239_nvdisplay_image, NvDisplayImage),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static const VMStateDescription vmstate_t239_nvdisplay_window = {
     .name = "t239-nvdisplay-window",
     .version_id = 1,
@@ -2281,6 +2490,10 @@ static const VMStateDescription vmstate_t239_nvdisplay_window = {
         VMSTATE_UINT32(pixels_bytes, NvDisplayWindow),
         VMSTATE_VBUFFER_ALLOC_UINT32(pixels, NvDisplayWindow, 1, NULL, pixels_bytes),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_t239_nvdisplay_latch,
+        NULL
     },
 };
 
@@ -2316,10 +2529,18 @@ static const VMStateDescription vmstate_t239_nvdisplay = {
     },
 };
 
+static void get_frame_count(Object *obj, Visitor *v, const char *name,
+                            void *opaque, Error **errp)
+{
+    visit_type_uint32(v, name, &T239_NVDISPLAY(obj)->frame_count, errp);
+}
+
 static void t239_nvdisplay_class_init(ObjectClass *klass, void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
+    object_class_property_add(klass, "frame-count", "uint32", get_frame_count,
+                              NULL, NULL, NULL);
     dc->realize = t239_nvdisplay_realize;
     dc->reset = t239_nvdisplay_reset;
     device_class_set_props(dc, t239_nvdisplay_props);

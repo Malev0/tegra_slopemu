@@ -50,7 +50,21 @@ static inline unsigned int tb_jmp_cache_hash_func(vaddr pc)
            | (tmp & TB_JMP_ADDR_MASK));
 }
 
+/*
+ * The PC that the jump cache notes for @pc. Addresses in the upper half are the
+ * same for all address space IDs (TTBR1 on Arm), so they have no tag.
+ */
+static inline vaddr tb_jmp_cache_pc(CPUState *cpu, vaddr pc)
+{
+    return (int64_t)pc < 0 ? pc : pc ^ cpu->tb_jmp_cache_tag;
+}
+
 #else
+
+static inline vaddr tb_jmp_cache_pc(CPUState *cpu, vaddr pc)
+{
+    return pc;
+}
 
 /* In user-mode we can get better hashing because we do not have a TLB */
 static inline unsigned int tb_jmp_cache_hash_func(vaddr pc)

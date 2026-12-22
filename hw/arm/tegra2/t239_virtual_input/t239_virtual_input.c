@@ -12,11 +12,14 @@
  * Registers, 32 bits each, read only:
  *   0x00       "PAD1"
  *   0x04       number of touches (0 or 1)
- *   0x08-0x0c  left, right buttons (HidNpadButton bits; 18 HOME, 19 capture)
+ *   0x08-0x0c  left, right buttons, low words: hid's internal bits, which are
+ *              HidNpadButton up to 15, 18 HOME, 19 capture, 33 and 34 left SL
+ *              and SR, 35 and 36 right SL and SR, 41 C
  *   0x10-0x1c  left x, left y, right x, right y, signed 16 bit range
  *   0x20-0x24  touch x, y, 0-0x7fff across the landscape screen
  *   0x28       controllers on the console: bit 0 left, bit 1 right; a detached
  *              one stays connected wirelessly (F5, F6 or left/right-attached)
+ *   0x2c-0x30  left, right buttons, high words
  *
  * The first host gamepad drives the controllers along with the keyboard
  * (property gamepad=off to ignore it). Its face buttons map by position, so
@@ -29,6 +32,7 @@
 #include "hw/sysbus.h"
 #include "hw/qdev-properties.h"
 #include "qapi/error.h"
+#include "qapi/visitor.h"
 #include "qemu/timer.h"
 #include "sysemu/runstate.h"
 #include "migration/vmstate.h"
@@ -53,6 +57,9 @@
 OBJECT_DECLARE_SIMPLE_TYPE(T239VirtualInputState, T239_VIRTUAL_INPUT)
 
 enum { SIDE_LEFT, SIDE_RIGHT, SIDE_COUNT };
+
+/* Buttons are bits below this; see set_held() for those from here on. */
+#define PANEL_STICK_BIT 60
 
 typedef struct {
     QKeyCode key;
@@ -82,6 +89,7 @@ static const ButtonMap button_map[] = {
     { Q_KEY_CODE_HOME,          SIDE_RIGHT, 18 },   /* HOME */
     { Q_KEY_CODE_F1,            SIDE_RIGHT, 18 },
     { Q_KEY_CODE_F2,            SIDE_LEFT,  19 },   /* capture */
+    { Q_KEY_CODE_F3,            SIDE_RIGHT, 41 },   /* C */
 };
 
 /* Keys that push an axis (left x, left y, right x, right y) fully one way. */
@@ -132,7 +140,7 @@ struct T239VirtualInputState {
 
     MemoryRegion iomem;
     KeyState keys[KEY_TOUCH + 1];
-    ButtonState buttons[SIDE_COUNT][32];
+    ButtonState buttons[SIDE_COUNT][PANEL_STICK_BIT];
     bool attached[2];
     int pointer[2];
     int touch[2];
@@ -145,6 +153,9 @@ struct T239VirtualInputState {
     uint32_t pad_buttons;
     int pad_axes[4];
     bool pad_home_chord;
+
+    /* Held through the left-held and right-held properties, not migrated. */
+    uint64_t panel_held[SIDE_COUNT];
 };
 
 static void set_key(T239VirtualInputState *s, unsigned index, bool down)
@@ -214,14 +225,14 @@ static bool poll_button(ButtonState *button, int64_t now)
     return button->pressed;
 }
 
-static uint32_t read_buttons(T239VirtualInputState *s, unsigned side)
+static uint64_t read_buttons(T239VirtualInputState *s, unsigned side)
 {
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-    uint32_t value = 0;
+    uint64_t value = 0;
 
     for (unsigned bit = 0; bit < ARRAY_SIZE(s->buttons[side]); bit++) {
         if (poll_button(&s->buttons[side][bit], now)) {
-            value |= 1u << bit;
+            value |= 1ULL << bit;
         }
     }
     return value;
@@ -335,6 +346,14 @@ static uint32_t read_axis(T239VirtualInputState *s, unsigned axis)
             value += stick_map[i].direction * 0x7fff;
         }
     }
+    if (value == 0) {
+        /* Panel bits: left, up, right, down. */
+        uint32_t held = s->panel_held[axis / 2] >> PANEL_STICK_BIT;
+
+        value = axis & 1 ? ((held >> 1) & 1) - ((held >> 3) & 1) :
+                           ((held >> 2) & 1) - (held & 1);
+        value *= 0x7fff;
+    }
     return value;
 }
 
@@ -357,6 +376,9 @@ static uint64_t virtual_input_read(void *opaque, hwaddr offset, unsigned size)
         return s->touch[(offset - 0x20) / 4];
     case 0x28:
         return s->attached[SIDE_LEFT] | s->attached[SIDE_RIGHT] << 1;
+    case 0x2c:
+    case 0x30:
+        return read_buttons(s, (offset - 0x2c) / 4) >> 32;
     default:
         return 0;
     }
@@ -453,6 +475,7 @@ static void virtual_input_reset(DeviceState *dev)
     memset(s->buttons, 0, sizeof(s->buttons));
     /* The next poll presses whatever the pad still holds. */
     s->pad_buttons = 0;
+    memset(s->panel_held, 0, sizeof(s->panel_held));
     memset(s->pad_axes, 0, sizeof(s->pad_axes));
     s->pad_home_chord = false;
 }
@@ -531,6 +554,37 @@ static void set_pad_state(Object *obj, const char *value, Error **errp)
     }
 }
 
+/*
+ * For the display's Joy-Con panel and for tests: the buttons to hold on a
+ * controller, by the bits of the button registers. Bits 60 to 63 push the stick left, up,
+ * right and down.
+ */
+static void get_held(Object *obj, Visitor *v, const char *name, void *opaque,
+                     Error **errp)
+{
+    visit_type_uint64(v, name,
+                      &T239_VIRTUAL_INPUT(obj)->panel_held[(uintptr_t)opaque], errp);
+}
+
+static void set_held(Object *obj, Visitor *v, const char *name, void *opaque,
+                     Error **errp)
+{
+    T239VirtualInputState *s = T239_VIRTUAL_INPUT(obj);
+    unsigned side = (uintptr_t)opaque;
+    uint64_t held, changed;
+
+    if (!visit_type_uint64(v, name, &held, errp)) {
+        return;
+    }
+    changed = held ^ s->panel_held[side];
+    s->panel_held[side] = held;
+    for (unsigned bit = 0; bit < PANEL_STICK_BIT; bit++) {
+        if (changed & (1ULL << bit)) {
+            hold_button(&s->buttons[side][bit], held & (1ULL << bit));
+        }
+    }
+}
+
 static Property virtual_input_properties[] = {
     DEFINE_PROP_BOOL("gamepad", T239VirtualInputState, gamepad, true),
     DEFINE_PROP_STRING("gamepad-layout", T239VirtualInputState,
@@ -566,6 +620,10 @@ static void virtual_input_class_init(ObjectClass *klass, void *data)
     device_class_set_props(dc, virtual_input_properties);
     object_class_property_add_str(klass, "x-gamepad-state", NULL,
                                   set_pad_state);
+    object_class_property_add(klass, "left-held", "uint64", get_held, set_held,
+                              NULL, (void *)(uintptr_t)SIDE_LEFT);
+    object_class_property_add(klass, "right-held", "uint64", get_held, set_held,
+                              NULL, (void *)(uintptr_t)SIDE_RIGHT);
     object_class_property_add_bool(klass, "left-attached", get_left, set_left);
     object_class_property_add_bool(klass, "right-attached", get_right, set_right);
 }

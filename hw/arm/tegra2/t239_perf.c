@@ -11,12 +11,14 @@
 
 static const char *const slot_names[T239_PERF_SLOTS] = {
     "submit", "readback", "gl", "dispatch", "vic", "fetch", "compose", "present",
+    "changed", "show", "vblank",
 };
 
 static int64_t slot_ns[T239_PERF_SLOTS];
 static int64_t slot_count[T239_PERF_SLOTS];
 static int64_t last_report;
 static FILE *output;
+static FILE *events;
 
 int64_t t239_perf_begin(void)
 {
@@ -26,9 +28,11 @@ int64_t t239_perf_begin(void)
         const char *path = getenv("T239_PERF");
 
         output = path && *path ? fopen(path, "w") : NULL;
+        path = getenv("T239_PERF_EVENTS");
+        events = path && *path ? fopen(path, "w") : NULL;
         g_once_init_leave(&once, 1);
     }
-    return output ? qemu_clock_get_ns(QEMU_CLOCK_REALTIME) : 0;
+    return output || events ? qemu_clock_get_ns(QEMU_CLOCK_REALTIME) : 0;
 }
 
 void t239_perf_end(T239PerfSlot slot, int64_t begin)
@@ -40,6 +44,13 @@ void t239_perf_end(T239PerfSlot slot, int64_t begin)
         return;
     }
     now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    if (events && slot != T239_PERF_GL) {
+        fprintf(events, "%s %" PRId64 " %" PRId64 "\n", slot_names[slot], begin / 1000,
+                now / 1000);
+    }
+    if (!output) {
+        return;
+    }
     qatomic_add(&slot_ns[slot], now - begin);
     qatomic_inc(&slot_count[slot]);
     last = qatomic_read(&last_report);

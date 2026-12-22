@@ -333,6 +333,34 @@ bool Core::read_target(uint64_t id, const Surface &surface, std::vector<uint8_t>
     return ok;
 }
 
+bool Core::start_copy(uint64_t id)
+{
+#ifdef TEGRA_GPU_HAVE_GL
+    if (gl_) {
+        gl_->post([this, id] { renderer_->start_copy(id); });
+        return true;
+    }
+#endif
+    return false;
+}
+
+const uint8_t *Core::finish_copy()
+{
+    const uint8_t *data = nullptr;
+#ifdef TEGRA_GPU_HAVE_GL
+    /* Poll, so that the GL thread goes on with the guest's work meanwhile. */
+    for (int tries = 0; tries < 500; tries++) {
+        bool pending = false;
+        gl_->run([&] { data = renderer_->finish_copy(pending); });
+        if (!pending) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(500));
+    }
+#endif
+    return data;
+}
+
 void Core::clear_target(uint64_t id, const TargetClear &clear)
 {
     if (!renderer_) {
@@ -464,6 +492,22 @@ void tegra_gpu_flush_all(void)
 bool tegra_gpu_core_init_gl(TegraGpuCore *core, const char *drm_device)
 {
     return core->core.init_gl(drm_device ? drm_device : "");
+}
+
+const uint8_t *tegra_gpu_read_surface(const void *host, uint32_t row_bytes, uint32_t height,
+                                      uint32_t block_height_log2, uint32_t *stride)
+{
+    std::vector<Core *> cores;
+    {
+        std::lock_guard lock(tegra_gpu::g_cores_mutex);
+        cores = tegra_gpu::g_cores;
+    }
+    for (Core *c : cores) {
+        if (c->targets().start_copy(host, row_bytes, height, block_height_log2, *stride)) {
+            return c->finish_copy();
+        }
+    }
+    return nullptr;
 }
 
 void tegra_gpu_core_set_shader_dump_dir(TegraGpuCore *core, const char *dir)

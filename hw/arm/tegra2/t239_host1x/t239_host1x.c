@@ -111,6 +111,13 @@ struct T239Host1xSyncState {
     T239Host1xChannel ch[T239_HOST1X_NUM_VMS * NUM_CHANNELS];
 };
 
+static NotifierList syncpt_notifiers = NOTIFIER_LIST_INITIALIZER(syncpt_notifiers);
+
+void t239_host1x_add_syncpt_notifier(Notifier *notifier)
+{
+    notifier_list_add(&syncpt_notifiers, notifier);
+}
+
 static bool syncpt_reached(T239Host1xSyncVm *vm, unsigned id)
 {
     return (int32_t)(vm->s->syncpt[id] - vm->regs[SYNC_INT_THRESH / 4 + id]) >= 0;
@@ -245,7 +252,9 @@ static void host1x_vm_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
     unsigned i;
 
     if (off >= SYNC_SYNCPT && off < SYNC_SYNCPT + 4 * NUM_SYNCPTS) {
-        s->syncpt[(off - SYNC_SYNCPT) / 4] = v;
+        i = (off - SYNC_SYNCPT) / 4;
+        s->syncpt[i] = v;
+        notifier_list_notify(&syncpt_notifiers, &i);
         if (host1x_trace()) {
             qemu_log("t239-host1x-vm%u: set syncpt %u = %u lr 0x%" PRIx64 "\n", vm->index,
                      (unsigned)((off - SYNC_SYNCPT) / 4), (uint32_t)v, host1x_caller_lr());

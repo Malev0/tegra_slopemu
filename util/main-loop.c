@@ -29,6 +29,7 @@
 #include "sysemu/cpu-timers.h"
 #include "sysemu/replay.h"
 #include "qemu/main-loop.h"
+#include "qemu/processor.h"
 #include "block/aio.h"
 #include "block/thread-pool.h"
 #include "qemu/error-report.h"
@@ -456,6 +457,68 @@ static void pollfds_poll(GArray *pollfds, int nfds, fd_set *rfds,
     }
 }
 
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+
+/* A high resolution timer may be this late. */
+#define HOST_TIMER_SLACK_NS (500 * SCALE_US)
+
+/*
+ * qemu_poll_ns() rounds up to milliseconds here, and Windows adds up to one more,
+ * so that all guest timers would be late by one to two. Sleep on a high resolution
+ * timer (Windows 10 1803 and later) instead, and poll for the last bit.
+ * @fds needs room for one more entry.
+ */
+static int win32_poll_ns(GPollFD *fds, guint nfds, int64_t timeout)
+{
+    static HANDLE timer;
+    static bool once;
+    int64_t deadline;
+    int ret;
+
+    if (!once) {
+        once = true;
+        timer = CreateWaitableTimerExW(NULL, NULL,
+                                       CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                       TIMER_ALL_ACCESS);
+    }
+    if (timeout <= 0 || !timer) {
+        return qemu_poll_ns(fds, nfds, timeout);
+    }
+
+    deadline = get_clock() + timeout;
+    if (timeout > HOST_TIMER_SLACK_NS) {
+        /* Relative, in units of 100 ns */
+        LARGE_INTEGER due = { .QuadPart = -((timeout - HOST_TIMER_SLACK_NS) / 100) };
+
+        if (!SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE)) {
+            return qemu_poll_ns(fds, nfds, timeout);
+        }
+        fds[nfds].fd = (DWORD_PTR)timer;
+        fds[nfds].events = G_IO_IN;
+        fds[nfds].revents = 0;
+        ret = g_poll(fds, nfds + 1, -1);
+        if (ret < 0) {
+            return ret;
+        }
+        if (fds[nfds].revents) {
+            ret--;
+        }
+        if (ret > 0) {
+            return ret;
+        }
+    }
+    do {
+        ret = g_poll(fds, nfds, 0);
+        if (ret) {
+            return ret;
+        }
+        cpu_relax();
+    } while (get_clock() < deadline);
+    return 0;
+}
+
 static int os_host_main_loop_wait(int64_t timeout)
 {
     GMainContext *context = g_main_context_default();
@@ -499,7 +562,7 @@ static int os_host_main_loop_wait(int64_t timeout)
     g_main_context_prepare(context, &max_priority);
     n_poll_fds = g_main_context_query(context, max_priority, &poll_timeout,
                                       poll_fds, ARRAY_SIZE(poll_fds));
-    g_assert(n_poll_fds + w->num <= ARRAY_SIZE(poll_fds));
+    g_assert(n_poll_fds + w->num < ARRAY_SIZE(poll_fds));
 
     for (i = 0; i < w->num; i++) {
         poll_fds[n_poll_fds + i].fd = (DWORD_PTR)w->events[i];
@@ -518,7 +581,7 @@ static int os_host_main_loop_wait(int64_t timeout)
 
     replay_mutex_unlock();
 
-    g_poll_ret = qemu_poll_ns(poll_fds, n_poll_fds + w->num, poll_timeout_ns);
+    g_poll_ret = win32_poll_ns(poll_fds, n_poll_fds + w->num, poll_timeout_ns);
 
     replay_mutex_lock();
 

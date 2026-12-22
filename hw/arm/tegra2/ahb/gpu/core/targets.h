@@ -61,6 +61,12 @@ public:
     void flush();
     /* Write the changed targets a CPU may read at a fence, see above. */
     void flush_visible();
+    /*
+     * Have the renderer copy the target whose first byte is at @host in guest
+     * RAM, see tegra_gpu_read_surface(). False if it does not hold its contents.
+     */
+    bool start_copy(const void *host, uint32_t row_bytes, uint32_t height,
+                    uint32_t block_height_log2, uint32_t &stride);
     /* Drop every target without writing it back (memory was replaced). */
     void reset();
     /* Forget the targets in @memory, whose channel goes away. */

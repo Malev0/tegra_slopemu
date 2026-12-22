@@ -148,7 +148,8 @@ table 75 s into the boot, useful for deadlocks).
 See "Building" in PLAN.md for the full commands. In short:
 
 - QEMU: MSYS2 UCRT64, `ninja qemu-system-aarch64.exe` in `build/`. Close
-  QEMU first; the executable is locked while it runs.
+  QEMU first; the executable is locked while it runs. For speed, configure with
+  `meson configure . -Dx86_version=3 -Dqom_cast_debug=false` (needs AVX2).
 - Kernel: devkitPro MSYS2, `make -j8 qemu_virt_a57_debug` in
   `Ozone/mesosphere`. Exit code 2 is expected (the packaging step needs
   Windows Python); check that `kernel.bin` is fresh. `pack-image.ps1` does
@@ -159,6 +160,9 @@ See "Building" in PLAN.md for the full commands. In short:
   The launcher waits for the Mesosphère banner. Use `-WaitFor <regex>`
   for a later guest milestone or `-WaitFor ''` when booting paused.
   Use `-ShowDisplay` for the SDL display.
+- The window's Joy-Con menu has every button of both controllers, and "Keep
+  buttons open" leaves them in a panel. HOME is the Home key, capture F2 and C
+  (GameChat) F3. `tools/pad.py` presses them from a script.
 - With the guest running at the desired point, run `& ounce\snapshot-save.ps1`.
   It saves to `ounce\logs\boot.snap` and resumes the source. The next
   launcher run restores that file and waits for migration completion.

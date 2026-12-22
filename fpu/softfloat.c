@@ -339,6 +339,46 @@ static inline bool f64_is_inf(union_float64 a)
     return float64_is_infinity(a.s);
 }
 
+/*
+ * Without the inexact flag, single precision sums and products can still use
+ * the host's FPU: double precision tells whether they are exact. Returns false
+ * for special values and tiny results.
+ */
+static inline bool f32_try_exact(union_float32 a, union_float32 b, bool mul,
+                                 union_float32 *r, float_status *s)
+{
+    /* Denormal inputs, which might have to be flushed, are not zero or normal. */
+    if (QEMU_NO_HARDFLOAT || s->float_rounding_mode != float_round_nearest_even ||
+        !f32_is_zon2(a, b)) {
+        return false;
+    }
+    if (mul) {
+        double product = (double)a.h * b.h;
+
+        r->h = product;
+        if (!(fabsf(r->h) > FLT_MIN && fabsf(r->h) <= FLT_MAX) &&
+            !(float32_is_zero(a.s) || float32_is_zero(b.s))) {
+            return false;
+        }
+        if (r->h != product) {
+            float_raise(float_flag_inexact, s);
+        }
+    } else {
+        float bb, err;
+
+        r->h = a.h + b.h;
+        if (!(fabsf(r->h) > FLT_MIN && fabsf(r->h) <= FLT_MAX) && r->h != 0) {
+            return false;
+        }
+        bb = r->h - a.h;
+        err = (a.h - (r->h - bb)) + (b.h - bb);
+        if (err != 0) {
+            float_raise(float_flag_inexact, s);
+        }
+    }
+    return true;
+}
+
 static inline float32
 float32_gen2(float32 xa, float32 xb, float_status *s,
              hard_f32_op2_fn hard, soft_f32_op2_fn soft,
@@ -1985,12 +2025,22 @@ static float64 float64_addsub(float64 a, float64 b, float_status *s,
 float32 QEMU_FLATTEN
 float32_add(float32 a, float32 b, float_status *s)
 {
+    union_float32 ua = { .s = a }, ub = { .s = b }, ur;
+
+    if (unlikely(!can_use_fpu(s)) && f32_try_exact(ua, ub, false, &ur, s)) {
+        return ur.s;
+    }
     return float32_addsub(a, b, s, hard_f32_add, soft_f32_add);
 }
 
 float32 QEMU_FLATTEN
 float32_sub(float32 a, float32 b, float_status *s)
 {
+    union_float32 ua = { .s = a }, ub = { .s = float32_chs(b) }, ur;
+
+    if (unlikely(!can_use_fpu(s)) && f32_try_exact(ua, ub, false, &ur, s)) {
+        return ur.s;
+    }
     return float32_addsub(a, b, s, hard_f32_sub, soft_f32_sub);
 }
 
@@ -2145,11 +2195,22 @@ static double hard_f64_mul(double a, double b)
     return a * b;
 }
 
+/* The product of a zero is an exact zero, not a tiny result. */
+static bool f32_mul_post(union_float32 a, union_float32 b)
+{
+    return !(float32_is_zero(a.s) || float32_is_zero(b.s));
+}
+
 float32 QEMU_FLATTEN
 float32_mul(float32 a, float32 b, float_status *s)
 {
+    union_float32 ua = { .s = a }, ub = { .s = b }, ur;
+
+    if (unlikely(!can_use_fpu(s)) && f32_try_exact(ua, ub, true, &ur, s)) {
+        return ur.s;
+    }
     return float32_gen2(a, b, s, hard_f32_mul, soft_f32_mul,
-                        f32_is_zon2, f32_addsubmul_post);
+                        f32_is_zon2, f32_mul_post);
 }
 
 float64 QEMU_FLATTEN

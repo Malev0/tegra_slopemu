@@ -188,6 +188,31 @@ void RenderTargetCache::flush_visible()
     }
 }
 
+bool RenderTargetCache::start_copy(const void *host, uint32_t row_bytes, uint32_t height,
+                                   uint32_t block_height_log2, uint32_t &stride)
+{
+    std::lock_guard lock(mutex_);
+    for (Entry &e : entries_) {
+        const Surface &s = e.surface;
+        if (s.pitch_linear || s.bytes_per_pixel != 4 || s.block_height_log2 != block_height_log2 ||
+            s.width * 4 < row_bytes || (s.width * 4 + 63) / 64 != (row_bytes + 63) / 64 ||
+            s.height < height) {
+            continue;
+        }
+        /* As in write_back(), this is not the thread that uses e.memory. */
+        GpuMemory memory = e.memory->clone();
+        uint64_t seq;
+        if (memory.host_ptr(e.begin, 1, false) != host ||
+            (!e.dirty && !(e.synced && memory.write_seq(e.begin, e.end - e.begin, seq) &&
+                           seq <= e.seq))) {
+            continue;
+        }
+        stride = s.width * 4;
+        return core_.start_copy(e.id);
+    }
+    return false;
+}
+
 void RenderTargetCache::reset()
 {
     std::lock_guard lock(mutex_);

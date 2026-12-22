@@ -1,5 +1,6 @@
 /*
  * T239_PERF=<file>: once a second, note where the display path spends host time.
+ * T239_PERF_EVENTS=<file>: note when each of them (but GL jobs) began and ended.
  *
  * This work is licensed under the GNU GPL license version 2 or later.
  */
@@ -22,6 +23,9 @@ typedef enum T239PerfSlot {
     T239_PERF_FETCH,        /* Scanout surfaces from memory */
     T239_PERF_COMPOSE,
     T239_PERF_PRESENT,      /* Count of window updates */
+    T239_PERF_CHANGED,      /* Count of pictures that differ from the last one */
+    T239_PERF_SHOW,         /* Copy a picture to the console, with the BQL */
+    T239_PERF_VBLANK,
     T239_PERF_SLOTS,
 } T239PerfSlot;
 

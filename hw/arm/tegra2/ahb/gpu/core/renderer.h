@@ -173,6 +173,17 @@ public:
      * that are not part of a pixel keep their value.
      */
     virtual bool read_target(uint64_t id, const Surface &surface, std::vector<uint8_t> &raw) = 0;
+    /*
+     * Start to copy target @id to a buffer the CPU can read, as rows of pixels
+     * without padding. finish_copy() returns it, or nullptr if it failed or,
+     * with @pending set, is not done.
+     */
+    virtual void start_copy(uint64_t) {}
+    virtual const uint8_t *finish_copy(bool &pending)
+    {
+        pending = false;
+        return nullptr;
+    }
     virtual void clear_target(uint64_t id, const TargetClear &clear) = 0;
     virtual bool clear_depth_target(const DepthClear &clear) { return false; }
     /* Whether clear_depth_target() can succeed, so callers need not ask. */
