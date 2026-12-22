@@ -887,6 +887,23 @@ static void t239_ape_agic_host_irq(void *opaque, int n, int level)
     t239_ape_host_line_update(s);
 }
 
+/* For debugging a hang: qom-set <ape> dump-state true logs the ADSP's state. */
+static bool t239_ape_get_dump(Object *obj, Error **errp)
+{
+    return false;
+}
+
+static void t239_ape_set_dump(Object *obj, bool value, Error **errp)
+{
+    T239ApeState *s = T239_APE(obj);
+
+    for (unsigned n = 0; n < T239_APE_HSP_NUM_SM; n++) {
+        qemu_log("t239-hsp: sm%u 0x%08x full ie %u empty ie %u\n", n, s->hsp_sm[n],
+                 s->hsp_full_ie[n], s->hsp_empty_ie[n]);
+    }
+    t239_ape_dump(s);
+}
+
 static void t239_ape_init(Object *obj)
 {
     T239ApeState *s = T239_APE(obj);
@@ -962,6 +979,7 @@ static Property t239_ape_properties[] = {
 
 static void t239_ape_class_init(ObjectClass *klass, void *data)
 {
+    object_class_property_add_bool(klass, "dump-state", t239_ape_get_dump, t239_ape_set_dump);
     DeviceClass *dc = DEVICE_CLASS(klass);
 
     dc->realize = t239_ape_realize;

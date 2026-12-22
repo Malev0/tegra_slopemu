@@ -70,7 +70,8 @@ static inline int gic_get_remap_cpu(GICState *s, int cpu)
 
 static inline int gic_get_current_cpu(GICState *s)
 {
-    if (!qtest_enabled() && s->num_cpu > 1) {
+    /* No current CPU: an access from the monitor. */
+    if (!qtest_enabled() && s->num_cpu > 1 && current_cpu) {
         int cpu = current_cpu->cpu_index;
 
         return gic_get_remap_cpu(s, cpu);
