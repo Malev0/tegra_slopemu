@@ -1031,6 +1031,24 @@ CPUs waited, and this was repeated ten times a second without an update.
 - VIC blits still run under the lock. HOME does not use VIC; check it when an
   applet or game does.
 
+### Power button and PMIC power-off (2026-12-21)
+
+Model: `hw/arm/tegra2/max77851/max77851.c`. Read from the code, not yet booted.
+
+- pcv (bpc) creates a level interrupt event on GIC interrupt 241 (SPI 209). Its
+  handler reads TOP_INT0 (0x03); on bit 1 (EN) it reads EN_INT (0x1b), and on
+  bit 0 or 1 of that (EN0 falling, rising) signals the power button event. Bit 7
+  (RTC) makes it read the RTC's interrupt register; the RTC model has none yet.
+- bpc command 14 returns the inverse of EN_STAT (0x1d) bit 0, hid copies it to
+  bit 0 of its power button state and omm takes 1 as pressed. So EN0 is low while
+  pressed. The zero the register bank used to return was a button held since boot.
+- omm times the press: 30 ms to 3 s is a short one, 3 s and 7 s are the next two
+  thresholds.
+- bpc command 4 (AC present) is the inverse of EN_STAT bit 4. It stays 0, present.
+- Power-off and restart both set FPS_SHDN_CFG1 (0x67) bit 5 and write bit 5
+  (SW_OFF) to FPS_SW (0x63). FPS_RSTRT_CFG1 (0x6b) bit 5 is cleared for power-off
+  and set for restart. pcv aborts if it still runs 5 seconds later.
+
 ### Sleep and wake (2026-12-21, evening)
 
 The console sleeps about 30 seconds after the lock screen goes idle, wakes with
@@ -1427,9 +1445,8 @@ Historical audio diagnostics for panic 0xc9c99. The current board
      0x0+0x1000,0xc0000000+0x20000000"` logs ADSP code blocks to
      `logs\qemu-debug.log`.
    Bus polls MAX77851 EN_STAT (0x1d) following the audio panic. The bits
-   describe the PMIC enable pins. A released power button is consistent
-   with the observed zero. Confirm the T239 power-button wiring before
-   attaching input to this register. am and appletAE do not register yet.
+   describe the PMIC enable pins (see "Power button and PMIC power-off").
+   am and appletAE do not register yet.
    The BH1730FVC model provides fixed lighting in polling mode. Interrupts,
    manual integration and physical calibration remain untested.
    Programs ending d659 and d65f remain absent from the dump.

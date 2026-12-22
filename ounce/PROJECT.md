@@ -186,6 +186,9 @@ See "Building" in PLAN.md for the full commands. In short:
   place because the guest holds the image open. ns reads the list only while
   booting, so an edit applies after the next cold boot, not after a snapshot
   restore. `tools/test_blacklist_file.cpp` tests the file handling.
+- The power button is F7, or "Power button" and "Hold power" in the Hardware
+  menu. From a script: `tools/qmp.py "qom-set /machine/pmic power-click 100"`
+  (milliseconds), or the bool property `power` to press and release it.
 - With the guest running at the desired point, run `& ounce\snapshot-save.ps1`.
   It saves to `ounce\logs\boot.snap` and resumes the source. The next
   launcher run restores that file and waits for migration completion.
