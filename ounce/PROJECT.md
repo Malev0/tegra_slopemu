@@ -186,6 +186,14 @@ See "Building" in PLAN.md for the full commands. In short:
   place because the guest holds the image open. ns reads the list only while
   booting, so an edit applies after the next cold boot, not after a snapshot
   restore. `tools/test_blacklist_file.cpp` tests the file handling.
+- Machine > "Save manager..." lists the users and account saves in the NAND
+  image and exports a save to `ounce/saves/<nickname>/<game [title id]>/`. An
+  import is put aside in `<image>.pending/` and applied by the next cold start,
+  just before the guest opens the image (never on a snapshot restore, nor on a
+  reset of the running emulator); the old save goes to `ounce/saves/backups/`.
+  A snapshot taken before an import must not be restored after it. Names come
+  from `ounce/title-names.txt` ("title id = name"), else ns's control cache.
+  `tools/test_save_manager.cpp` tests the image handling.
 - The power button is F7, or "Power button" and "Hold power" in the Hardware
   menu. From a script: `tools/qmp.py "qom-set /machine/pmic power-click 100"`
   (milliseconds), or the bool property `power` to press and release it.

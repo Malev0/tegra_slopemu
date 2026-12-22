@@ -15,6 +15,7 @@
 #ifndef CONFIG_USER_ONLY
 #include CONFIG_DEVICES
 #include "migration/vmstate.h"
+#include "semihosting/open-hook.h"
 #include "qemu/error-report.h"
 #endif
 
@@ -155,6 +156,11 @@ void guestfd_set_host_path(int guestfd, const char *path, int flags)
     g_free(gf->path);
     gf->path = g_strdup(path);
     gf->open_flags = flags;
+#ifndef CONFIG_USER_ONLY
+    if (flags & (O_WRONLY | O_RDWR)) {
+        semihost_note_open(path);
+    }
+#endif
 }
 
 static const uint8_t *static_source_data;
@@ -272,6 +278,8 @@ static int guestfd_post_load(void *opaque, int version_id)
     guint i;
     int ret = 0;
 
+    semihost_note_restore();
+
     /* Drop whatever the fresh process had open. */
     for (i = 0; i < guestfd_array->len; i++) {
         GuestFD *gf = &g_array_index(guestfd_array, GuestFD, i);
@@ -320,6 +328,9 @@ static int guestfd_post_load(void *opaque, int version_id)
                 gf->hostfd = fd;
                 gf->path = path;
                 gf->open_flags = e->flags;
+                if (e->flags & (O_WRONLY | O_RDWR)) {
+                    semihost_note_open(path);
+                }
             } else {
                 gf->type = GuestFDHost;
                 gf->hostfd = e->hostfd;

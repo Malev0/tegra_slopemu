@@ -140,6 +140,13 @@ if sdl3.found()
   sdl3_ss.add(sdl3, imgui, pixman, glib, files('sdl3.c', 'sdl3-gui.cc', 'sdl3-qmp.cc',
                                          'sdl3-qom.cc', 'sdl3-switch.cc',
                                          'sdl3-blacklist.cc', 'blacklist-file.cc'))
+  # The save manager needs <filesystem>, so a later C++ than the rest of the UI.
+  save_manager = static_library('save_manager',
+    files('sdl3-save-manager.cc', 'save-manager.cc', 'save-fatfs.c'),
+    dependencies: [sdl3, imgui, glib],
+    override_options: ['cpp_std=gnu++17'],
+    pic: true)
+  sdl3_ss.add(declare_dependency(link_with: save_manager))
   ui_modules += {'sdl3' : sdl3_ss}
 endif
 

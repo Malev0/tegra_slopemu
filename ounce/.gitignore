@@ -8,3 +8,6 @@
 /ounce-hostfs.cfg
 /tools/mknand/mknand.exe
 /dtb/
+/saves/
+/title-names.txt
+*.pending/

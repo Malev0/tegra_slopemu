@@ -17,6 +17,7 @@
 #include "imgui_impl_sdl3.h"
 #include "imgui_impl_sdlrenderer3.h"
 #include "sdl3-blacklist.h"
+#include "sdl3-save-manager.h"
 #include "sdl3-qom.h"
 #include "sdl3-switch.h"
 
@@ -111,6 +112,7 @@ void menu_bar(const Sdl3GuiState *state, Sdl3GuiActions *actions)
             actions->reset = true;
         }
         sdl3_blacklist_menu_item();
+        sdl3_saves_menu_item();
         ImGui::Separator();
         if (ImGui::MenuItem("Quit")) {
             actions->quit = true;
@@ -387,6 +389,7 @@ void sdl3_gui_frame(const Sdl3GuiState *state, Sdl3GuiActions *actions)
     }
     sdl3_switch_windows();
     sdl3_blacklist_window();
+    sdl3_saves_window();
     sdl3_qom_window(&show_qom);
     joycon_panel(state, actions);
 
