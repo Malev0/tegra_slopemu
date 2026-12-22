@@ -1095,8 +1095,13 @@ orphaned contents at boot, hence the staging in Contents/pending.
   `core/shader.h`): Settings runs at 53-60 fps and takes 100 ms presses.
 - All 20 buttons of the firmware's controller test, HOME, C (GameChat) and the
   stick work through the Joy-Con menu's path.
-- Capture crashes capsrv (fatal 2011-0301): it calls `spl:mig` command 8000,
-  the first of the Switch 2 key-slot commands 8000-8012, which our spl lacks.
+- Capture works from the button to the full picture in Album. It took three fixes:
+  `spl:mig` commands 8000-8012 (Ozone `stock-fidelity`; capsrv crashed with
+  2011-0301 without them), planar YUV output in the VIC (format 0x47, three
+  pitch-linear planes, half the chroma rows, colour matrix at config 0x60;
+  saved pictures were solid green), and IPC buffers in GPU-shared memory
+  (attributes 0x20/0x40): Album has pictures loaded straight into image memory
+  and the kernel refused the request with 0xd401 before capsrv saw it.
 - Settings' System page aborts with 2002-3001 on `titles`, because
   `IsExFatSupported` is not implemented there. `stock-fidelity` has it (stock
   always answers yes).
