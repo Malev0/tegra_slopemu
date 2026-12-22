@@ -86,6 +86,7 @@ arm_ss.add(files(
   'joycon/joycon.c',
   'dummyi2c/dummyi2c.c',
   'sensors.c',
+  'max77851/max77851.c',
   'max77851_rtc/max77851_rtc.c',
   'bh1730fvc.c',
   'rt5658.c',

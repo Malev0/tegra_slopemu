@@ -390,11 +390,23 @@ void t239_custom_dram_menu(const DramChoice &running, const DramChoice &stored)
                         running.mhz);
 }
 
+/* Presses the PMIC's power button (hw/arm/tegra2/max77851); it releases itself. */
+void t239_power_button(const char *label, const char *key, unsigned ms)
+{
+    if (ImGui::MenuItem(label, key)) {
+        sdl3::qom_set("/machine/pmic", "power-click", std::to_string(ms));
+    }
+}
+
 void t239_hardware_menu()
 {
     if (!ImGui::BeginMenu("Hardware")) {
         return;
     }
+    t239_power_button("Power button", "F7", 100);
+    /* omm has thresholds at 3 and 7 seconds; the PMIC cuts the power at about 12. */
+    t239_power_button("Hold power (4 seconds)", nullptr, 4000);
+    ImGui::Separator();
     if (ImGui::BeginMenu("DRAM")) {
         const DramChoice running = running_dram();
         const DramChoice stored = stored_dram(running);

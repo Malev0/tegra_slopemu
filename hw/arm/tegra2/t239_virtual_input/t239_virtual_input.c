@@ -25,10 +25,14 @@
  * (property gamepad=off to ignore it). Its face buttons map by position, so
  * the east one is A; gamepad-layout=label follows the printed letters instead.
  * View and Menu together also give HOME, which hosts often keep to themselves.
+ *
+ * F7 is the console's power button, on the GPIO output "power-button". The
+ * guest sees that one through the PMIC, not through these registers.
  */
 
 #include "qemu/osdep.h"
 #include <math.h>
+#include "hw/irq.h"
 #include "hw/sysbus.h"
 #include "hw/qdev-properties.h"
 #include "qapi/error.h"
@@ -139,6 +143,7 @@ struct T239VirtualInputState {
     SysBusDevice parent_obj;
 
     MemoryRegion iomem;
+    qemu_irq power_button;
     KeyState keys[KEY_TOUCH + 1];
     ButtonState buttons[SIDE_COUNT][PANEL_STICK_BIT];
     bool attached[2];
@@ -424,6 +429,9 @@ static void virtual_input_event(DeviceState *dev, QemuConsole *src,
                 set_key(s, KEY_ATTACH + i, key->down);
             }
         }
+        if (code == Q_KEY_CODE_F7) {
+            qemu_set_irq(s->power_button, key->down);
+        }
         break;
     }
     case INPUT_EVENT_KIND_ABS: {
@@ -597,6 +605,7 @@ static void virtual_input_init(Object *obj)
     T239VirtualInputState *s = T239_VIRTUAL_INPUT(obj);
 
     s->attached[SIDE_LEFT] = s->attached[SIDE_RIGHT] = true;
+    qdev_init_gpio_out_named(DEVICE(obj), &s->power_button, "power-button", 1);
 }
 
 /* The rest is live host input. */

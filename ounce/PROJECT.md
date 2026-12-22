@@ -180,6 +180,9 @@ See "Building" in PLAN.md for the full commands. In short:
 - The window's Joy-Con menu has every button of both controllers, and "Keep
   buttons open" leaves them in a panel. HOME is the Home key, capture F2 and C
   (GameChat) F3. `tools/pad.py` presses them from a script.
+- The power button is F7, or "Power button" and "Hold power" in the Hardware
+  menu. From a script: `tools/qmp.py "qom-set /machine/pmic power-click 100"`
+  (milliseconds), or the bool property `power` to press and release it.
 - With the guest running at the desired point, run `& ounce\snapshot-save.ps1`.
   It saves to `ounce\logs\boot.snap` and resumes the source. The next
   launcher run restores that file and waits for migration completion.

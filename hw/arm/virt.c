@@ -1069,8 +1069,10 @@ static DeviceState *create_t239_gpio(const VirtMachineState *vms)
     return dev;
 }
 
-static void create_t239_i2c(const VirtMachineState *vms)
+/* Returns the PMIC, which has the power button. */
+static DeviceState *create_t239_i2c(const VirtMachineState *vms)
 {
+    DeviceState *pmic = NULL;
     DeviceState *aon_gpio = create_t239_gpio(vms);
 
     static const struct {
@@ -1088,7 +1090,8 @@ static void create_t239_i2c(const VirtMachineState *vms)
         { 0x031e0000, 0x21, { 0 } },                /* disabled */
         /* BPMP-owned bus (nintendo,driver = "bpmpmrq"): the CPU reaches it only */
         /* through bpmpmr:i, whose reimplementation drives this controller.       */
-        /* MAX77851 PMIC, DA9092 x2, MAX77801; the MAX77851 RTC is added below.   */
+        /* MAX77851 PMIC (its own model), DA9092 x2, MAX77801; the MAX77851 RTC   */
+        /* is added below.                                                       */
         { 0x031a0000, 0x1d, { 0x3c, 0x6a, 0x69, 0x18 } },
     };
 
@@ -1100,6 +1103,20 @@ static void create_t239_i2c(const VirtMachineState *vms)
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
                            qdev_get_gpio_in(vms->gic, controllers[i].spi));
         for (size_t j = 0; j < ARRAY_SIZE(controllers[i].devices) && controllers[i].devices[j]; j++) {
+            if (controllers[i].base == 0x031a0000 && controllers[i].devices[j] == 0x3c) {
+                /*
+                 * Created in its place among the dummyi2c devices: snapshots depend on the
+                 * order. INT is SPI 209, the PMU's external interrupt on T234; pcv creates
+                 * its bpc interrupt event on it, level triggered.
+                 */
+                I2CSlave *slave = i2c_slave_new("max77851", 0x3c);
+
+                pmic = DEVICE(slave);
+                object_property_add_child(OBJECT(vms), "pmic", OBJECT(slave));
+                i2c_slave_realize_and_unref(slave, tegra_i2c_get_bus(dev), &error_fatal);
+                qdev_connect_gpio_out_named(pmic, "irq", 0, qdev_get_gpio_in(vms->gic, 209));
+                continue;
+            }
             I2CSlave *slave = i2c_slave_create_simple(tegra_i2c_get_bus(dev), "dummyi2c", controllers[i].devices[j]);
             /* ptm reads the temperature sensor and the fuel gauge; with empty registers it */
             /* sees an empty battery and shuts the console down through bpc.              */
@@ -1124,6 +1141,7 @@ static void create_t239_i2c(const VirtMachineState *vms)
             i2c_slave_create_simple(tegra_i2c_get_bus(dev), "max77851-rtc", 0x68);
         }
     }
+    return pmic;
 }
 
 static void create_rtc(const VirtMachineState *vms)
@@ -2947,7 +2965,7 @@ static void machvirt_init(MachineState *machine)
          */
         create_unimplemented_device("t239-mmio", 0, VIRT_T239_DRAM_BASE);
         qemu_add_vm_change_state_handler(t239_resync_timers, NULL);
-        create_t239_i2c(vms);
+        DeviceState *pmic = create_t239_i2c(vms);
         sysbus_create_simple(TYPE_T239_XUSB_PADCTL, T239_XUSB_PADCTL_BASE, NULL);
         DeviceState *t239_smmu = sysbus_create_simple(TYPE_T239_SMMU, T239_SMMU_BASE, NULL);
 
@@ -2961,6 +2979,8 @@ static void machvirt_init(MachineState *machine)
         object_property_add_child(OBJECT(vms), "virtual-input", OBJECT(input));
         sysbus_realize_and_unref(SYS_BUS_DEVICE(input), &error_fatal);
         sysbus_mmio_map(SYS_BUS_DEVICE(input), 0, T239_VIRTUAL_INPUT_BASE);
+        qdev_connect_gpio_out_named(input, "power-button", 0,
+                                    qdev_get_gpio_in_named(pmic, "power", 0));
     }
 
     if (machine->nvdimms_state->is_enabled) {
