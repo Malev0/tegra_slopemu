@@ -1134,8 +1134,9 @@ orphaned contents at boot, hence the staging in Contents/pending.
 
 ## Next steps, in order
 
-1. Run the GameChat compute programs that choose between several pointers. They
-   are skipped now, which is safe; GameChat itself is untested.
+1. Boot-check the compute programs that the pointer tracking accepts now, and
+   give the 7 that load pointers from memory a mechanism (SM80 compute coverage).
+   GameChat itself is untested.
 2. Performance of games. HOME runs at 60 fps. Needed: a title that may
    start (valid licence) or homebrew with a real 3D load, then `T239_PERF`.
    Ideas from reading lichii (GPL-3.0, so ideas only), best first: bind resident
@@ -1256,13 +1257,33 @@ ST (0x985) is lowered like STG. That first made `chat` abort with 0xcee2
 constant as the buffer address, often an index or a stride, and the program
 then wrote elsewhere. For compute, the pass now follows both words of the
 address through additions, selects and phis to one 64-bit constant buffer
-pointer. A program whose pointer may be one of several, or comes from memory, is
-rejected and does not run; that is 22 of the 73 dumped programs. They need real
-global memory access. The buffer size is unknown, so a dispatch takes what is
-mapped behind the pointer, up to 16 MiB, and writes back only what changed.
+pointer. The buffer size is unknown, so a dispatch takes what is mapped behind
+the pointer, up to 16 MiB, and writes back only what changed.
+
+That first rejected 22 of the 73 dumped programs; 15 of them had one pointer
+after all, and now translate:
+- The address computation and the access are predicated alike, so phis merge
+  the register's earlier value (another pointer). Incoming values that can not
+  reach the access while it executes are not followed.
+- A loop adds a 64-bit stride from the constant buffer to its pointer. When
+  there are several candidates, what is added to a value that the sum feeds
+  back into is not a base.
+- One program loads through `cond ? a : b`: both buffers are read (the other at
+  offset 0) and the result selected. Writes like that are still rejected.
+
+7 remain (14a35381, 7754f4f7, 86fbd45f, def08ea0, e197583d, e5e10236,
+ef8b32ac): flags in c0[0x3c0..0x3e0] choose between a pointer in the constant
+buffer and one loaded from a table in memory (LD.64 through c0[0x160], [0x168],
+[0x170], [0x190], indexed by the workgroup). They need loaded pointers: either
+the pass turns such accesses into accesses to the table's targets (the
+renderer reads the table before the dispatch, binds the mapped ranges and the
+shader picks one by address range), or, for the case that the flags disable the
+table paths, translation specialised on the flag words. Check the flags at run
+time before choosing.
 
 `tools/test_sm80_ir.cpp` checks the copy and zero-fill branches, matrix
-load and multiply operations, cache barrier, global addresses and pointers without firmware. Build
+load and multiply operations, cache barrier, global addresses and pointer tracking without
+firmware. Build
 the emulator first, then compile this fixture against its shader library.
 
 ```sh
@@ -1270,6 +1291,9 @@ c++ -std=c++20 -I hw/arm/tegra2/ahb/gpu/third_party/yuzu/src \
     ounce/tools/test_sm80_ir.cpp build/hw/arm/tegra2/libtegra2_shader_recompiler.a \
     -o build/test_sm80_ir
 ```
+
+`tools/translate_compute.cpp` translates dumped compute programs (`*.p6.sm80`)
+without the emulator, and lists their storage buffers; link it the same way.
 
 ### Historical audio notes
 
