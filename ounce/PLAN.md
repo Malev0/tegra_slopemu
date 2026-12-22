@@ -1349,6 +1349,35 @@ it runs on `nand/nand.img`, and keep a copy to restore from.
 
 ## Next steps, in order
 
+### Remaining work by importance (2026-12-22)
+
+Branches: Ozone `master` has `nx-compat` merged without its two extra features
+(boot_ounce's `install_titles` variant and fs's `romfs-override`). It reaches HOME;
+a game on the firmware's update list asks for its update there, as on a console.
+Merging `master` back into `nx-compat` must keep the two features. `kaihen` is the
+LayeredFS/HEN branch, tested with Switch 1 titles. After switching a tree to other
+sources, build it from scratch: stale objects gave a kernel that did not start.
+
+1. Stability: test the NVDEC fix (video cutscene crash), then rare heap corruption
+   (0xc0000374), the black-screen boot, and freezes on Joy-Con detach, HOME and sleep.
+2. Rendering: terrain that disappears for moments in cutscenes; GPU gaps
+   (cannot-use-target, GL error 0x502, global-memory compute, depth bounds, alpha
+   test, quads, several viewports).
+3. Performance: 20 to 30 fps in heavy scenes, stalls when shaders first link,
+   dips when the camera turns.
+4. Video: decode with NVDEC; VIC output format 0x44 (NV12).
+5. Package the kaihen branch: its own image and launcher, PROJECT.md. Untested:
+   homebrew through a Switch 2 game, the attach module.
+6. Replace guessed firmware values with those of the console dump (item 3 below).
+7. HOME details: slow user page, Edit Icon preview, Quick Settings sleep, power
+   off, restart, empty recorded clips.
+
+Dropped: TOTK's Switch 2 Edition through LayeredFS. LayeredFS keeps the game's
+Switch 1 identity, and the edition's SDK aborts in ExtractSdkVersionForCompat.
+The firmware is 23.0.1 although homebrew shows 20.0.0.
+
+### Earlier list
+
 0. Start a Switch 1 game from a card image: finish the card support (Ozone branch
    `game-card`), merge it with `nx-compat`, then follow the game's start.
 1. Boot-check the compute programs that the pointer tracking accepts now, and
