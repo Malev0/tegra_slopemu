@@ -309,11 +309,17 @@ bool GpuMemory::write_seq(uint64_t va, size_t len, uint64_t &seq, std::vector<ui
     if (observer_) {
         observer_->on_read_runs(*this, r);
     }
-    seq = 0;
-    for (size_t i = 0; i < r.size(); i += 2) {
-        seq = std::max(seq, host_.write_seq(host_.opaque, r[i], r[i + 1]));
-    }
+    seq = runs_seq(r);
     return true;
+}
+
+uint64_t GpuMemory::runs_seq(const std::vector<uint64_t> &runs) const
+{
+    uint64_t seq = 0;
+    for (size_t i = 0; i < runs.size(); i += 2) {
+        seq = std::max(seq, host_.write_seq(host_.opaque, runs[i], runs[i + 1]));
+    }
+    return seq;
 }
 
 void *GpuMemory::host_ptr(uint64_t va, size_t len, bool is_write)

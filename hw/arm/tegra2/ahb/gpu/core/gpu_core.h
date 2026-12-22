@@ -36,6 +36,11 @@ typedef struct TegraGpuHost {
      * anyone: it changed since a previous call if the result is larger.
      */
     uint64_t (*write_seq)(void *opaque, uint64_t addr, uint64_t len);
+    /*
+     * Optional: how often the guest invalidated the GPU's TLB. Translations
+     * are kept until that changes, without it for one submission.
+     */
+    uint64_t (*tlb_invalidates)(void *opaque);
     void (*syncpt_incr)(void *opaque, uint32_t id);
     void (*log)(void *opaque, const char *msg);
     /*

@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -68,10 +69,32 @@ public:
     bool write32(uint64_t va, uint32_t value) { return write(va, &value, sizeof(value)); }
 
     /*
-     * Translations are cached until this is called; page tables are
-     * expected to stay put during a submission.
+     * Look whether page tables may have changed; they are expected to stay
+     * put during a submission. Translations are cached until then.
      */
-    void flush_tlb() { tlb_.fill({}); }
+    void flush_tlb()
+    {
+        if (host_.tlb_invalidates) {
+            const uint64_t count = host_.tlb_invalidates(host_.opaque);
+            if (count == tlb_invalidates_) {
+                return;
+            }
+            tlb_invalidates_ = count;
+        }
+        std::fill(tlb_.begin(), tlb_.end(), TlbEntry{});
+    }
+
+    /*
+     * While this number, which is not 0, stays the same, so do the mappings
+     * and what write_seq() gave as @runs. It changes with each call if that
+     * is not known.
+     */
+    uint64_t mapping()
+    {
+        return host_.tlb_invalidates ? tlb_invalidates_ + 2 : ++mapping_;
+    }
+    /* The write_seq of physical memory. */
+    uint64_t runs_seq(const std::vector<uint64_t> &runs) const;
 
     /* GPU virtual to GPU physical. Also returns the bytes left in the page. */
     std::optional<uint64_t> translate(uint64_t va, bool is_write, uint64_t &page_left);
@@ -115,7 +138,9 @@ private:
     bool big_page_64k_;
     uint32_t arch_;
     MemoryObserver *observer_ = nullptr;
-    std::array<TlbEntry, 256> tlb_;
+    std::vector<TlbEntry> tlb_ = std::vector<TlbEntry>(4096);
+    uint64_t tlb_invalidates_ = UINT64_MAX;
+    uint64_t mapping_ = 0;
 };
 
 } // namespace tegra_gpu

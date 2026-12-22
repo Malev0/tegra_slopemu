@@ -256,6 +256,8 @@ static const uint32_t t239_gpu_falcons[] = {
 #define FALCON_PORT_AINCR     (1u << 25)
 
 #define FB_MMU_CTRL           0x100c80
+#define FB_MMU_INVALIDATE     0x100cbc
+#define FB_MMU_INVALIDATE_TRIGGER (1u << 31)
 #define GR_FE_PWR_MODE        0x404170
 #define GR_FE_PWR_MODE_REQ    (1u << 4)
 #define FB_MMU_CTRL_IDLE      0x00108000u   /* pri_fifo_space 16, pri_fifo_empty */
@@ -871,6 +873,14 @@ static void *t239_host_phys_ram_ptr(void *opaque, uint64_t addr, uint64_t len, b
 static uint64_t t239_host_write_seq(void *opaque, uint64_t addr, uint64_t len)
 {
     return tegra_write_seq(&address_space_memory, addr, len);
+}
+
+/* Counts invalidates by the guest; the core's copies of translations go stale with each. */
+static uint64_t tlb_invalidates;
+
+static uint64_t t239_host_tlb_invalidates(void *opaque)
+{
+    return qatomic_read(&tlb_invalidates);
 }
 
 static void t239_host_syncpt_incr(void *opaque, uint32_t id)
@@ -1495,6 +1505,12 @@ static void t239_gpu_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
          * so the request completes at once. */
         s->regs[off / 4] = v & ~GR_FE_PWR_MODE_REQ;
         return;
+    case FB_MMU_INVALIDATE:
+        s->regs[off / 4] = v & ~FB_MMU_INVALIDATE_TRIGGER;
+        if (v & FB_MMU_INVALIDATE_TRIGGER) {
+            qatomic_inc(&tlb_invalidates);
+        }
+        return;
     case FECS_CPUCTL:
     case FECS_CPUCTL_ALIAS:
         s->regs[off / 4] = v & ~FECS_CPUCTL_START;
@@ -1676,6 +1692,7 @@ static void t239_gpu_realize(DeviceState *dev, Error **errp)
             .phys_write = t239_host_phys_write,
             .phys_ram_ptr = t239_host_phys_ram_ptr,
             .write_seq = t239_host_write_seq,
+            .tlb_invalidates = t239_host_tlb_invalidates,
             .syncpt_incr = t239_host_syncpt_incr,
             .log = t239_host_log,
             .wait = t239_host_wait,

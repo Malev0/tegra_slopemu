@@ -255,6 +255,7 @@ private:
         bool synced = false; /* the renderer has memory's contents as of @seq */
         uint64_t seq = 0;
         std::vector<uint64_t> runs;
+        uint64_t mapping = 0; /* GpuMemory::mapping() when @runs were those of the memory */
         uint64_t epoch = 0; /* when that was checked */
         std::vector<uint8_t> dirty; /* per level and layer: the renderer's is newer */
         std::vector<uint64_t> ticks; /* per level and layer: when the contents changed */
@@ -288,6 +289,7 @@ private:
     static uint64_t part_begin(const Image &image, size_t part);
     static uint64_t part_size(const Image &image, size_t part);
     static bool newer(const Image &from, size_t part, const Image &to, const Parts &parts);
+    static bool superseded(const Image &from, size_t part, const Image &to, const Parts &parts);
     /* The parts of @to that have the same place and layout as part @part of @from, or -1. */
     static int64_t same_part(const Image &from, size_t part, const Image &to);
     void copy_parts(Image &from, Image &to);
@@ -302,7 +304,7 @@ private:
     void write_back(Image &image, const char *why, const ImageDesc *other = nullptr);
     void log_transfer(const char *what, const char *why, const ImageDesc &d,
                       const ImageDesc *other = nullptr);
-    void write_back_runs(uint64_t pdb, const std::vector<uint64_t> &runs);
+    bool write_back_runs(uint64_t pdb, const std::vector<uint64_t> &runs);
     void drop_dirty(Image &image);
     void evict();
     bool view_of_header(Channel &channel, const Tic &tic, Shader::TextureType type, bool storage,

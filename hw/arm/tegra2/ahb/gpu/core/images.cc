@@ -432,6 +432,31 @@ bool ImageCache::newer(const Image &from, size_t part, const Image &to, const Pa
     return false;
 }
 
+/*
+ * Whether part @part of @from is what a temporary image left behind where @to
+ * has been drawn since: the first of @parts of @to is newer. Programs make
+ * mipmaps from an image whose next levels still hold something else.
+ */
+bool ImageCache::superseded(const Image &from, size_t part, const Image &to, const Parts &parts)
+{
+    const uint64_t begin = part_begin(from, part), end = begin + part_size(from, part);
+    bool any = false;
+    for (uint32_t n = 0; n < parts.layers; n++) {
+        const size_t i = size_t(parts.level) * to.desc.layers + parts.layer + n;
+        if (i >= to.ticks.size()) {
+            break;
+        }
+        const uint64_t at = part_begin(to, i);
+        if (at < end && begin < at + part_size(to, i)) {
+            if (to.ticks[i] < from.ticks[part]) {
+                return false;
+            }
+            any = true;
+        }
+    }
+    return any;
+}
+
 int64_t ImageCache::same_part(const Image &from, size_t part, const Image &to)
 {
     if (strict() & 2) {
@@ -651,7 +676,8 @@ uint64_t ImageCache::acquire(GpuMemory &memory, const ImageDesc &desc, Use use, 
             }
             o->shared = true;
             for (size_t i = 0; i < o->dirty.size(); i++) {
-                if (o->dirty[i] && newer(*o, i, *image, used) && same_part(*o, i, *image) < 0) {
+                if (o->dirty[i] && newer(*o, i, *image, used) && same_part(*o, i, *image) < 0 &&
+                    !superseded(*o, i, *image, used)) {
                     write_back(*o, "overlap", &desc);
                     again = true;
                     break;
@@ -694,29 +720,37 @@ bool ImageCache::sync(Image &image, Use use)
     uint64_t seq;
     std::vector<uint64_t> runs;
     core_.buffers().on_access(image.pdb, image.begin, image.desc.size, false);
-    if (!image.memory->write_seq(image.begin, image.desc.size, seq, &runs)) {
+    if (!image.runs.empty() && image.mapping == image.memory->mapping()) {
+        runs = image.runs;
+        seq = image.memory->runs_seq(runs);
+    } else if (!image.memory->write_seq(image.begin, image.desc.size, seq, &runs)) {
         return false;
     }
     if (dirty_images_.load(std::memory_order_relaxed)) {
         /* Another program may have drawn to the same memory. */
-        write_back_runs(image.pdb, runs);
-        image.memory->write_seq(image.begin, image.desc.size, seq, &runs);
+        if (write_back_runs(image.pdb, runs)) {
+            image.memory->write_seq(image.begin, image.desc.size, seq, &runs);
+        }
     }
     image.epoch = epoch_;
+    if (runs == image.runs) {
+        image.mapping = image.memory->mapping();
+    }
     if (image.synced && seq <= image.seq && runs == image.runs) {
         return true;
     }
     if (image.dirty_count) {
-        if (runs == image.runs) {
+        if (runs == image.runs && use != Use::Overwrite) {
             write_back(image, "memory changed"); /* all but what is newer in memory */
             if (!image.memory->write_seq(image.begin, image.desc.size, seq, &runs)) {
                 return false;
             }
         } else {
-            drop_dirty(image); /* that memory is something else now */
+            drop_dirty(image); /* that memory is something else now, or about to be */
         }
     }
     image.runs = std::move(runs);
+    image.mapping = image.memory->mapping();
     image.seq = seq;
     /* Not newer than what others have changed and memory does not have yet. */
     uint64_t tick = ++tick_;
@@ -1148,9 +1182,10 @@ void ImageCache::on_read_runs(GpuMemory &memory, const std::vector<uint64_t> &ru
     write_back_runs(memory.pdb(), runs);
 }
 
-/* Write what other address spaces than @pdb changed in physical memory. */
-void ImageCache::write_back_runs(uint64_t pdb, const std::vector<uint64_t> &runs)
+/* Write what other address spaces than @pdb changed in physical memory; whether there was any. */
+bool ImageCache::write_back_runs(uint64_t pdb, const std::vector<uint64_t> &runs)
 {
+    bool any = false;
     const std::vector<Image *> dirty = dirty_list_;
     for (Image *image : dirty) {
         if (image->pdb == pdb) {
@@ -1165,8 +1200,10 @@ void ImageCache::write_back_runs(uint64_t pdb, const std::vector<uint64_t> &runs
         }
         if (overlaps) {
             write_back(*image, "other address space");
+            any = true;
         }
     }
+    return any;
 }
 
 void ImageCache::unsupported(Channel &channel, const char *what)
