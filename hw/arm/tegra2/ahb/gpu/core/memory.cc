@@ -218,7 +218,7 @@ bool GpuMemory::write(uint64_t va, const void *buf, size_t len)
     });
 }
 
-bool GpuMemory::write_seq(uint64_t va, size_t len, uint64_t &seq)
+bool GpuMemory::write_seq(uint64_t va, size_t len, uint64_t &seq, std::vector<uint64_t> *pages)
 {
     if (observer_) {
         observer_->on_access(*this, va, len, false);
@@ -226,6 +226,9 @@ bool GpuMemory::write_seq(uint64_t va, size_t len, uint64_t &seq)
     seq = 0;
     return access(va, len, false, [&](uint64_t pa, size_t, size_t chunk) {
         seq = std::max(seq, host_.write_seq(host_.opaque, pa, chunk));
+        if (pages) {
+            pages->push_back(pa);
+        }
         return true;
     });
 }
