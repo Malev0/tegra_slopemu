@@ -58,7 +58,15 @@ Open:
 4. A rare boot ends in a black screen and host heap corruption (0xc0000374).
 5. The cave runs at 20 fps now that the gameplay recorder works (30 without it).
 
+6. **Video cutscenes crash**: gsv1 (video decoder) aborts with result 0xcf1b after its
+   first NVDEC job, and the console restarts. NVDEC only logs its registers: the
+   job never completes and nothing is decoded.
+7. The imported save of a newer game version (data 0x49e946; the 1.0 card writes
+   0x46c3c8) shows blank slots. It needs the game's update installed.
+
 Fixed since:
+- The game aborted at start when its cache key had changed (any imported save):
+  fs lacked DeleteCacheStorage and GetCacheStorageSize (Ozone `game-card` branch).
 - **HOME and detaching Joy-Cons froze or did nothing**: am waits for grc, grc for
   capsrv2 to stop recording, and that for the encoder, which never finished.
   `t239_nvenc.c` completes jobs with a placeholder. The status that gsv4 reads (128

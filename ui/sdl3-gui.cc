@@ -10,6 +10,8 @@
 #include <string>
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 
 #define IMGUI_DEFINE_MATH_OPERATORS
 #include "imgui.h"
@@ -17,6 +19,8 @@
 #include "imgui_impl_sdl3.h"
 #include "imgui_impl_sdlrenderer3.h"
 #include "sdl3-blacklist.h"
+#include "sdl3-game-card.h"
+#include "sdl3-launcher.h"
 #include "sdl3-save-manager.h"
 #include "sdl3-qom.h"
 #include "sdl3-switch.h"
@@ -111,6 +115,9 @@ void menu_bar(const Sdl3GuiState *state, Sdl3GuiActions *actions)
         if (ImGui::MenuItem("Reset")) {
             actions->reset = true;
         }
+        if (sdl3_launcher_console() && ImGui::MenuItem("Shut down console")) {
+            actions->shut_down = true;
+        }
         sdl3_blacklist_menu_item();
         sdl3_saves_menu_item();
         ImGui::Separator();
@@ -176,6 +183,7 @@ void menu_bar(const Sdl3GuiState *state, Sdl3GuiActions *actions)
         }
         ImGui::EndMenu();
     }
+    sdl3_game_card_menu();
     sdl3_switch_menu();
     sdl3_hardware_menu();
     ImGui::EndMainMenuBar();
@@ -300,6 +308,50 @@ void apply_scale()
     style.FontScaleDpi = scale;
 }
 
+/*
+ * For tests: with OUNCE_UI_CLICKS=<file>, "x y" in that file, in window points, is
+ * clicked in the window that is shown, and the file removed. The host's mouse stays.
+ */
+void test_clicks()
+{
+    static const char *const file = getenv("OUNCE_UI_CLICKS");
+    static ImVec2 pos;
+    static int phase;
+    ImGuiIO &io = ImGui::GetIO();
+
+    if (!file || (SDL_GetWindowFlags(gui_window) & SDL_WINDOW_HIDDEN)) {
+        return;
+    }
+    if (!phase) {
+        FILE *f = fopen(file, "r");
+        if (!f) {
+            return;
+        }
+        phase = fscanf(f, "%f %f", &pos.x, &pos.y) == 2;
+        fclose(f);
+        if (!phase) {
+            return;
+        }
+        remove(file);
+    }
+    /* Point, press, release; a menu needs some frames in between. */
+    io.AddMousePosEvent(pos.x, pos.y);
+    if (phase == 5 || phase == 8) {
+        io.AddMouseButtonEvent(0, phase == 5);
+    }
+    phase = phase < 12 ? phase + 1 : 0;
+}
+
+void render()
+{
+    ImGui::Render();
+    ImGuiIO &io = ImGui::GetIO();
+    SDL_SetRenderScale(gui_renderer, io.DisplayFramebufferScale.x, io.DisplayFramebufferScale.y);
+    SDL_SetRenderDrawColor(gui_renderer, 0, 0, 0, 255);
+    SDL_RenderClear(gui_renderer);
+    ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), gui_renderer);
+}
+
 } // namespace
 
 void sdl3_gui_init(SDL_Window *window, SDL_Renderer *renderer)
@@ -372,7 +424,15 @@ void sdl3_gui_frame(const Sdl3GuiState *state, Sdl3GuiActions *actions)
 
     ImGui_ImplSDLRenderer3_NewFrame();
     ImGui_ImplSDL3_NewFrame();
+    test_clicks();
     ImGui::NewFrame();
+
+    if (sdl3_launcher_active()) {
+        sdl3_launcher_frame(&actions->quit);
+        sdl3_game_card_window();
+        render();
+        return;
+    }
 
     /* In fullscreen the menus show up only while the mouse is at the top. */
     bool bars = !state->fullscreen ||
@@ -390,6 +450,7 @@ void sdl3_gui_frame(const Sdl3GuiState *state, Sdl3GuiActions *actions)
     sdl3_switch_windows();
     sdl3_blacklist_window();
     sdl3_saves_window();
+    sdl3_game_card_window();
     sdl3_qom_window(&show_qom);
     joycon_panel(state, actions);
 
@@ -398,11 +459,5 @@ void sdl3_gui_frame(const Sdl3GuiState *state, Sdl3GuiActions *actions)
     ImRect work = state->fullscreen ? ImRect(viewport->Pos, viewport->Pos + viewport->Size)
                                     : viewport->GetBuildWorkRect();
     screen(state, work.Min, work.Max, actions);
-
-    ImGui::Render();
-    ImGuiIO &io = ImGui::GetIO();
-    SDL_SetRenderScale(gui_renderer, io.DisplayFramebufferScale.x, io.DisplayFramebufferScale.y);
-    SDL_SetRenderDrawColor(gui_renderer, 0, 0, 0, 255);
-    SDL_RenderClear(gui_renderer);
-    ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), gui_renderer);
+    render();
 }

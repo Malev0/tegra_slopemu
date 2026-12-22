@@ -95,6 +95,20 @@ Debug-only boot variants: `pack-image.ps1 -Boot fatal_log` (logs fatal
 reports) and `-Boot thread_dump` (dumps every thread's call stack and handle
 table 75 s into the boot, useful for deadlocks).
 
+## Launcher and game cards
+
+- `ounce/launch.ps1` opens QEMU's window with no console (`-machine none`,
+  `OUNCE_LAUNCHER`); `OUNCE_KIPS` names the image to boot. Cold boot runs on
+  `nand/nand.img`. A saved image is `logs/<name>.snap` with its `.memory` record
+  (`title=` names it) and `nand/<name>.img`, and runs on a copy, `nand/session.img`.
+  Each console is a new QEMU started by `console-launch.ps1`; Machine > Shut down
+  console returns to the launcher, Quit ends both (`ui/sdl3-launcher.cc`).
+- The Game card menu mounts and demounts an .xci at any time, as does the machine
+  property `t239-game-card`. `semihosting/game-card.c` answers for the slot's file
+  (line 5 of `ounce-hostfs.cfg`) and keeps the choice in `ounce/gamecard.txt`. The
+  guest sees a card pulled out or put in and reacts with its own code.
+- Tests click the window with `OUNCE_UI_CLICKS=<file>` ("x y" in window points).
+
 ## Guest RAM
 
 - Any size from 4 to 24 GiB in 1 GiB steps (`-Memory 8G`). The kernel reads

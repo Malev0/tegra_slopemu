@@ -43,6 +43,7 @@ typedef struct Sdl3GuiActions {
     bool toggle_pause;
     bool reset;
     bool quit;
+    bool shut_down; /* back to the launcher that started this console */
     bool toggle_fullscreen;
     bool toggle_joycon[2]; /* attach or detach left, right */
     /*

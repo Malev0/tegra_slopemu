@@ -16,6 +16,7 @@
 #include CONFIG_DEVICES
 #include "migration/vmstate.h"
 #include "semihosting/open-hook.h"
+#include "semihosting/game-card.h"
 #include "qemu/error-report.h"
 #endif
 
@@ -279,6 +280,7 @@ static int guestfd_post_load(void *opaque, int version_id)
     int ret = 0;
 
     semihost_note_restore();
+    game_card_restore_begin();
 
     /* Drop whatever the fresh process had open. */
     for (i = 0; i < guestfd_array->len; i++) {
@@ -328,6 +330,7 @@ static int guestfd_post_load(void *opaque, int version_id)
                 gf->hostfd = fd;
                 gf->path = path;
                 gf->open_flags = e->flags;
+                game_card_restore_file(path);
                 if (e->flags & (O_WRONLY | O_RDWR)) {
                     semihost_note_open(path);
                 }

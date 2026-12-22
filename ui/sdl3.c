@@ -23,6 +23,7 @@
 #include "monitor/monitor-internal.h"
 
 #include "sdl3-gui.h"
+#include "sdl3-launcher.h"
 
 /* Guest-driven display rotation (weak: only machines with a tegra DC
  * provide these; see hw/arm/tegra2/.../dc/dc_rotate.h). */
@@ -218,6 +219,10 @@ static void sdl3_fit_window(void)
 {
     Sdl3Console *scon = sdl3_active_console();
 
+    /* A console takes the place of its launcher's window instead. */
+    if (sdl3_launcher_console() || sdl3_launcher_active()) {
+        return;
+    }
     if (sdl3_fullscreen || !scon->surface || surface_is_placeholder(scon->surface)) {
         return;
     }
@@ -425,6 +430,8 @@ static void sdl3_quit(void)
     if (sdl3_opts->has_window_close && !sdl3_opts->window_close) {
         return;
     }
+    sdl3_launcher_leave(true);
+    sdl3_launcher_stop();
     shutdown_action = SHUTDOWN_ACTION_POWEROFF;
     qemu_system_shutdown_request(SHUTDOWN_CAUSE_HOST_UI);
 }
@@ -434,6 +441,10 @@ static void sdl3_handle_event(const SDL_Event *ev)
     Sdl3Console *scon = sdl3_active_console();
     bool captured = sdl3_gui_process_event(ev);
 
+    if (sdl3_launcher_active() && ev->type != SDL_EVENT_QUIT &&
+        ev->type != SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
+        return; /* there is nothing behind the menus */
+    }
     switch (ev->type) {
     case SDL_EVENT_QUIT:
     case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
@@ -643,7 +654,9 @@ static void sdl3_frame(void)
     if (actions.reset) {
         qemu_system_reset_request(SHUTDOWN_CAUSE_HOST_UI);
     }
-    if (actions.quit) {
+    if (actions.quit || actions.shut_down) {
+        sdl3_launcher_leave(actions.quit);
+        sdl3_launcher_stop();
         shutdown_action = SHUTDOWN_ACTION_POWEROFF;
         qemu_system_shutdown_request(SHUTDOWN_CAUSE_HOST_UI);
     }
@@ -653,7 +666,8 @@ static void sdl3_frame(void)
 
     /* Text consoles take text input events, graphic ones raw keys. */
     text = sdl3_gui_wants_text_input() ||
-           QEMU_IS_TEXT_CONSOLE(sdl3_active_console()->dcl.con);
+           (!sdl3_launcher_active() &&
+            QEMU_IS_TEXT_CONSOLE(sdl3_active_console()->dcl.con));
     if (text && !SDL_TextInputActive(sdl3_window)) {
         SDL_StartTextInput(sdl3_window);
     } else if (!text && SDL_TextInputActive(sdl3_window)) {
@@ -741,6 +755,7 @@ static void sdl3_display_init(DisplayState *ds, DisplayOptions *o)
         exit(1);
     }
     sdl3_gui_init(sdl3_window, sdl3_renderer);
+    sdl3_launcher_init(sdl3_window);
     sdl3_frame_bh = qemu_bh_new(sdl3_draw, NULL);
 
     for (i = 0; qemu_console_lookup_by_index(i); i++) {
@@ -765,6 +780,7 @@ static void sdl3_display_init(DisplayState *ds, DisplayOptions *o)
         sdl3_set_fullscreen(true);
     }
     SDL_ShowWindow(sdl3_window);
+    sdl3_launcher_shown();
     atexit(sdl3_cleanup);
 }
 

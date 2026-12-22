@@ -37,6 +37,7 @@
 #include "hw/arm/boot.h"
 #include "hw/arm/primecell.h"
 #include "hw/arm/virt.h"
+#include "semihosting/game-card.h"
 #include "hw/arm/t239_dram.h"
 #include "hw/block/flash.h"
 #include "hw/vfio/vfio-calxeda-xgmac.h"
@@ -3658,6 +3659,20 @@ static void virt_set_t239_dram(Object *obj, const char *value, Error **errp)
     vms->t239_dram = g_strdup(value);
 }
 
+static char *virt_get_t239_game_card(Object *obj, Error **errp)
+{
+    return game_card_get() ?: g_strdup("");
+}
+
+static void virt_set_t239_game_card(Object *obj, const char *value, Error **errp)
+{
+    g_autofree char *problem = game_card_set(value);
+
+    if (problem) {
+        error_setg(errp, "%s", problem);
+    }
+}
+
 static void virt_get_num_spis(Object *obj, Visitor *v, const char *name,
                              void *opaque, Error **errp)
 {
@@ -3838,6 +3853,12 @@ static void virt_machine_class_init(ObjectClass *oc, void *data)
     object_class_property_set_description(oc, "t239-dram",
                                           "With t239-memmap, the DRAM module by part "
                                           "number, or \"custom\"");
+
+    object_class_property_add_str(oc, "t239-game-card", virt_get_t239_game_card,
+                                  virt_set_t239_game_card);
+    object_class_property_set_description(oc, "t239-game-card",
+                                          "With t239-memmap, the mounted .xci image, "
+                                          "empty for none; can change while running");
 
     object_class_property_add_str(oc, "iommu", virt_get_iommu, virt_set_iommu);
     object_class_property_set_description(oc, "iommu",

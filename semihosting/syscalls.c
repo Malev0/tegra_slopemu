@@ -11,6 +11,7 @@
 #include "gdbstub/syscalls.h"
 #include "semihosting/guestfd.h"
 #include "semihosting/open-hook.h"
+#include "semihosting/game-card.h"
 #include "semihosting/syscalls.h"
 #include "semihosting/console.h"
 #ifdef CONFIG_USER_ONLY
@@ -261,7 +262,11 @@ static void host_open(CPUState *cs, gdb_syscall_complete_cb complete,
 {
     CPUArchState *env G_GNUC_UNUSED = cpu_env(cs);
     char *p;
+    const char *path;
     int ret, host_flags = O_BINARY;
+#ifndef CONFIG_USER_ONLY
+    g_autofree char *card = NULL;
+#endif
 
     ret = validate_lock_user_string(&p, cs, fname, fname_len);
     if (ret < 0) {
@@ -290,15 +295,24 @@ static void host_open(CPUState *cs, gdb_syscall_complete_cb complete,
     if (host_flags & (O_WRONLY | O_RDWR)) {
         semihost_before_open(p);
     }
+    card = game_card_open_path(p);
+    path = card;
+    if (!path) {
+        complete(cs, -1, ENOENT);
+        unlock_user(p, fname, 0);
+        return;
+    }
+#else
+    path = p;
 #endif
 
-    ret = open(p, host_flags, mode);
+    ret = open(path, host_flags, mode);
     if (ret < 0) {
         complete(cs, -1, errno);
     } else {
         int guestfd = alloc_guestfd();
         associate_guestfd(guestfd, ret);
-        guestfd_set_host_path(guestfd, p, host_flags);
+        guestfd_set_host_path(guestfd, path, host_flags);
         complete(cs, guestfd, 0);
     }
     unlock_user(p, fname, 0);
