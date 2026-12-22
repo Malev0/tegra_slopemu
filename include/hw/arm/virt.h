@@ -163,6 +163,8 @@ struct VirtMachineState {
     VirtGICType gic_version;
     uint32_t num_spis;
     bool t239_memmap;
+    char *t239_dram;                /* DRAM module part number, or "custom" */
+    uint32_t t239_dram_max_mhz;     /* custom DRAM's maximum clock */
     VirtIOMMUType iommu;
     bool default_bus_bypass_iommu;
     VirtMSIControllerType msi_controller;

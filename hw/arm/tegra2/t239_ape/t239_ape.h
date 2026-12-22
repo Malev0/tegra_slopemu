@@ -75,6 +75,7 @@ struct T239ApeState {
     MemoryRegion agic_dist_host;
     MemoryRegion agic_cpu_host;
     MemoryRegion reset_port;
+    uint32_t dram_max_mhz;      /* "dram-max-mhz", reported through the reset port */
     MemoryRegion hsp;
     MemoryRegion amisc;
 

@@ -73,7 +73,8 @@ gsvm/gsv1/gsv3/gsv4 0x80/0x81/0x83/0x84, omm 0x45, HOME ("System")
 2. `ounce/run-mesosphere-virt.ps1 -Image <img>` starts QEMU `virt` with
    `t239-memmap=on` (DRAM at 0x80000000, kernel at 0x84000000, MMIO below
    2 GiB logged as unimplemented unless modelled), GICv2 with 704 IRQs, 4 main
-   CPUs plus 4 ADSP Cortex-A9 cores, `-m 4G`, `cntfrq=31250000`, QMP on
+   CPUs plus 4 ADSP Cortex-A9 cores, 8 GiB of RAM (see "Guest RAM" below),
+   `cntfrq=31250000`, QMP on
    tcp:127.0.0.1:4444. It closes the previous QEMU first. Its log goes to
    `ounce/logs/mesosphere-virt.log` (**UTF-16**; convert with
    `iconv -f UTF-16LE -t UTF-8`).
@@ -93,6 +94,21 @@ gsvm/gsv1/gsv3/gsv4 0x80/0x81/0x83/0x84, omm 0x45, HOME ("System")
 Debug-only boot variants: `pack-image.ps1 -Boot fatal_log` (logs fatal
 reports) and `-Boot thread_dump` (dumps every thread's call stack and handle
 table 75 s into the boot, useful for deadlocks).
+
+## Guest RAM
+
+- Any size from 4 to 24 GiB in 1 GiB steps (`-Memory 8G`). The kernel reads
+  it at boot from `MC_EMEM_CFG_0` (0x02c10050, MiB; field layout on T239 not
+  confirmed). Applet (1536 MiB) and unsafe system (256 MiB) pools are fixed,
+  the application pool is the size minus 3328 MiB, the system pool gets the rest.
+- The window's Hardware > DRAM menu picks a retail module (12 GB) or a custom
+  size for the next cold boot, stored in `%LOCALAPPDATA%\slopemu\memory.ini`.
+  `-Memory` wins over it. A snapshot records its size in `<snapshot>.memory`
+  and restores only with that size (4 GiB if there is no record).
+- Each choice has a maximum memory clock (MHz = half the data rate):
+  `include/hw/arm/t239_dram.h`. bpmpmr_ounce reads it from the reset port
+  (0x12010008) and keeps EMC (clock 0x40000039) under it. pcv's "maximum"
+  request (~0) stays at the retail 3750 MHz.
 
 ## Switch 2 differences that matter
 
@@ -116,8 +132,8 @@ table 75 s into the boot, useful for deadlocks).
   vi2 drives the display through an NVKMS/RM port.
 - **Audio**: audio loads the ADSP firmware it carries in its rodata onto
   four emulated Cortex-A9 cores (`hw/arm/tegra2/t239_ape`).
-- **Memory pools**: the qemu-virt board's pool split (application 768 MiB,
-  applet 1536 MiB) is a guess sized to let HOME and Overlay start.
+- **Memory pools**: the qemu-virt board's pool split (see "Guest RAM") is a
+  guess sized to let HOME and Overlay start.
 
 ## Reverse-engineering workflow
 

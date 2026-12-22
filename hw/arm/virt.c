@@ -37,6 +37,7 @@
 #include "hw/arm/boot.h"
 #include "hw/arm/primecell.h"
 #include "hw/arm/virt.h"
+#include "hw/arm/t239_dram.h"
 #include "hw/block/flash.h"
 #include "hw/vfio/vfio-calxeda-xgmac.h"
 #include "hw/vfio/vfio-amd-xgbe.h"
@@ -2277,6 +2278,45 @@ static void create_t239_regs_init(const char *name, hwaddr base, uint32_t size,
     sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, base);
 }
 
+/* The chosen DRAM's maximum clock; refuses a choice that does not exist. */
+static unsigned t239_dram_check(VirtMachineState *vms)
+{
+    uint64_t size = MACHINE(vms)->ram_size;
+    const char *part = vms->t239_dram;
+    int i;
+
+    if (size < T239_DRAM_MIN_GIB * GiB || size > T239_DRAM_MAX_GIB * GiB ||
+        !QEMU_IS_ALIGNED(size, GiB)) {
+        error_report("t239-memmap: the RAM size (-m) must be %d to %d GiB in steps of 1 GiB",
+                     T239_DRAM_MIN_GIB, T239_DRAM_MAX_GIB);
+        exit(1);
+    }
+    if (!part || !strcmp(part, T239_DRAM_CUSTOM)) {
+        unsigned mhz = vms->t239_dram_max_mhz ?: T239_DRAM_DEFAULT_MHZ;
+
+        if (mhz < T239_DRAM_MIN_MHZ || mhz > T239_DRAM_MAX_MHZ) {
+            error_report("t239-dram-max-mhz must be %d to %d MHz",
+                         T239_DRAM_MIN_MHZ, T239_DRAM_MAX_MHZ);
+            exit(1);
+        }
+        return mhz;
+    }
+    for (i = 0; i < ARRAY_SIZE(t239_dram_modules); i++) {
+        const T239DramModule *m = &t239_dram_modules[i];
+
+        if (!strcmp(part, m->part)) {
+            if (size != m->size_gib * GiB) {
+                error_report("t239-dram=%s is a %u GiB configuration: use -m %uG",
+                             part, m->size_gib, m->size_gib);
+                exit(1);
+            }
+            return m->max_mhz;
+        }
+    }
+    error_report("t239-dram: unknown part '%s'", part);
+    exit(1);
+}
+
 static void create_t239_misc(VirtMachineState *vms, DeviceState *smmu)
 {
     /*
@@ -2363,6 +2403,7 @@ static void create_t239_misc(VirtMachineState *vms, DeviceState *smmu)
         SysBusDevice *sbd = SYS_BUS_DEVICE(ape);
 
         object_property_set_link(OBJECT(ape), "smmu", OBJECT(smmu), &error_abort);
+        qdev_prop_set_uint32(ape, "dram-max-mhz", t239_dram_check(vms));
         object_property_set_link(OBJECT(ape), "sysmem", OBJECT(get_system_memory()),
                                  &error_abort);
         sysbus_realize_and_unref(sbd, &error_fatal);
@@ -2460,6 +2501,17 @@ static void create_t239_misc(VirtMachineState *vms, DeviceState *smmu)
 
         snprintf(name, sizeof(name), "t239-pwm%d", i + 1);
         create_t239_regs(name, 0x03280000 + i * 0x10000, 0x10000, 0);
+    }
+    /*
+     * Memory controller broadcast channel: only MC_EMEM_CFG_0 (0x50), the DRAM
+     * size in MiB, where the kernel reads it. A console's boot firmware sets
+     * it. Created after the other register files to keep their snapshot ids.
+     */
+    {
+        const uint32_t emem_cfg[] = { 0x50, MACHINE(vms)->ram_size / MiB };
+
+        create_t239_regs_init("t239-mc", 0x02c10000, 0x1000,
+                              emem_cfg, ARRAY_SIZE(emem_cfg));
     }
 }
 
@@ -3555,6 +3607,21 @@ static void virt_set_t239_memmap(Object *obj, bool value, Error **errp)
     vms->t239_memmap = value;
 }
 
+static char *virt_get_t239_dram(Object *obj, Error **errp)
+{
+    VirtMachineState *vms = VIRT_MACHINE(obj);
+
+    return g_strdup(vms->t239_dram ?: T239_DRAM_CUSTOM);
+}
+
+static void virt_set_t239_dram(Object *obj, const char *value, Error **errp)
+{
+    VirtMachineState *vms = VIRT_MACHINE(obj);
+
+    g_free(vms->t239_dram);
+    vms->t239_dram = g_strdup(value);
+}
+
 static void virt_get_num_spis(Object *obj, Visitor *v, const char *name,
                              void *opaque, Error **errp)
 {
@@ -3730,6 +3797,12 @@ static void virt_machine_class_init(ObjectClass *oc, void *data)
                                           "virtio-mmio, and an unimplemented-device "
                                           "region over the rest of device space");
 
+    object_class_property_add_str(oc, "t239-dram", virt_get_t239_dram,
+                                  virt_set_t239_dram);
+    object_class_property_set_description(oc, "t239-dram",
+                                          "With t239-memmap, the DRAM module by part "
+                                          "number, or \"custom\"");
+
     object_class_property_add_str(oc, "iommu", virt_get_iommu, virt_set_iommu);
     object_class_property_set_description(oc, "iommu",
                                           "Set the IOMMU type. "
@@ -3796,6 +3869,10 @@ static void virt_instance_init(Object *obj)
 {
     VirtMachineState *vms = VIRT_MACHINE(obj);
     VirtMachineClass *vmc = VIRT_MACHINE_GET_CLASS(vms);
+
+    object_property_add_uint32_ptr(obj, "t239-dram-max-mhz",
+                                   &vms->t239_dram_max_mhz,
+                                   OBJ_PROP_FLAG_READWRITE);
 
     vms->num_spis = VIRT_DEFAULT_SPIS;
 
