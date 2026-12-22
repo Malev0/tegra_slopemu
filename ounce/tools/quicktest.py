@@ -187,7 +187,7 @@ def main():
     if a.screenshot:
         png = os.path.abspath(a.screenshot)
         ppm = os.path.splitext(png)[0] + ".ppm"
-        q.hmp('screendump "%s"' % ppm.replace("\\", "/"))
+        q.cmd("screendump", {"filename": ppm.replace("\\", "/")})
         deadline = time.time() + 5
         while time.time() < deadline and not (os.path.exists(ppm) and os.path.getsize(ppm) > 0):
             time.sleep(0.1)

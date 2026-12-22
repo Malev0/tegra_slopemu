@@ -5,6 +5,23 @@ system modules run unmodified; the pieces we don't have (kernel, secure monitor,
 the other boot-package modules) are replaced Atmosphère-style by faithful
 reimplementations (Ozone / Mesosphère / stratosphere, plus our own FS).
 
+## TOTK status (2026-12-22)
+
+TOTK (Switch 1 card) launches, shows the Nintendo Switch start screen and submits its first draws. It has not shown a picture of its own yet.
+
+Fixed on the way:
+- NVENC's and NVDEC's Falcons answer, so gsv4 starts.
+- gsv1 (0400000000000081) serves Switch 1 games. It needs remote memory: InfoTypes 29-32 and SVCs 0x84, 0x85, 0x87, 0x88 (0x87/0x88 are inferred from gsv1). Ozone branch `nx-compat`.
+- Memory: the compatibility layer takes a fixed 3 GB and the game subtracts another 1080 MB, so 8 GB leaves a 218 MB heap and a crash. 10 GB works (`-Memory 10G`); a console has 12 GB.
+- fsp-srv 22: SaveDataMetaInfo must be 8-aligned, or it is read ahead of the attribute. HOME's temporary save (type 4, space 3) was created as a bogus system save with id 0. Earlier test boots left that id 0 save in the NAND image. Ozone branch `game-card`.
+- `tools/qmp.py` uses the native QMP screendump: the monitor's version holds the BQL while it waits for the GPU worker and deadlocks.
+
+Open, in order:
+1. A few seconds after the first draws QEMU stops answering. Stacks: a dma_memory_rw_relaxed worker reads unmapped memory, and memory_region_access_valid logs each access while the BQL is held. Find which engine and address (suspect the unreadable texture at 0x2f62f000), then reject unmapped ranges before the read.
+2. Render targets of format 0xd6 at 0x19510000 and 0x19d80000 are refused (`threed.cc:518`), and clears of format 0xe0 (`threed.cc:1059`). Maxwell block layout is the likely cause, not confirmed.
+3. Loading is slow: about 90 s from launch to the first draw. Sampled PCs were often in hid (0400000000000013) and audio (0400000000000014).
+4. Then a save point with the card inserted (`.memory` file with ram_gib=10).
+
 ## Current priority
 
 The stock HOME menu works from a clean cold boot (2026-12-21), including the

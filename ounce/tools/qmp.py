@@ -14,7 +14,13 @@ def main():
     f.readline()
     f.write(json.dumps({"execute": "qmp_capabilities"}) + "\n"); f.flush(); f.readline()
     for cmd in sys.argv[1:]:
-        f.write(json.dumps({"execute": "human-monitor-command", "arguments": {"command-line": cmd}}) + "\n"); f.flush()
+        # The monitor's own screendump holds the main lock while it waits for the frame, which can
+        # deadlock with the GPU's worker. The native command does not.
+        if cmd.startswith("screendump "):
+            request = {"execute": "screendump", "arguments": {"filename": cmd.split(None, 1)[1].strip('"')}}
+        else:
+            request = {"execute": "human-monitor-command", "arguments": {"command-line": cmd}}
+        f.write(json.dumps(request) + "\n"); f.flush()
         while True:
             r = json.loads(f.readline())
             if "return" in r or "error" in r:
