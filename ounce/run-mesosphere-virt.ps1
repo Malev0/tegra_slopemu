@@ -167,6 +167,17 @@ if ($os -and $ramGib * 1MB -gt $os.FreePhysicalMemory) {
     Write-Warning ("The host has {0:N1} GiB of physical memory free; a $ramGib GiB guest may swap" -f ($os.FreePhysicalMemory / 1MB))
 }
 
+# The guest reads romfs-override before romfs. Give the launch blacklist its override before
+# the boot, so that the guest holds the file the Machine menu edits.
+$list = "0400000000000828.romfs"
+$override = Join-Path $PSScriptRoot "romfs-override\$list"
+$original = Join-Path $PSScriptRoot "romfs\$list"
+if (-not (Test-Path -LiteralPath $override) -and (Test-Path -LiteralPath $original)) {
+    New-Item -ItemType Directory -Force (Split-Path $override) | Out-Null
+    Copy-Item -LiteralPath $original -Destination "$override.tmp" -Force
+    Move-Item -LiteralPath "$override.tmp" -Destination $override
+}
+
 # Remove the previous log's boot markers before polling the new process.
 [IO.File]::WriteAllText($Log, "")
 $windowStyle = if ($Hidden) { "Hidden" } else { "Normal" }
