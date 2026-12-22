@@ -81,8 +81,9 @@ gsvm/gsv1/gsv3/gsv4 0x80/0x81/0x83/0x84, omm 0x45, HOME ("System")
 3. QEMU semihosting gives the guest host file access. `ounce/ounce-hostfs.cfg`
    has three lines: firmware directory, SD card directory (`ounce/sdcard`),
    NAND image (`ounce/nand/nand.img`, made by `tools/mknand`). Semihosting
-   cannot list directories, so `pack-image.ps1` writes `.dirlist` files
-   (`tools/mkdirlist.py`).
+   cannot list directories, so QEMU answers `<folder>/.dirlist` with the folder's
+   current contents (`semihosting/host-dir.c`). The SD card folder is writable by
+   the console, and changes made to it on the PC show while the console runs.
 4. Our FS serves the firmware's programs as content, the NAND image's FAT
    partitions (PRODINFOF, SAFE, SYSTEM, USER; layout follows Switch 1 and is
    provisional), the device tree as BIS partition 35 (copy `DeviceTreeBlob.bin`

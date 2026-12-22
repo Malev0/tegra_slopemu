@@ -1367,7 +1367,7 @@ it runs on `nand/nand.img`, and keep a copy to restore from.
    `program-reject`. Test: `tools/test_shader_cache.cpp`. A new container member
    of `Shader::Info` must be added to `gpu/core/shader_store.cc` (a static
    assert on its size says so).
-3. Boot-test the Ozone `stock-fidelity` branch and merge it with `titles`. Then
+3. The Ozone `stock-fidelity` branch is merged into `nx-compat`. Still to do:
    replace guesses with the console dump's values: GetConfig failures
    (2026-0002), GetFsVariant 2, BIS partition sizes, FS stack usage and the clkrst
    state tables. Still different from stock:

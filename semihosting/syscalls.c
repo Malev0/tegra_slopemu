@@ -12,6 +12,7 @@
 #include "semihosting/guestfd.h"
 #include "semihosting/open-hook.h"
 #include "semihosting/game-card.h"
+#include "semihosting/host-dir.h"
 #include "semihosting/syscalls.h"
 #include "semihosting/console.h"
 #ifdef CONFIG_USER_ONLY
@@ -306,7 +307,11 @@ static void host_open(CPUState *cs, gdb_syscall_complete_cb complete,
     path = p;
 #endif
 
+#ifndef CONFIG_USER_ONLY
+    ret = host_dir_open(path, host_flags, mode);
+#else
     ret = open(path, host_flags, mode);
+#endif
     if (ret < 0) {
         complete(cs, -1, errno);
     } else {
@@ -472,7 +477,11 @@ static void host_remove(CPUState *cs, gdb_syscall_complete_cb complete,
         return;
     }
 
+#ifndef CONFIG_USER_ONLY
+    ret = host_dir_remove(p);
+#else
     ret = remove(p);
+#endif
     unlock_user(p, fname, 0);
     complete(cs, ret, ret ? errno : 0);
 }
@@ -497,7 +506,11 @@ static void host_rename(CPUState *cs, gdb_syscall_complete_cb complete,
         return;
     }
 
+#ifndef CONFIG_USER_ONLY
+    ret = host_dir_rename(ostr, nstr);
+#else
     ret = rename(ostr, nstr);
+#endif
     unlock_user(ostr, oname, 0);
     unlock_user(nstr, nname, 0);
     complete(cs, ret, ret ? errno : 0);

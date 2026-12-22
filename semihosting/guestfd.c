@@ -17,6 +17,7 @@
 #include "migration/vmstate.h"
 #include "semihosting/open-hook.h"
 #include "semihosting/game-card.h"
+#include "semihosting/host-dir.h"
 #include "qemu/error-report.h"
 #endif
 
@@ -313,7 +314,19 @@ static int guestfd_post_load(void *opaque, int version_id)
                     g_free(path);
                     path = g_strdup(image);
                 }
-                fd = open(path, e->flags & ~(O_CREAT | O_TRUNC | O_EXCL), 0);
+                fd = host_dir_open(path, e->flags & ~(O_CREAT | O_TRUNC | O_EXCL), 0);
+                if (fd < 0 && !g_str_has_suffix(path, ".img") &&
+                    !g_str_has_suffix(path, ".xci")) {
+                    /* A file of the SD card may be gone by now: the guest reads nothing. */
+                    warn_report("semihosting: '%s' is gone", path);
+                    fd = host_dir_open(
+#ifdef _WIN32
+                                       "NUL",
+#else
+                                       "/dev/null",
+#endif
+                                       e->flags & ~(O_CREAT | O_TRUNC | O_EXCL), 0);
+                }
                 if (fd < 0) {
                     error_report("semihosting: cannot reopen '%s' for "
                                  "guestfd %u: %s", path,

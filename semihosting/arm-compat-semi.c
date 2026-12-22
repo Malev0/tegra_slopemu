@@ -38,6 +38,9 @@
 #include "semihosting/semihost.h"
 #include "semihosting/console.h"
 #include "semihosting/common-semi.h"
+#ifndef CONFIG_USER_ONLY
+#include "semihosting/host-dir.h"
+#endif
 #include "semihosting/guestfd.h"
 #include "semihosting/syscalls.h"
 
@@ -76,6 +79,9 @@
 #define TARGET_SYS_EXIT_EXTENDED 0x20
 #define TARGET_SYS_ELAPSED     0x30
 #define TARGET_SYS_TICKFREQ    0x31
+/* The range for applications. The guest's fs module uses these for the SD card. */
+#define TARGET_SYS_FTRUNCATE   0x100   /* handle, size */
+#define TARGET_SYS_MKDIR       0x101   /* path, length */
 
 /* ADP_Stopped_ApplicationExit is used for exit(0),
  * anything else is implemented as exit(1) */
@@ -549,6 +555,40 @@ void do_common_semihosting(CPUState *cs)
         GET_ARG(3);
         semihost_sys_rename(cs, common_semi_cb, arg0, arg1 + 1, arg2, arg3 + 1);
         break;
+
+#ifndef CONFIG_USER_ONLY
+    case TARGET_SYS_FTRUNCATE:
+    {
+        GuestFD *gf;
+        int ret;
+
+        GET_ARG(0);
+        GET_ARG(1);
+        gf = get_guestfd(arg0);
+        if (!gf || gf->type != GuestFDHost) {
+            common_semi_cb(cs, -1, EBADF);
+            break;
+        }
+        ret = ftruncate(gf->hostfd, arg1);
+        common_semi_cb(cs, ret, ret ? errno : 0);
+        break;
+    }
+
+    case TARGET_SYS_MKDIR:
+    {
+        int ret;
+
+        GET_ARG(0);
+        s = lock_user_string(arg0);
+        if (!s) {
+            goto do_fault;
+        }
+        ret = host_dir_mkdir(s);
+        common_semi_cb(cs, ret, ret ? errno : 0);
+        unlock_user(s, arg0, 0);
+        break;
+    }
+#endif
 
     case TARGET_SYS_CLOCK:
         common_semi_set_ret(cs, clock() / (CLOCKS_PER_SEC / 100));
