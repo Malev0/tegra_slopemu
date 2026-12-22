@@ -602,8 +602,8 @@ private:
     }
 
     /*
-     * The program's pointer is in the constant buffer. The size of what it
-     * points to is not known, so take what is mapped behind it, up to a limit.
+     * The program's pointer is in the constant buffer. Where the size of what
+     * it points to is not known, take what is mapped behind it, up to a limit.
      */
     void gather_storage_buffer(ComputeInput &in, const ComputeConstBuffers &cbufs,
                                uint32_t cbuf_index, uint32_t cbuf_offset, bool written)
@@ -621,12 +621,19 @@ private:
         const uint64_t address = word(cbuf_offset) | uint64_t(word(cbuf_offset + 4)) << 32;
         b.address = address & ~(kAlignment - 1);
         b.written = written;
+        /* NVN's descriptor in its driver buffer (0) has the size, 64 bits, after the pointer. */
+        const uint64_t stated = cbuf_index == 0 ? word(cbuf_offset + 8) |
+                                                      uint64_t(word(cbuf_offset + 12)) << 32
+                                                : 0;
+        const uint64_t limit =
+            stated && stated < kMaxSize ? address - b.address + stated : kMaxSize;
         uint64_t size = 0, page_left = 0;
-        while (address && size < kMaxSize &&
+        while (address && size < limit &&
                channel_.memory().translate(b.address + size, written, page_left)) {
             size += page_left;
         }
-        b.data.resize(size ? std::min(size, kMaxSize) : kAlignment);
+        size = std::min(size, limit);
+        b.data.resize(size ? size : kAlignment);
         if (!size || !channel_.memory().read(b.address, b.data.data(), b.data.size())) {
             channel_.log_unimp("compute: cannot read storage buffer at 0x%" PRIx64, address);
             b.written = false;
