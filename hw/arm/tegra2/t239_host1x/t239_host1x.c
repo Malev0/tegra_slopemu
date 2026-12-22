@@ -561,6 +561,8 @@ static void t239_host1x_sync_realize(DeviceState *dev, Error **errp)
         }
         snprintf(name, sizeof(name), "t239-host1x-vm%u", n);
         memory_region_init_io(&vm->iomem, OBJECT(dev), &host1x_vm_ops, vm, name, APERTURE_SIZE);
+        /* An access may wait for the GPU without the BQL: other CPUs then get in. */
+        vm->iomem.disable_reentrancy_guard = true;
         sysbus_init_mmio(SYS_BUS_DEVICE(dev), &vm->iomem);
         for (unsigned line = 0; line < T239_HOST1X_IRQS_PER_VM; line++) {
             sysbus_init_irq(SYS_BUS_DEVICE(dev), &vm->irq[line]);
@@ -568,6 +570,7 @@ static void t239_host1x_sync_realize(DeviceState *dev, Error **errp)
     }
     memory_region_init_io(&s->shim, OBJECT(dev), &host1x_shim_ops, s, "t239-syncpt-shim",
                           T239_HOST1X_SHIM_SIZE);
+    s->shim.disable_reentrancy_guard = true;
     sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->shim);
     qemu_cond_init(&s->work);
     qemu_cond_init(&s->idle);

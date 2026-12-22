@@ -43,7 +43,7 @@
  *   0x022460/80     TOP num_pes_per_gpc / num_rop_per_gpc
  *   0x502608        GPC0 fs_gpc: available TPCs (4:0), zculls (20:16)
  *   0x500c30+4*pes  GPC0 PD pes_tpc_id_mask
- *   0x504330        GPC0 TPC0 sm_arch: SM 8.8, 48 warps
+ *   0x504330        GPC0 TPC0 sm_arch: SM 8.8, SPA 8.6, 96 warps
  *   0x12006c/74/78  PRI ringmaster enum_ltc / enum_fbp / enum_gpc
  *   0x004c7c        FB hshub_prg_config: num_hshubs (2:1) = 1
  *   0x17e280        LTCS CBC_PARAM: bytes per compression tag line per slice
@@ -234,7 +234,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(T239GpuState, T239_GPU)
 #define FECS_GOLDEN_IMAGE_SIZE   0x40000u
 #define FECS_ZCULL_IMAGE_SIZE    0x1000u
 #define FECS_PM_IMAGE_SIZE       0x10000u
-#define FECS_REGLIST_IMAGE_SIZE  0x1000u
+/* The retail FECS firmware returns 0x200 + 0x1100 per GPC; one GPC here. */
+#define FECS_REGLIST_IMAGE_SIZE  0x1300u
 #define FECS_PREEMPT_IMAGE_SIZE  0x40000u
 
 #define FUSE_PDI_LO           0x820344
@@ -282,8 +283,8 @@ static const struct {
     /* GPC0 TPC0 SM_ARCH: SM version 31:20, SPA version 19:8, warp count 7:0.
      * nvgpu copies it into the GPU characteristics; NVN only has built-in
      * microcode for SM 8.8 (0x808) and fails device initialization on 0.
-     * Warp count 48 as on other SM 8.6/8.7 parts (provisional). */
-    { 0x504330, (0x808u << 20) | (0x808u << 8) | 48 },
+     * SPA 8.6 and 96 warps are the values retail consoles report [STOCK]. */
+    { 0x504330, (0x808u << 20) | (0x806u << 8) | 96 },
     { 0x12006c, NUM_LTCS },     /* PRI ringmaster enum_ltc */
     { 0x120074, 1 },            /* PRI ringmaster enum_fbp */
     { 0x120078, NUM_GPCS },     /* PRI ringmaster enum_gpc */
@@ -455,7 +456,7 @@ struct T239GpuState {
  * mailbox: a non-zero value for the DISCOVER methods (the size is returned
  * in mailbox 0), 1 in mailbox 0 for the reglist methods, bit 4 for
  * BIND_POINTER, bit 0 for WFI_GOLDEN_SAVE and PASS in mailbox 1 for
- * STOP/START_CTXSW and HALT_PIPELINE.
+ * STOP/START_CTXSW, HALT_PIPELINE and the SMPC global mode.
  */
 static void fecs_method(T239GpuState *s, uint32_t method, uint32_t data)
 {
@@ -475,6 +476,8 @@ static void fecs_method(T239GpuState *s, uint32_t method, uint32_t data)
     case 0x30: name = "discover_reglist_image_size"; *mb0 = FECS_REGLIST_IMAGE_SIZE; break;
     case 0x31: name = "set_reglist_bind_instance"; *mb0 = 1; break;
     case 0x32: name = "set_reglist_virtual_address"; *mb0 = 1; break;
+    case 0x69: name = "start_smpc_global_mode"; *mb1 = FECS_MAILBOX_PASS; break;
+    case 0x6a: name = "stop_smpc_global_mode"; *mb1 = FECS_MAILBOX_PASS; break;
     case 0x38: name = "stop_ctxsw";         *mb1 = FECS_MAILBOX_PASS; break;
     case 0x39: name = "start_ctxsw";        *mb1 = FECS_MAILBOX_PASS; break;
     default:
