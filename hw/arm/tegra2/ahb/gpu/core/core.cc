@@ -202,7 +202,11 @@ void Core::open_shader_cache()
             std::u8string(shader_cache_dir_.begin(), shader_cache_dir_.end()));
     }
     std::string driver;
+#ifdef TEGRA_GPU_HAVE_GL
     gl_sync([&] { driver = renderer_->driver_identity(); });
+#else
+    driver = renderer_->driver_identity();
+#endif
     if (dir.empty() || driver.empty()) {
         return;
     }
@@ -219,7 +223,11 @@ void Core::open_shader_cache()
         count(kRecordGraphics), count(kRecordCompute), count(kRecordProgram),
         unsigned(disk_cache_->damaged()), reinterpret_cast<const char *>(path.c_str()));
     shaders_.set_disk_cache(disk_cache_.get());
+#ifdef TEGRA_GPU_HAVE_GL
     gl_sync([this] { renderer_->set_disk_cache(disk_cache_.get()); });
+#else
+    renderer_->set_disk_cache(disk_cache_.get());
+#endif
 }
 
 Core::~Core()

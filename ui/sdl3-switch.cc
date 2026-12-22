@@ -332,6 +332,8 @@ uint64_t host_free_bytes()
 
     status.dwLength = sizeof(status);
     return GlobalMemoryStatusEx(&status) ? status.ullAvailPhys : UINT64_MAX;
+#elif defined(__APPLE__)
+    return UINT64_MAX;
 #else
     return uint64_t(sysconf(_SC_AVPHYS_PAGES)) * sysconf(_SC_PAGESIZE);
 #endif

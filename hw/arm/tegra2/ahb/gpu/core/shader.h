@@ -45,6 +45,7 @@ struct ComputePipeline : std::enable_shared_from_this<ComputePipeline> {
     uint64_t id = 0; /* a hash of the GLSL */
     std::string glsl;
     Shader::Info info;
+    uint32_t scratch_per_group = 0; /* Metal device-backed shared memory */
     std::array<uint32_t, 3> workgroup{};
 };
 

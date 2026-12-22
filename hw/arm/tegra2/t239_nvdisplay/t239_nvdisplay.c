@@ -558,7 +558,13 @@ static void update_irq(T239NvDisplayState *s)
     r[FE_INTR_STAT_HEAD0 / 4] = head;
     r[FE_INTR_STAT_CTRL / 4] = ctrl;
     r[FE_INTR_DISPATCH / 4] = pending;
-    qemu_set_irq(s->irq, pending != 0);
+    if (bql_locked()) {
+        qemu_set_irq(s->irq, pending != 0);
+    } else {
+        bql_lock();
+        qemu_set_irq(s->irq, pending != 0);
+        bql_unlock();
+    }
 }
 
 /* NVC67D_HEAD_SET_*_RG_REL_SEMAPHORE*(a, b): eight slots per head. */

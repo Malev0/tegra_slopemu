@@ -410,7 +410,9 @@ void EmitContext::SetupImages(Bindings& bindings) {
 }
 
 std::string EmitContext::BuildEntrySignature(u32 shared_memory_size) const {
-    std::string sig;
+    const bool spill = stage == Stage::Compute && shared_memory_size > kNativeSharedBytes;
+    std::string sig = spill ? "#define MSL_SHARED device\n#define MSL_SHARED_FENCE mem_flags::mem_device\n"
+                            : "#define MSL_SHARED threadgroup\n#define MSL_SHARED_FENCE mem_flags::mem_threadgroup\n";
     if (stage == Stage::VertexA || stage == Stage::VertexB) {
         sig += emit_gs_capture ? "vertex void main0(\n" : "vertex StageOut main0(\n";
     } else if (stage == Stage::Fragment) {
@@ -427,6 +429,9 @@ std::string EmitContext::BuildEntrySignature(u32 shared_memory_size) const {
         }
         sig += "\n";
     }
+    if (spill) {
+        sig += std::format(", device uint* scratch [[buffer({})]]\n", kScratchIndex);
+    }
     sig += ") {\n";
     if (stage == Stage::Geometry) {
         sig += "if (gs_gid >= gs_params.prim_count) return;\n"
@@ -437,7 +442,12 @@ std::string EmitContext::BuildEntrySignature(u32 shared_memory_size) const {
     } else if (has_stage_out) {
         sig += "StageOut stage_out{};\n";
     }
-    if (shared_memory_size > 0 && stage == Stage::Compute) {
+    if (spill) {
+        sig += "uint group_index = gl_WorkGroupID.x + gl_NumWorkGroups.x * "
+               "(gl_WorkGroupID.y + gl_NumWorkGroups.y * gl_WorkGroupID.z);\n";
+        sig += std::format("device uint* smem = scratch + group_index * {}u;\n",
+                           Common::DivCeil(shared_memory_size, 4U));
+    } else if (shared_memory_size > 0 && stage == Stage::Compute) {
         sig += std::format("threadgroup uint smem[{}];\n", Common::DivCeil(shared_memory_size, 4U));
     }
     return sig;

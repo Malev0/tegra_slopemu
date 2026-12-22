@@ -15,6 +15,9 @@ namespace Shader::Backend::MSL {
 inline constexpr u32 kUniformBufferBase = 0;
 inline constexpr u32 kMaxUniformBuffers = 11;
 inline constexpr u32 kStateBufferIndex = 11;
+// Reserve the last Metal buffer for threadgroup storage above Apple's 32 KiB.
+inline constexpr u32 kScratchIndex = 30;
+inline constexpr u32 kNativeSharedBytes = 32768;
 inline constexpr u32 kStorageBufferBase = 12;
 inline constexpr u32 kMaxStorageBuffers = 7;
 inline constexpr u32 kGsCaptureBufferIndex = 19;
