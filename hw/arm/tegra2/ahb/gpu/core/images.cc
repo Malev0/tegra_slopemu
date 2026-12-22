@@ -10,6 +10,8 @@
 #include "images.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 
@@ -430,7 +432,7 @@ void ImageCache::drop_dirty(Image &image)
 
 void ImageCache::remove(Image *image)
 {
-    write_back(*image);
+    write_back(*image, "removed");
     drop_dirty(*image);
     for (uint64_t p = image->begin >> kPieceShift; p <= (image->end - 1) >> kPieceShift; p++) {
         auto it = pieces_.find(piece_key(image->pdb, p));
@@ -495,7 +497,7 @@ uint64_t ImageCache::acquire(GpuMemory &memory, const ImageDesc &desc, Use use, 
     /* What the renderer has in another shape has to go through memory. */
     for (Image *o : overlaps) {
         if (o != image && o->dirty_count) {
-            write_back(*o);
+            write_back(*o, "overlap", &desc);
             image->epoch = 0;
         }
     }
@@ -531,7 +533,7 @@ bool ImageCache::sync(Image &image, Use use)
     }
     if (image.dirty_count) {
         if (runs == image.runs) {
-            write_back(image); /* all but what is newer in memory */
+            write_back(image, "memory changed"); /* all but what is newer in memory */
         } else {
             drop_dirty(image); /* that memory is something else now */
         }
@@ -548,6 +550,7 @@ bool ImageCache::sync(Image &image, Use use)
 bool ImageCache::load(Image &image)
 {
     const ImageDesc &d = image.desc;
+    log_transfer("load", image.synced ? "changed" : "new", d);
     ImageData data;
     data.bytes.resize(d.size);
     if (!image.memory->read(d.address, data.bytes.data(), d.size)) {
@@ -621,11 +624,45 @@ void ImageCache::mark_dirty(const ImageView &view)
     }
 }
 
-void ImageCache::write_back(Image &image)
+/* T239_GPU_IMAGE_LOG=1: once a second, which images went through memory, and why. */
+void ImageCache::log_transfer(const char *what, const char *why, const ImageDesc &d,
+                              const ImageDesc *other)
+{
+    static const bool on = [] {
+        const char *e = std::getenv("T239_GPU_IMAGE_LOG");
+        return e && *e && *e != '0';
+    }();
+    if (!on) {
+        return;
+    }
+    const auto name = [](const ImageDesc &i) {
+        char s[160];
+        snprintf(s, sizeof(s), "0x%llx+0x%llx %ux%ux%u fmt %u layers %u levels %u bh %u%s",
+                 (unsigned long long)i.address, (unsigned long long)i.size, i.width, i.height,
+                 i.depth, uint32_t(i.format), i.layers, i.levels, i.level[0].block_height,
+                 i.pitch_linear ? " pitch" : "");
+        return std::string(s);
+    };
+    transfers_[std::string(what) + " (" + why + ") " + name(d) +
+               (other ? " for " + name(*other) : "")]++;
+    const int64_t now = std::chrono::steady_clock::now().time_since_epoch() /
+                        std::chrono::milliseconds(1);
+    if (now - transfers_at_ >= 1000) {
+        transfers_at_ = now;
+        for (const auto &[text, count] : transfers_) {
+            core_.log("gpu: image: %ux %s", count, text.c_str());
+        }
+        core_.log("gpu: image: ----");
+        transfers_.clear();
+    }
+}
+
+void ImageCache::write_back(Image &image, const char *why, const ImageDesc *other)
 {
     if (!image.dirty_count) {
         return;
     }
+    log_transfer("write", why, image.desc, other);
     const ImageDesc &d = image.desc;
     const std::vector<uint8_t> dirty = image.dirty;
     drop_dirty(image);
@@ -725,7 +762,7 @@ void ImageCache::flush()
     }
     std::lock_guard lock(mutex_);
     while (!dirty_list_.empty()) {
-        write_back(*dirty_list_.back());
+        write_back(*dirty_list_.back(), "flush");
     }
 }
 
@@ -738,7 +775,7 @@ void ImageCache::flush_visible()
     const std::vector<Image *> dirty = dirty_list_;
     for (Image *image : dirty) {
         if (eager_ || image->desc.pitch_linear) {
-            write_back(*image);
+            write_back(*image, "visible");
         }
     }
 }
@@ -826,7 +863,7 @@ void ImageCache::on_access(GpuMemory &memory, uint64_t va, size_t len, bool is_w
         for (size_t i = 0; i < dirty_list_.size();) {
             Image &image = *dirty_list_[i];
             if (image.pdb == memory.pdb() && va < image.end && va + len > image.begin) {
-                write_back(image); /* takes it off the list */
+                write_back(image, "read"); /* takes it off the list */
                 continue;
             }
             i++;
@@ -834,7 +871,7 @@ void ImageCache::on_access(GpuMemory &memory, uint64_t va, size_t len, bool is_w
         return;
     }
     for_overlaps(memory.pdb(), va, va + len, [&](Image &image) {
-        write_back(image);
+        write_back(image, "written over");
         image.epoch = 0;
         generation_++;
     });
@@ -865,7 +902,7 @@ void ImageCache::write_back_runs(uint64_t pdb, const std::vector<uint64_t> &runs
             }
         }
         if (overlaps) {
-            write_back(*image);
+            write_back(*image, "other address space");
         }
     }
 }

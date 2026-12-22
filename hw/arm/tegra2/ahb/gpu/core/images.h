@@ -13,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -266,7 +267,10 @@ private:
     void remove(Image *image);
     bool sync(Image &image, Use use);
     bool load(Image &image);
-    void write_back(Image &image);
+    /* @why and @other, the image that caused it, are for T239_GPU_IMAGE_LOG. */
+    void write_back(Image &image, const char *why, const ImageDesc *other = nullptr);
+    void log_transfer(const char *what, const char *why, const ImageDesc &d,
+                      const ImageDesc *other = nullptr);
     void write_back_runs(uint64_t pdb, const std::vector<uint64_t> &runs);
     void drop_dirty(Image &image);
     void evict();
@@ -277,6 +281,8 @@ private:
     std::recursive_mutex mutex_;
     std::atomic<uint32_t> dirty_images_{ 0 };
     bool eager_ = false;
+    std::unordered_map<std::string, uint32_t> transfers_; /* since @transfers_at_ */
+    int64_t transfers_at_ = 0;
     std::unordered_map<uint64_t, std::unique_ptr<Image>> images_;
     /* Images by the 1 MiB pieces of address space they touch. */
     std::unordered_map<uint64_t, std::vector<Image *>> pieces_;
