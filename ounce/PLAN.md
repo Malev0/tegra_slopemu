@@ -1194,6 +1194,20 @@ What the firmware checks when a game is opened, in the order met:
   the `avm` service is a different list, normally filled from Nintendo's servers.
 - fsp-srv 80 OpenSaveDataMetaFile: 2002-1002 when the user has no save yet.
 - fsp-srv 83 OpenSaveDataTransferProhibiter: an object without commands.
+- fsp-srv 660 GetProcessEnvironmentSource: 0 for Switch 1 programs, 1 for Switch 2.
+- IDeviceOperator 302 SetApplicationStorageSpeed: accepted and ignored [NOT STOCK].
+- fsp-srv 40 FixSaveDataCertificate, only when the user has a save already: accepted,
+  our saves have no certificate [NOT STOCK].
+- ldr: a Switch 1 program's ACID has a 0x100-byte signature and modulus, a Switch 2
+  one 0x180. ldr widens the former in its buffer. The wrong layout gives 2009-0004.
+- The card device's OperateIn 0x85 with one byte (1), after the process is created. A
+  failure ends the process ("Couldn't start the software"). Accepted [NOT STOCK].
+- fsp-srv 84 ListAccessibleSaveDataOwnerId, asked by am: the save data owners in the
+  program's file access header. am panics when it fails.
+
+The power button (Hardware > "Power button", F7, or QMP `qom-set /machine/pmic
+power-click 100`) puts the console to sleep; a second tap wakes it after about 9 s.
+The lock screen sleeps again by itself after a few seconds without input.
 
 A caller whose fsp-srv session was closed for an unknown command aborts with
 2011-0301 at its next request, so look further up in the log for the command.
