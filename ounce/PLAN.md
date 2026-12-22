@@ -1165,6 +1165,24 @@ Game card commands of Switch 2 (stock ns and FS 23.0.1):
 - fsp-srv 30 and 31 are as on Switch 1. Opening the normal or secure area switches
   the card's mode and changes the handle; an old handle gives 2002-2960 or 2961.
 
+What the firmware checks when a game is opened, in the order met:
+
+- The game's required system version against ncm's record of the installed system
+  update (0400000000000816). Our ncm adds that record itself [NOT STOCK].
+- The launch blacklist, `blacklist.json` in system data 0400000000000828. It names
+  games that need an update on Switch 2. ns reads it only at boot. The fs override
+  `romfs-override/<title id>.romfs` replaces it [NOT STOCK]; Machine > "Launch
+  blacklist..." edits that file, and a cold boot applies it. The version list of
+  the `avm` service is a different list, normally filled from Nintendo's servers.
+- fsp-srv 80 OpenSaveDataMetaFile: 2002-1002 when the user has no save yet.
+- fsp-srv 83 OpenSaveDataTransferProhibiter: an object without commands.
+
+A caller whose fsp-srv session was closed for an unknown command aborts with
+2011-0301 at its next request, so look further up in the log for the command.
+
+Account, device, cache and temporary saves are directories with ids counted up
+from 1, found by the attribute in their extra data.
+
 Snapshots reopen the NAND image by the path saved in them. Save a checkpoint while
 it runs on `nand/nand.img`, and keep a copy to restore from.
 
