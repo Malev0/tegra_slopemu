@@ -126,6 +126,8 @@ enum {
      * equivalent EL1 register when FEAT_NV2 is enabled.
      */
     ARM_CP_NV2_REDIRECT          = 1 << 20,
+    /* Flag: with ARM_CP_IO, reading needs no BQL. */
+    ARM_CP_IO_READ_NOLOCK        = 1 << 21,
 };
 
 /*

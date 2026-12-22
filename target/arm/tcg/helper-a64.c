@@ -776,6 +776,7 @@ void HELPER(exception_return)(CPUARMState *env, uint64_t new_pc)
     uint32_t spsr = env->banked_spsr[spsr_idx];
     int new_el;
     bool return_to_aa64 = (spsr & PSTATE_nRW) == 0;
+    bool hooks;
 
     aarch64_save_sp(env, cur_el);
 
@@ -821,9 +822,12 @@ void HELPER(exception_return)(CPUARMState *env, uint64_t new_pc)
         goto illegal_return;
     }
 
-    bql_lock();
-    arm_call_pre_el_change_hook(env_archcpu(env));
-    bql_unlock();
+    hooks = !arm_el_change_hooks_idle(env_archcpu(env));
+    if (hooks) {
+        bql_lock();
+        arm_call_pre_el_change_hook(env_archcpu(env));
+        bql_unlock();
+    }
 
     if (!return_to_aa64) {
         env->aarch64 = false;
@@ -888,9 +892,11 @@ void HELPER(exception_return)(CPUARMState *env, uint64_t new_pc)
      */
     aarch64_sve_change_el(env, cur_el, new_el, return_to_aa64);
 
-    bql_lock();
-    arm_call_el_change_hook(env_archcpu(env));
-    bql_unlock();
+    if (hooks) {
+        bql_lock();
+        arm_call_el_change_hook(env_archcpu(env));
+        bql_unlock();
+    }
 
     return;
 

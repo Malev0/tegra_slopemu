@@ -1168,6 +1168,8 @@ uint64_t arm_build_mp_affinity(int idx, uint8_t clustersz);
 extern const VMStateDescription vmstate_arm_cpu;
 
 void arm_cpu_do_interrupt(CPUState *cpu);
+bool arm_cpu_do_exception_unlocked(CPUState *cpu);
+bool arm_el_change_hooks_idle(ARMCPU *cpu);
 void arm_trace_cluster_eret(CPUARMState *env);
 void arm_v7m_cpu_do_interrupt(CPUState *cpu);
 

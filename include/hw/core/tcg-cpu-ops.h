@@ -113,6 +113,11 @@ struct TCGCPUOps {
 #else
     /** @do_interrupt: Callback for interrupt handling.  */
     void (*do_interrupt)(CPUState *cpu);
+    /**
+     * @do_exception_unlocked: Optional: handle cpu->exception_index without
+     * the BQL. Returns false to have @do_interrupt do it.
+     */
+    bool (*do_exception_unlocked)(CPUState *cpu);
     /** @cpu_exec_interrupt: Callback for processing interrupts in cpu_exec */
     bool (*cpu_exec_interrupt)(CPUState *cpu, int interrupt_request);
     /**

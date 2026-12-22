@@ -1464,6 +1464,32 @@ void pmu_post_el_change(ARMCPU *cpu, void *ignored)
     pmu_op_finish(&cpu->env);
 }
 
+/*
+ * Whether changes of EL have no effect outside this CPU's own state: the only
+ * hooks are those of the PMU, and that does not count. The hooks and the BQL
+ * they need can be left out then.
+ */
+bool arm_el_change_hooks_idle(ARMCPU *cpu)
+{
+    CPUARMState *env = &cpu->env;
+    ARMELChangeHook *hook;
+
+    if ((env->cp15.c9_pmcr & PMCRE) || (env->cp15.mdcr_el2 & MDCR_HPME)) {
+        return false;
+    }
+    QLIST_FOREACH(hook, &cpu->pre_el_change_hooks, node) {
+        if (hook->hook != pmu_pre_el_change) {
+            return false;
+        }
+    }
+    QLIST_FOREACH(hook, &cpu->el_change_hooks, node) {
+        if (hook->hook != pmu_post_el_change) {
+            return false;
+        }
+    }
+    return true;
+}
+
 void arm_pmu_timer_cb(void *opaque)
 {
     ARMCPU *cpu = opaque;
@@ -3345,7 +3371,7 @@ static const ARMCPRegInfo generic_timer_cp_reginfo[] = {
     },
     { .name = "CNTPCT_EL0", .state = ARM_CP_STATE_AA64,
       .opc0 = 3, .opc1 = 3, .crn = 14, .crm = 0, .opc2 = 1,
-      .access = PL0_R, .type = ARM_CP_NO_RAW | ARM_CP_IO,
+      .access = PL0_R, .type = ARM_CP_NO_RAW | ARM_CP_IO | ARM_CP_IO_READ_NOLOCK,
       .accessfn = gt_pct_access, .readfn = gt_cnt_read,
     },
     { .name = "CNTVCT", .cp = 15, .crm = 14, .opc1 = 1,
@@ -3355,7 +3381,7 @@ static const ARMCPRegInfo generic_timer_cp_reginfo[] = {
     },
     { .name = "CNTVCT_EL0", .state = ARM_CP_STATE_AA64,
       .opc0 = 3, .opc1 = 3, .crn = 14, .crm = 0, .opc2 = 2,
-      .access = PL0_R, .type = ARM_CP_NO_RAW | ARM_CP_IO,
+      .access = PL0_R, .type = ARM_CP_NO_RAW | ARM_CP_IO | ARM_CP_IO_READ_NOLOCK,
       .accessfn = gt_vct_access, .readfn = gt_virt_cnt_read,
     },
     /* Comparison value, indicating when the timer goes off */
@@ -3518,7 +3544,7 @@ static const ARMCPRegInfo generic_timer_cp_reginfo[] = {
     },
     { .name = "CNTVCT_EL0", .state = ARM_CP_STATE_AA64,
       .opc0 = 3, .opc1 = 3, .crn = 14, .crm = 0, .opc2 = 2,
-      .access = PL0_R, .type = ARM_CP_NO_RAW | ARM_CP_IO,
+      .access = PL0_R, .type = ARM_CP_NO_RAW | ARM_CP_IO | ARM_CP_IO_READ_NOLOCK,
       .readfn = gt_virt_cnt_read,
     },
 };
@@ -12001,6 +12027,35 @@ void arm_cpu_do_interrupt(CPUState *cs)
     if (!kvm_enabled()) {
         cs->interrupt_request |= CPU_INTERRUPT_EXITTB;
     }
+}
+
+/*
+ * arm_cpu_do_interrupt() for system calls and faults that only change the
+ * CPU's own state, without the BQL. False if it is not one of these.
+ *
+ * CPU_INTERRUPT_EXITTB is not needed: these are taken outside of any TB, and
+ * the execution loop starts over without a last one to chain from.
+ */
+bool arm_cpu_do_exception_unlocked(CPUState *cs)
+{
+    ARMCPU *cpu = ARM_CPU(cs);
+
+    switch (cs->exception_index) {
+    case EXCP_SWI:
+    case EXCP_UDEF:
+    case EXCP_DATA_ABORT:
+    case EXCP_PREFETCH_ABORT:
+        break;
+    default:
+        return false;
+    }
+    if (arm_feature(&cpu->env, ARM_FEATURE_M) || qemu_loglevel_mask(CPU_LOG_INT) ||
+        !arm_el_is_aa64(&cpu->env, cpu->env.exception.target_el) ||
+        !arm_el_change_hooks_idle(cpu)) {
+        return false;
+    }
+    arm_cpu_do_interrupt_aarch64(cs);
+    return true;
 }
 #endif /* !CONFIG_USER_ONLY */
 
