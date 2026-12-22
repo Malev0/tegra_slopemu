@@ -25,6 +25,7 @@
 namespace tegra_gpu {
 
 class Core;
+class DiskCache;
 class GpuMemory;
 
 /* Host stages: vertex, tessellation control/evaluation, geometry, fragment. */
@@ -92,6 +93,9 @@ public:
         compute_cache_.clear();
     }
 
+    /* Keep translations in @disk, which outlives this; nullptr for memory only. */
+    void set_disk_cache(DiskCache *disk) { disk_ = disk; }
+
     /* Write the GLSL of new pipelines to files in @dir; empty disables. */
     void set_dump_dir(const std::string &dir) { dump_dir_ = dir; }
     const std::string &dump_dir() const { return dump_dir_; }
@@ -147,6 +151,11 @@ private:
     bool translate(const Entry &entry, Variant &variant, GpuMemory &memory,
                    const EngineRegs &regs, const ConstBufferBindings &cbufs, Topology topology,
                    uint64_t key);
+    /* Fill @variant from the disk cache, if it has one that still applies. */
+    bool load(Variant &variant, const std::vector<uint8_t> &disk_key, GpuMemory &memory,
+              const EngineRegs &regs, const ConstBufferBindings &cbufs);
+    /* nullptr while shaders are dumped, so that the dump is complete. */
+    DiskCache *disk() { return effective_dump_dir().empty() ? disk_ : nullptr; }
     bool still_valid(const Dependencies &deps, GpuMemory &memory, const EngineRegs &regs,
                      const ConstBufferBindings &cbufs);
     void dump(uint64_t key, const GraphicsPipeline &pipeline) const;
@@ -155,6 +164,7 @@ private:
     const std::string &effective_dump_dir();
 
     Core &core_;
+    DiskCache *disk_ = nullptr;
     std::string dump_dir_;
     std::unordered_map<ProgramKey, Program, ProgramKeyHash> programs_;
     std::vector<uint64_t> scratch_code_, scratch_pages_;

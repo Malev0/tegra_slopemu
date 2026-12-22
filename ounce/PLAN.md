@@ -1180,7 +1180,14 @@ it runs on `nand/nand.img`, and keep a copy to restore from.
    render targets as textures instead of writing them back and uploading them;
    find shaders by address instead of hashing the code on every draw; skip
    unchanged GL state and per-draw debug checks; pass constant buffer data in
-   runs; written storage buffers without a stall; a shader cache on disk.
+   runs; written storage buffers without a stall.
+   A shader cache on disk exists (branch `shader-cache`, not yet boot-tested):
+   translations and GL program binaries in `g_get_user_cache_dir()`
+   `/switch2slopemu/shaders`; `T239_GPU_SHADER_CACHE=<dir>` or `=0`. `T239_PERF`
+   counts `shader-hit`/`shader-miss`/`program-binary`/`program-link`/
+   `program-reject`. Test: `tools/test_shader_cache.cpp`. A new container member
+   of `Shader::Info` must be added to `gpu/core/shader_store.cc` (a static
+   assert on its size says so).
 3. Boot-test the Ozone `stock-fidelity` branch and merge it with `titles`. Then
    replace guesses with the console dump's values: GetConfig failures
    (2026-0002), GetFsVariant 2, BIS partition sizes, FS stack usage and the clkrst

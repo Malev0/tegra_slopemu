@@ -29,7 +29,10 @@
 #endif
 #include <epoxy/gl.h>
 
+#include "../../../../include/t239_perf.h"
 #include "../core.h"
+#include "../disk_cache.h"
+#include "../shader_store.h"
 #include "detiler.h"
 
 namespace tegra_gpu::gl {
@@ -506,6 +509,24 @@ public:
         glDeleteVertexArrays(1, &vao_);
     }
 
+    std::string driver_identity() override
+    {
+        GLint formats = 0;
+        glGetIntegerv(GL_NUM_PROGRAM_BINARY_FORMATS, &formats);
+        if (formats <= 0) {
+            return {};
+        }
+        std::string id;
+        for (const GLenum name : { GL_VENDOR, GL_RENDERER, GL_VERSION }) {
+            const char *value = reinterpret_cast<const char *>(glGetString(name));
+            id += value ? value : "?";
+            id += '\n';
+        }
+        return id;
+    }
+
+    void set_disk_cache(DiskCache *disk) override { disk_ = disk; }
+
     bool draw(DrawInput &in) override
     {
         /* Release the pins has_texture() took for this draw, whatever happens. */
@@ -893,7 +914,13 @@ private:
         if (it != programs_.end()) {
             return it->second;
         }
-        GLuint program = glCreateProgram();
+        const uint64_t check = disk_ ? disk_hash(pipeline.glsl.data(), pipeline.glsl.size()) : 0;
+        if (const GLuint cached = load_program(pipeline.id, check)) {
+            programs_[pipeline.id] = cached;
+            return cached;
+        }
+        const int64_t begin = t239_perf_begin();
+        GLuint program = create_program();
         const GLuint shader = glCreateShader(GL_COMPUTE_SHADER);
         const char *src = pipeline.glsl.c_str();
         glShaderSource(shader, 1, &src, nullptr);
@@ -916,6 +943,9 @@ private:
         if (!ok) {
             glDeleteProgram(program);
             program = 0;
+        } else {
+            t239_perf_end(T239_PERF_PROGRAM_LINK, begin);
+            store_program(pipeline.id, check, program);
         }
         programs_[pipeline.id] = program;
         return program;
@@ -931,15 +961,28 @@ private:
             GL_VERTEX_SHADER, GL_TESS_CONTROL_SHADER, GL_TESS_EVALUATION_SHADER,
             GL_GEOMETRY_SHADER, GL_FRAGMENT_SHADER,
         };
-        GLuint program = glCreateProgram();
+        uint64_t check = 0;
+        if (disk_) {
+            for (uint32_t s = 0; s < kNumHostStages; s++) {
+                check = disk_hash(pipeline.glsl[s].data(), pipeline.glsl[s].size(), check + s);
+            }
+        }
+        for (uint32_t s = 0; s < kNumHostStages; s++) {
+            if (pipeline.present[s] && pipeline.info[s].uses_render_area) {
+                core_.log_once("gpu: gl: unimplemented: render area uniform");
+            }
+        }
+        if (const GLuint cached = load_program(pipeline.id, check)) {
+            programs_[pipeline.id] = cached;
+            return cached;
+        }
+        const int64_t begin = t239_perf_begin();
+        GLuint program = create_program();
         GLuint shaders[kNumHostStages] = {};
         bool ok = true;
         for (uint32_t s = 0; s < kNumHostStages && ok; s++) {
             if (!pipeline.present[s]) {
                 continue;
-            }
-            if (pipeline.info[s].uses_render_area) {
-                core_.log_once("gpu: gl: unimplemented: render area uniform");
             }
             shaders[s] = glCreateShader(kStages[s]);
             const char *src = pipeline.glsl[s].c_str();
@@ -970,9 +1013,80 @@ private:
         if (!ok) {
             glDeleteProgram(program);
             program = 0;
+        } else {
+            t239_perf_end(T239_PERF_PROGRAM_LINK, begin);
+            store_program(pipeline.id, check, program);
         }
         programs_[pipeline.id] = program;
         return program;
+    }
+
+    /* A program whose binary can be read back, for the disk cache. */
+    GLuint create_program()
+    {
+        const GLuint program = glCreateProgram();
+        if (disk_) {
+            glProgramParameteri(program, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE);
+        }
+        return program;
+    }
+
+    /* The cached program of pipeline @id, or 0 if there is none the driver takes. */
+    GLuint load_program(uint64_t id, uint64_t check)
+    {
+        if (!disk_) {
+            return 0;
+        }
+        const int64_t begin = t239_perf_begin();
+        GLuint program = 0;
+        disk_->find(kRecordProgram, id, [&](const std::vector<uint8_t> &record) {
+            uint32_t format = 0;
+            std::vector<uint8_t> binary;
+            if (!load_program_record(record, id, check, format, binary)) {
+                return false;
+            }
+            /* An error left by earlier work is not this binary's: report it first. */
+            if (errors_unchecked_) {
+                log_errors("in a submission");
+            }
+            program = glCreateProgram();
+            glProgramBinary(program, format, binary.data(), GLsizei(binary.size()));
+            GLint status = 0;
+            glGetProgramiv(program, GL_LINK_STATUS, &status);
+            const bool ok = glGetError() == GL_NO_ERROR && status;
+            if (!ok) {
+                core_.log_once("gpu: gl: the driver refused a cached program, compiling again");
+                t239_perf_end(T239_PERF_PROGRAM_REJECT, t239_perf_begin());
+                glDeleteProgram(program);
+                program = 0;
+            }
+            return true; /* older records of this program are no better */
+        });
+        if (program) {
+            t239_perf_end(T239_PERF_PROGRAM_BINARY, begin);
+        }
+        return program;
+    }
+
+    void store_program(uint64_t id, uint64_t check, GLuint program)
+    {
+        if (!disk_) {
+            return;
+        }
+        GLint length = 0;
+        glGetProgramiv(program, GL_PROGRAM_BINARY_LENGTH, &length);
+        if (length <= 0) {
+            return;
+        }
+        std::vector<uint8_t> binary(length);
+        GLenum format = 0;
+        GLsizei written = 0;
+        glGetProgramBinary(program, length, &written, &format, binary.data());
+        if (written <= 0) {
+            return;
+        }
+        binary.resize(written);
+        disk_->store(kRecordProgram, id, save_program_record(id, check, format, binary));
     }
 
     void log_info(uint64_t id, const char *what, GLuint object, bool is_program)
@@ -1432,6 +1546,7 @@ private:
     };
 
     Core &core_;
+    DiskCache *disk_ = nullptr;
     Detiler detiler_;
     /* For start_copy(), in system memory. */
     GLuint copy_ = 0;

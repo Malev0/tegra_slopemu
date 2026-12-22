@@ -18,8 +18,12 @@
 #include <fstream>
 
 #include "common/logging/log.h"
+#include "../../../include/t239_perf.h"
 #include "core.h"
+#include "disk_cache.h"
 #include "memory.h"
+#include "shader_store.h"
+#include "snapshot.h"
 #include "shader_recompiler/backend/glsl/emit_glsl.h"
 #include "shader_recompiler/backend/msl/emit_msl.h"
 #include "shader_recompiler/environment.h"
@@ -240,10 +244,10 @@ public:
                 uint32_t program, const std::vector<uint64_t> &code, uint64_t base,
                 uint32_t start, bool sm80,
                 std::vector<TextureQuery> &textures,
-                std::vector<std::pair<uint64_t, uint32_t>> &cbuf_values)
+                std::vector<std::pair<uint64_t, uint32_t>> &cbuf_values, bool &outside)
         : memory_(memory), regs_(regs), cbufs_(cbufs), code_(code),
           program_base_(base), textures_(textures),
-          cbuf_values_(cbuf_values)
+          cbuf_values_(cbuf_values), outside_(outside)
     {
         static constexpr Shader::Stage kStages[kNumPrograms] = {
             Shader::Stage::VertexA,           Shader::Stage::VertexB,
@@ -278,6 +282,7 @@ public:
         if (address >= first && index < code_.size()) {
             return code_[index];
         }
+        outside_ = true;
         uint64_t inst = 0;
         memory_.read(program_base_ + address, &inst, sizeof(inst));
         return inst;
@@ -349,6 +354,7 @@ private:
     TextureQuery query_ = {}; /* where the last handle came from */
     std::vector<TextureQuery> &textures_;
     std::vector<std::pair<uint64_t, uint32_t>> &cbuf_values_;
+    bool &outside_; /* set if code_ did not hold an instruction asked for */
 };
 
 /* An SM 8.x compute program: no header, constant buffers from the QMD. */
@@ -358,11 +364,11 @@ public:
                        const std::vector<uint64_t> &code, uint64_t base,
                        std::array<uint32_t, 3> workgroup, uint32_t shared_memory_size,
                        uint32_t local_memory_size,
-                       std::vector<std::pair<uint64_t, uint32_t>> &cbuf_values)
+                       std::vector<std::pair<uint64_t, uint32_t>> &cbuf_values, bool &outside)
         : memory_(memory), cbufs_(cbufs), code_(code), program_base_(base),
           workgroup_(workgroup), shared_memory_size_(shared_memory_size),
           local_memory_size_(local_memory_size ? local_memory_size : kSm80DefaultLocalMemory),
-          cbuf_values_(cbuf_values)
+          cbuf_values_(cbuf_values), outside_(outside)
     {
         stage = Shader::Stage::Compute;
         is_sm80 = true;
@@ -376,6 +382,7 @@ public:
         if (index < code_.size()) {
             return code_[index];
         }
+        outside_ = true;
         uint64_t inst = 0;
         memory_.read(program_base_ + address, &inst, sizeof(inst));
         return inst;
@@ -423,6 +430,7 @@ private:
     uint32_t shared_memory_size_;
     uint32_t local_memory_size_;
     std::vector<std::pair<uint64_t, uint32_t>> &cbuf_values_;
+    bool &outside_;
 };
 
 Shader::AttributeType attribute_type(uint32_t format)
@@ -474,6 +482,83 @@ Shader::RuntimeInfo runtime_info(const Shader::IR::Program &program,
     }
     info.input_topology = input_topology(topology);
     return info;
+}
+
+/* Count an event that began at @begin, for T239_PERF. */
+void perf(T239PerfSlot slot, int64_t begin = t239_perf_begin())
+{
+    t239_perf_end(slot, begin);
+}
+
+/*
+ * The disk cache's keys: everything a translation reads that is known before
+ * it starts. What it asks for on the way (constant buffer values, texture
+ * queries) is stored with the result and checked again.
+ */
+void key_code(SnapWriter &w, const std::vector<uint64_t> &code)
+{
+    w.u64(code.size());
+    w.bytes(code.data(), code.size() * sizeof(uint64_t));
+}
+
+std::vector<uint8_t> graphics_disk_key(
+    const std::array<std::shared_ptr<const std::vector<uint64_t>>, kNumPrograms> &code,
+    const EngineRegs &regs, Topology topology)
+{
+    SnapWriter w;
+    for (uint32_t i = 0; i < kNumPrograms; i++) {
+        w.boolean(bool(code[i]));
+        if (!code[i]) {
+            continue;
+        }
+        uint64_t base;
+        uint32_t start;
+        program_location(regs, i, base, start);
+        const bool sm80 = program_is_sm80(regs, i);
+        w.boolean(sm80);
+        /* SM 8.x addresses count from the program, older ones from the program region. */
+        w.u32(sm80 ? 0 : start);
+        key_code(w, *code[i]); /* including the header */
+    }
+    for (uint32_t i = 0; i < 32; i++) {
+        w.u32(uint32_t(attribute_type(regs[kVertexAttribFormat0 + i])));
+    }
+    w.u32(code[kProgramGeometry] ? uint32_t(input_topology(topology)) : 0);
+    w.u32(regs[kViewportScaleOffsetEnabled]);
+    w.u32(regs[kBindlessTextureSlot]);
+    for (uint32_t i = 0; i < 8; i++) {
+        w.u32(regs[kPostVtgSkipMask + i]);
+    }
+    return w.take();
+}
+
+std::vector<uint8_t> compute_disk_key(const std::vector<uint64_t> &code,
+                                      std::array<uint32_t, 3> workgroup,
+                                      uint32_t shared_memory_size, uint32_t local_memory_size)
+{
+    SnapWriter w;
+    key_code(w, code);
+    w.u32s(workgroup);
+    w.u32(shared_memory_size);
+    w.u32(local_memory_size);
+    return w.take();
+}
+
+bool compute_values_valid(const std::vector<std::pair<uint64_t, uint32_t>> &values,
+                          GpuMemory &memory, const ComputeConstBuffers &cbufs)
+{
+    for (const auto &[k, value] : values) {
+        uint32_t now = 0;
+        const uint32_t index = uint32_t(k >> 32);
+        const uint32_t offset = uint32_t(k);
+        if (index < cbufs.size() && offset < cbufs[index].size) {
+            memory.read32(cbufs[index].address + offset, now);
+        }
+        if (now != value) {
+            return false;
+        }
+    }
+    return true;
 }
 
 /* What the host OpenGL 4.6 core profile offers, as in yuzu's GL backend. */
@@ -694,20 +779,7 @@ const ComputePipeline *ShaderCache::get_compute(GpuMemory &memory, uint64_t prog
     ComputeEntry &entry = compute_cache_[key];
     if (entry.translated && (entry.code == code || *entry.code == *code)) {
         entry.code = code;
-        bool valid = true;
-        for (const auto &[k, value] : entry.cbuf_values) {
-            uint32_t now = 0;
-            const uint32_t index = uint32_t(k >> 32);
-            const uint32_t offset = uint32_t(k);
-            if (index < cbufs.size() && offset < cbufs[index].size) {
-                memory.read32(cbufs[index].address + offset, now);
-            }
-            if (now != value) {
-                valid = false;
-                break;
-            }
-        }
-        if (valid) {
+        if (compute_values_valid(entry.cbuf_values, memory, cbufs)) {
             return entry.pipeline.get();
         }
     }
@@ -720,10 +792,34 @@ const ComputePipeline *ShaderCache::get_compute(GpuMemory &memory, uint64_t prog
     }
     dump_code(key, 6, *entry.code);
 
+    const int64_t begin = t239_perf_begin();
+    std::vector<uint8_t> disk_key;
+    if (disk()) {
+        disk_key = compute_disk_key(*entry.code, workgroup, shared_memory_size,
+                                    local_memory_size);
+        const uint64_t hash = disk_hash(disk_key.data(), disk_key.size());
+        disk()->find(kRecordCompute, hash, [&](const std::vector<uint8_t> &record) {
+            auto kept = std::make_shared<ComputePipeline>();
+            CbufValues values;
+            if (!load_compute_record(record, disk_key, values, *kept) ||
+                !compute_values_valid(values, memory, cbufs)) {
+                return false;
+            }
+            entry.cbuf_values = std::move(values);
+            entry.pipeline = std::move(kept);
+            return true;
+        });
+        if (entry.pipeline) {
+            perf(T239_PERF_SHADER_HIT, begin);
+            return entry.pipeline.get();
+        }
+    }
+
     auto pipeline = std::make_shared<ComputePipeline>();
+    bool outside = false;
     try {
         ComputeEnvironment env(memory, cbufs, *entry.code, program, workgroup, shared_memory_size,
-                               local_memory_size, entry.cbuf_values);
+                               local_memory_size, entry.cbuf_values, outside);
         Shader::Maxwell::Flow::CFG cfg(env, flow_pool_, 8u);
         Shader::IR::Program ir = Shader::Maxwell::TranslateProgram(
             inst_pool_, block_pool_, env, cfg, host_info(false));
@@ -750,6 +846,12 @@ const ComputePipeline *ShaderCache::get_compute(GpuMemory &memory, uint64_t prog
         snprintf(name, sizeof(name), "/%016" PRIx64 ".comp", key);
         std::ofstream(dump_dir_ + name) << pipeline->glsl;
     }
+    perf(T239_PERF_SHADER_MISS, begin);
+    /* A key that does not hold all the code cannot be trusted another time. */
+    if (disk() && !outside) {
+        disk()->store(kRecordCompute, disk_hash(disk_key.data(), disk_key.size()),
+                      save_compute_record(disk_key, entry.cbuf_values, *pipeline));
+    }
     entry.pipeline = std::move(pipeline);
     return entry.pipeline.get();
 }
@@ -773,6 +875,23 @@ bool ShaderCache::still_valid(const Dependencies &deps, GpuMemory &memory,
     return true;
 }
 
+bool ShaderCache::load(Variant &variant, const std::vector<uint8_t> &disk_key, GpuMemory &memory,
+                       const EngineRegs &regs, const ConstBufferBindings &cbufs)
+{
+    const uint64_t hash = disk_hash(disk_key.data(), disk_key.size());
+    return disk()->find(kRecordGraphics, hash, [&](const std::vector<uint8_t> &record) {
+        auto pipeline = std::make_shared<GraphicsPipeline>();
+        Dependencies deps;
+        if (!load_graphics_record(record, disk_key, deps.textures, deps.cbuf_values, *pipeline) ||
+            !still_valid(deps, memory, regs, cbufs)) {
+            return false;
+        }
+        variant.deps = std::move(deps);
+        variant.pipeline = std::move(pipeline);
+        return true;
+    });
+}
+
 bool ShaderCache::translate(const Entry &entry, Variant &variant, GpuMemory &memory,
                             const EngineRegs &regs, const ConstBufferBindings &cbufs,
                             Topology topology, uint64_t key)
@@ -784,6 +903,17 @@ bool ShaderCache::translate(const Entry &entry, Variant &variant, GpuMemory &mem
         core_.log_once("gpu: shader: unimplemented: VertexA programs");
         return false;
     }
+
+    const int64_t begin = t239_perf_begin();
+    std::vector<uint8_t> disk_key;
+    if (disk()) {
+        disk_key = graphics_disk_key(entry.code, regs, topology);
+        if (load(variant, disk_key, memory, regs, cbufs)) {
+            perf(T239_PERF_SHADER_HIT, begin);
+            return true;
+        }
+    }
+    bool outside = false;
 
     auto pipeline = std::make_shared<GraphicsPipeline>();
     try {
@@ -800,7 +930,7 @@ bool ShaderCache::translate(const Entry &entry, Variant &variant, GpuMemory &mem
                 dump_code(key, i, *entry.code[i]);
             }
             Environment env(memory, regs, cbufs, i, *entry.code[i], base, start, sm80,
-                            variant.deps.textures, variant.deps.cbuf_values);
+                            variant.deps.textures, variant.deps.cbuf_values, outside);
             /* SM 8.x instruction 0 is at Location 8 (see frontend/sm80/instruction.h). */
             Shader::Maxwell::Flow::CFG cfg(env, flow_pool_,
                                            sm80 ? 8u
@@ -854,6 +984,12 @@ bool ShaderCache::translate(const Entry &entry, Variant &variant, GpuMemory &mem
     core_.log_once("gpu: shader: translated pipeline %016" PRIx64, key);
     if (!effective_dump_dir().empty()) {
         dump(key, *pipeline);
+    }
+    perf(T239_PERF_SHADER_MISS, begin);
+    if (disk() && !outside) {
+        disk()->store(kRecordGraphics, disk_hash(disk_key.data(), disk_key.size()),
+                      save_graphics_record(disk_key, variant.deps.textures,
+                                           variant.deps.cbuf_values, *pipeline));
     }
     variant.pipeline = std::move(pipeline);
     return true;

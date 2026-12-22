@@ -11,7 +11,8 @@
 
 static const char *const slot_names[T239_PERF_SLOTS] = {
     "submit", "readback", "gl", "dispatch", "vic", "fetch", "compose", "present",
-    "changed", "show", "vblank",
+    "changed", "show", "vblank", "shader-hit", "shader-miss", "program-binary",
+    "program-link", "program-reject",
 };
 
 static int64_t slot_ns[T239_PERF_SLOTS];

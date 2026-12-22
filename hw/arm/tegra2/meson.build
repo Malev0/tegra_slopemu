@@ -332,6 +332,7 @@ tegra2_gpu_core_files = files(
   'ahb/gpu/core/channel.cc',
   'ahb/gpu/core/compute.cc',
   'ahb/gpu/core/core.cc',
+  'ahb/gpu/core/disk_cache.cc',
   'ahb/gpu/core/dma.cc',
   'ahb/gpu/core/engine.cc',
   'ahb/gpu/core/i2m.cc',
@@ -339,6 +340,7 @@ tegra2_gpu_core_files = files(
   'ahb/gpu/core/mme.cc',
   'ahb/gpu/core/mme_tu104.cc',
   'ahb/gpu/core/shader.cc',
+  'ahb/gpu/core/shader_store.cc',
   'ahb/gpu/core/surface.cc',
   'ahb/gpu/core/targets.cc',
   'ahb/gpu/core/texture.cc',
@@ -366,8 +368,14 @@ if metal.found()
   tegra2_gpu_core_args += ['-DTEGRA_GPU_HAVE_METAL']
   tegra2_gpu_core_deps += [metal]
 endif
+# Identifies the sources behind the shader cache's contents, to drop it when they change.
+tegra2_shader_build_id = custom_target('shader_build_id.h',
+  output: 'shader_build_id.h',
+  input: 'ahb/gpu/core/build_id.py',
+  depfile: 'shader_build_id.d',
+  command: [python, '@INPUT@', '@OUTPUT@', '@DEPFILE@', meson.current_source_dir() / 'ahb/gpu'])
 tegra2_gpu_core = static_library('tegra2_gpu_core',
-  tegra2_gpu_core_files,
+  tegra2_gpu_core_files, tegra2_shader_build_id,
   include_directories: include_directories('ahb/gpu/third_party/yuzu/src'),
   link_with: tegra2_shader_recompiler,
   cpp_args: tegra2_gpu_core_args,

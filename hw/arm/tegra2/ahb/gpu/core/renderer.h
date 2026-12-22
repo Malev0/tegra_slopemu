@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "draw.h"
@@ -21,6 +22,8 @@
 #include "texture.h"
 
 namespace tegra_gpu {
+
+class DiskCache;
 
 constexpr uint32_t kNumRenderTargets = 8;
 constexpr uint32_t kNumVertexStreams = 32;
@@ -159,6 +162,9 @@ public:
     virtual bool draw(DrawInput &input) = 0;
     /* Run a compute grid; false if it did not run. */
     virtual bool dispatch(ComputeInput &) { return false; }
+    /* The host GPU and driver, if its programs can be kept in a disk cache, else empty. */
+    virtual std::string driver_identity() { return {}; }
+    virtual void set_disk_cache(DiskCache *) {}
 
     /* Whether it can render to the render target @format. */
     virtual bool supports_target(uint32_t format) const = 0;

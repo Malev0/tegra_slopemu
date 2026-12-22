@@ -6,6 +6,7 @@
  */
 
 #include "core.h"
+#include "shader_store.h"
 
 #ifdef TEGRA_GPU_HAVE_GL
 #include "gl/renderer.h"
@@ -19,6 +20,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <mutex>
 #include <vector>
 
@@ -172,6 +174,7 @@ bool Core::init_gl(const std::string &drm_device)
     log("gpu: renderer %s", gl_->description().c_str());
     gl_sync([this] { renderer_ = gl::make_renderer(*this); });
     uses_msl_ = false;
+    open_shader_cache();
     return true;
 #else
     (void)drm_device;
@@ -180,6 +183,43 @@ bool Core::init_gl(const std::string &drm_device)
 #endif
     return false;
 #endif
+}
+
+/* The disk cache of translations and host programs; T239_GPU_SHADER_CACHE=0 turns it off. */
+void Core::open_shader_cache()
+{
+    constexpr uint64_t kMaxBytes = 1ull << 30;
+    const char *env = std::getenv("T239_GPU_SHADER_CACHE");
+    if (env && std::string(env) == "0") {
+        return;
+    }
+    std::filesystem::path dir;
+    if (env && *env) {
+        dir = env;
+    } else {
+        /* From glib, which gives UTF-8. */
+        dir = std::filesystem::path(
+            std::u8string(shader_cache_dir_.begin(), shader_cache_dir_.end()));
+    }
+    std::string driver;
+    gl_sync([&] { driver = renderer_->driver_identity(); });
+    if (dir.empty() || driver.empty()) {
+        return;
+    }
+    std::string error;
+    disk_cache_ = DiskCache::open(dir, shader_cache_identity(driver), kMaxBytes, error);
+    if (!disk_cache_) {
+        log("gpu: no shader cache: %s", error.c_str());
+        return;
+    }
+    const std::u8string path = disk_cache_->path().u8string();
+    const auto count = [&](uint32_t type) { return unsigned(disk_cache_->entries(type)); };
+    log("gpu: shader cache: %u graphics and %u compute translations, %u programs "
+        "(%u damaged) in %s",
+        count(kRecordGraphics), count(kRecordCompute), count(kRecordProgram),
+        unsigned(disk_cache_->damaged()), reinterpret_cast<const char *>(path.c_str()));
+    shaders_.set_disk_cache(disk_cache_.get());
+    gl_sync([this] { renderer_->set_disk_cache(disk_cache_.get()); });
 }
 
 Core::~Core()
@@ -508,6 +548,11 @@ const uint8_t *tegra_gpu_read_surface(const void *host, uint32_t row_bytes, uint
         }
     }
     return nullptr;
+}
+
+void tegra_gpu_core_set_shader_cache_dir(TegraGpuCore *core, const char *dir)
+{
+    core->core.set_shader_cache_dir(dir ? dir : "");
 }
 
 void tegra_gpu_core_set_shader_dump_dir(TegraGpuCore *core, const char *dir)
