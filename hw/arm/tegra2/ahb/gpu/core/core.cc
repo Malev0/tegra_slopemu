@@ -47,12 +47,14 @@ void Core::submit(const TegraGpuChannelDesc &desc, uint32_t get, uint32_t put)
         if (channel) {
             targets_.forget(channel->memory());
             images_.forget(channel->memory());
+            buffers_.forget(channel->memory().pdb());
         }
         channel = std::make_unique<Channel>(*this, desc.id, desc.pdb, desc.big_page_64k,
                                            desc.arch);
         channel->memory().set_observer(observer());
     }
     images_.next_epoch();
+    buffers_.next_epoch();
     channel->submit(desc.gpfifo_base, desc.gpfifo_entries, get, put);
     flush_visible();
     print_stats();
@@ -143,6 +145,7 @@ bool Core::load(SnapReader &r)
     finish_gl(); /* queued draws use the shaders cleared below */
     targets_.reset();
     images_.reset();
+    buffers_.reset();
     channels_ = std::move(loaded);
     for (auto &[id, channel] : channels_) {
         channel->memory().set_observer(observer());
@@ -177,6 +180,12 @@ bool Core::init_gl(const std::string &drm_device)
     log("gpu: renderer %s", gl_->description().c_str());
     gl_sync([this] { renderer_ = gl::make_renderer(*this); });
     uses_images_ = renderer_->supports_images();
+    {
+        const char *env = std::getenv("T239_GPU_BUFFER_CACHE"); /* 0 turns it off */
+        bool supported = false;
+        gl_sync([&] { supported = uses_images_ && renderer_->supports_buffers(); });
+        buffers_.enable(supported && !(env && std::string(env) == "0"));
+    }
     uses_msl_ = false;
     open_shader_cache();
     return true;
@@ -513,6 +522,44 @@ void Core::clear_image(const ImageClear &clear)
 void Core::copy_image(const ImageCopy &copy)
 {
     on_renderer([this, copy] { renderer_->copy_image(copy); });
+}
+
+void Core::create_buffer(uint64_t id, uint64_t size)
+{
+    on_renderer([this, id, size] { renderer_->create_buffer(id, size); });
+}
+
+void Core::commit_buffer(uint64_t id, uint64_t offset, uint64_t size)
+{
+    on_renderer([this, id, offset, size] { renderer_->commit_buffer(id, offset, size); });
+}
+
+void Core::upload_buffer(uint64_t id, uint64_t offset, std::vector<uint8_t> &&data)
+{
+    const size_t bytes = data.size();
+    stats_.bytes_uploaded += bytes;
+    auto owned = std::make_shared<std::vector<uint8_t>>(std::move(data));
+    on_renderer([this, id, offset, owned] { renderer_->upload_buffer(id, offset, *owned); },
+                bytes);
+}
+
+bool Core::read_buffers(std::vector<BufferRead> &reads)
+{
+    bool ok = false;
+#ifdef TEGRA_GPU_HAVE_GL
+    if (gl_) {
+        gl_sync([&] { ok = renderer_->read_buffers(reads); });
+    }
+#endif
+    for (const BufferRead &r : reads) {
+        stats_.bytes_read_back += r.data.size();
+    }
+    return ok;
+}
+
+void Core::drop_buffer(uint64_t id)
+{
+    on_renderer([this, id] { renderer_->drop_buffer(id); });
 }
 
 bool Core::start_image_copy(uint64_t id)

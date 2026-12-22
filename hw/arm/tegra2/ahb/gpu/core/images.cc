@@ -693,6 +693,7 @@ bool ImageCache::sync(Image &image, Use use)
     }
     uint64_t seq;
     std::vector<uint64_t> runs;
+    core_.buffers().on_access(image.pdb, image.begin, image.desc.size, false);
     if (!image.memory->write_seq(image.begin, image.desc.size, seq, &runs)) {
         return false;
     }
@@ -853,6 +854,7 @@ void ImageCache::write_back(Image &image, const char *why, const ImageDesc *othe
         return;
     }
     log_transfer("write", why, image.desc, other);
+    core_.buffers().on_access(image.pdb, image.begin, image.desc.size, true);
     const ImageDesc &d = image.desc;
     const std::vector<uint8_t> dirty = image.dirty;
     drop_dirty(image);

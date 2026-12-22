@@ -15,6 +15,7 @@
 #include <string>
 #include <vector>
 
+#include "buffers.h"
 #include "draw.h"
 #include "engine.h"
 #include "images.h"
@@ -79,6 +80,13 @@ struct DepthClear {
     uint32_t x0 = 0, y0 = 0, x1 = 0, y1 = 0;
 };
 
+/* A piece of a buffer to read back. */
+struct BufferRead {
+    uint64_t id = 0;
+    uint64_t offset = 0;
+    std::vector<uint8_t> data; /* as long as the piece */
+};
+
 struct VertexStreamData {
     bool enabled = false;
     uint32_t stride = 0;
@@ -86,6 +94,7 @@ struct VertexStreamData {
     /* @data holds the stream's bytes from @base on; those before it are not read by the draw. */
     uint64_t base = 0;
     std::vector<uint8_t> data;
+    BufferRef ref; /* the stream from its start, instead of the two above */
 };
 
 /* A texture and its sampler, bound to one texture unit. */
@@ -116,7 +125,23 @@ struct StorageBufferData {
     uint64_t address = 0;
     bool written = false;
     std::vector<uint8_t> data; /* written back if @written */
+    BufferRef ref;             /* instead of @data; the buffer cache writes it back */
+    uint64_t size = 0;         /* of @ref */
+    uint32_t lead = 0;         /* bytes of it that are before the buffer */
 };
+
+/* Those of @buffers that a program writes and the buffer cache has. */
+inline std::vector<StorageBufferData> kept_buffers_written(
+    const std::vector<StorageBufferData> &buffers)
+{
+    std::vector<StorageBufferData> out;
+    for (const StorageBufferData &b : buffers) {
+        if (b.written && b.ref) {
+            out.push_back(b);
+        }
+    }
+    return out;
+}
 
 /* Everything a draw reads from guest memory, gathered by the caller. */
 struct DrawInput {
@@ -127,6 +152,7 @@ struct DrawInput {
     DrawCall call;
     /* Indices from the first one drawn, in call.index_format. */
     std::vector<uint8_t> indices;
+    BufferRef index_ref; /* instead of @indices */
     std::array<VertexStreamData, kNumVertexStreams> streams;
     /* The uniform block size of each (see uniform_block_bytes), in binding order. */
     std::vector<std::vector<uint8_t>> uniform_buffers;
@@ -191,6 +217,15 @@ public:
     virtual void copy_image(const ImageCopy &) {}
     virtual void start_image_copy(uint64_t) {} /* then finish_copy() */
     virtual void drop_image(uint64_t) {}
+
+    /* Whether the buffer functions below work and draws can use a BufferRef. */
+    virtual bool supports_buffers() const { return false; }
+    /* A sparse buffer, whose pieces hold nothing until commit_buffer(). */
+    virtual void create_buffer(uint64_t, uint64_t /* size */) {}
+    virtual void commit_buffer(uint64_t, uint64_t /* offset */, uint64_t /* size */) {}
+    virtual void upload_buffer(uint64_t, uint64_t /* offset */, const std::vector<uint8_t> &) {}
+    virtual bool read_buffers(std::vector<BufferRead> &) { return false; }
+    virtual void drop_buffer(uint64_t) {}
 
     /* Whether it can render to the render target @format. */
     virtual bool supports_target(uint32_t format) const = 0;

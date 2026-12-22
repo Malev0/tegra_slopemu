@@ -563,7 +563,7 @@ private:
         debug_dump_draw(in);
         const bool writes_memory =
             std::any_of(in.storage_buffers.begin(), in.storage_buffers.end(),
-                        [](const StorageBufferData &b) { return b.written; });
+                        [](const StorageBufferData &b) { return b.written && !b.ref; });
         if (core.async_gl() && !writes_memory) {
             /*
              * Nothing but the targets changes: queue it. Whether it draws is
@@ -655,7 +655,8 @@ private:
         samples_passed_ += 1024;
         const bool writes_memory =
             std::any_of(in.storage_buffers.begin(), in.storage_buffers.end(),
-                        [](const StorageBufferData &b) { return b.written; });
+                        [](const StorageBufferData &b) { return b.written && !b.ref; });
+        const std::vector<StorageBufferData> written = kept_buffers_written(in.storage_buffers);
         if (core.async_gl() && !writes_memory) {
             core.draw_queued(std::move(in));
         } else {
@@ -663,10 +664,13 @@ private:
                 return;
             }
             for (const StorageBufferData &b : in.storage_buffers) {
-                if (b.written) {
+                if (b.written && !b.ref) {
                     channel_.memory().write(b.address, b.data.data(), b.data.size());
                 }
             }
+        }
+        for (const StorageBufferData &b : written) {
+            core.buffers().mark_dirty(channel_.memory(), b.address + b.lead, b.size - b.lead);
         }
         for (const ImageView &view : changed) {
             images.mark_dirty(view);
@@ -870,6 +874,15 @@ private:
             call.count = call.inline_indices.size();
         } else {
             const uint32_t size = 1u << std::min(call.index_format, 2u);
+            const uint64_t at = call.index_address + uint64_t(call.first) * size;
+            if (in.uses_images && !(at % size)) {
+                in.index_ref = channel_.core().buffers().acquire(channel_.memory(), at,
+                                                                 uint64_t(call.count) * size);
+                if (in.index_ref) {
+                    call.first = 0;
+                    return true;
+                }
+            }
             in.indices.resize(size_t(call.count) * size);
             if (!channel_.memory().read(call.index_address + uint64_t(call.first) * size,
                                         in.indices.data(), in.indices.size())) {
@@ -938,7 +951,7 @@ private:
 
     bool gather_vertex_streams(DrawInput &in)
     {
-        const FetchRange range = fetch_range(in);
+        std::optional<FetchRange> known_range;
         constexpr uint64_t kMaxStreamSize = 64ull << 20;
         for (uint32_t j = 0; j < kNumVertexStreams; j++) {
             const uint32_t config = reg(kVertexStream0 + 4 * j);
@@ -956,6 +969,18 @@ private:
             const uint64_t total = std::min(limit - address + 1, kMaxStreamSize);
             uint64_t size = total;
             d.divisor = reg(kVertexStreamInstanced0 + j) ? reg(kVertexStream0 + 4 * j + 3) : 0;
+            if (in.uses_images) {
+                d.ref = channel_.core().buffers().acquire(channel_.memory(), address, total);
+                if (d.ref) {
+                    d.enabled = true;
+                    d.stride = config & 0xfff;
+                    continue;
+                }
+            }
+            if (!known_range) {
+                known_range = fetch_range(in);
+            }
+            const FetchRange &range = *known_range;
             if (range.valid && (config & 0xfff)) {
                 /* Only the vertices the draw can fetch, plus slack for attributes past the stride. */
                 const uint64_t stride = config & 0xfff;
@@ -1044,11 +1069,20 @@ private:
         const uint64_t address = read_cbuf_word(stage, cbuf_index, cbuf_offset) |
                                  uint64_t(read_cbuf_word(stage, cbuf_index, cbuf_offset + 4)) << 32;
         uint32_t size = cbuf_index == 0 ? read_cbuf_word(stage, cbuf_index, cbuf_offset + 8) : 0;
+        const bool known = size != 0;
         if (!size) {
             size = kDefaultSize;
         }
         b.address = address & ~(kAlignment - 1);
         b.written = written;
+        if (address && in.uses_images && (known || !written)) {
+            b.size = address - b.address + size;
+            b.ref = channel_.core().buffers().acquire(channel_.memory(), b.address, b.size);
+            if (b.ref) {
+                b.lead = address - b.address;
+                return;
+            }
+        }
         b.data.resize(address - b.address + size);
         if (!address || !channel_.memory().read(b.address, b.data.data(), b.data.size())) {
             channel_.log_unimp("3d: cannot read storage buffer at 0x%llx",

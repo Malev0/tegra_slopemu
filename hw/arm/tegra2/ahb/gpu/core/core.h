@@ -16,6 +16,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "buffers.h"
 #include "channel.h"
 #include "disk_cache.h"
 #include "gpu_core.h"
@@ -42,7 +43,8 @@ struct Stats {
 
 class Core {
 public:
-    explicit Core(const TegraGpuHost &host) : host_(host), shaders_(*this), targets_(*this), images_(*this) {}
+    explicit Core(const TegraGpuHost &host) : host_(host), shaders_(*this), targets_(*this), images_(*this),
+                                               buffers_(*this), observer_(*this) {}
     ~Core();
 
     bool init_gl(const std::string &drm_device);
@@ -98,16 +100,26 @@ public:
     bool start_image_copy(uint64_t id);
     void drop_image(uint64_t id);
 
+    /* Buffers that stay on the renderer, see BufferCache. */
+    BufferCache &buffers() { return buffers_; }
+    void create_buffer(uint64_t id, uint64_t size);
+    void commit_buffer(uint64_t id, uint64_t offset, uint64_t size);
+    void upload_buffer(uint64_t id, uint64_t offset, std::vector<uint8_t> &&data);
+    bool read_buffers(std::vector<BufferRead> &reads);
+    void drop_buffer(uint64_t id);
+
     /* Write back what the renderer has and memory does not: all, or what others can see. */
     void flush_all()
     {
         targets_.flush();
         images_.flush();
+        buffers_.flush();
     }
     void flush_visible()
     {
         targets_.flush_visible();
         images_.flush_visible();
+        buffers_.flush();
     }
 
     const TegraGpuHost &host() const { return host_; }
@@ -136,9 +148,23 @@ public:
 
 private:
     void print_stats();
+    /* Tells both caches of accesses to memory. */
+    struct Observer final : public MemoryObserver {
+        explicit Observer(Core &core) : core(core) {}
+        void on_access(GpuMemory &memory, uint64_t va, size_t len, bool is_write) override
+        {
+            core.images_.on_access(memory, va, len, is_write);
+            core.buffers_.on_access(memory.pdb(), va, len, is_write);
+        }
+        void on_read_runs(GpuMemory &memory, const std::vector<uint64_t> &runs) override
+        {
+            core.images_.on_read_runs(memory, runs);
+        }
+        Core &core;
+    };
     MemoryObserver *observer()
     {
-        return uses_images_ ? static_cast<MemoryObserver *>(&images_) : &targets_;
+        return uses_images_ ? static_cast<MemoryObserver *>(&observer_) : &targets_;
     }
     /* Run @job on the renderer's thread, now or later. */
     template <typename F> void on_renderer(F &&job, size_t bytes = 0);
@@ -170,6 +196,8 @@ private:
     void open_shader_cache();
     RenderTargetCache targets_;
     ImageCache images_;
+    BufferCache buffers_;
+    Observer observer_;
     bool uses_images_ = false;
 #ifdef TEGRA_GPU_HAVE_GL
     std::unique_ptr<gl::Thread> gl_;

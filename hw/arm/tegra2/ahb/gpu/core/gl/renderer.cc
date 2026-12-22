@@ -470,6 +470,11 @@ public:
     /* After the commands that read this draw's allocations. */
     void end_draw()
     {
+        /* A fence costs as much as a draw. This leaves less than a draw's limit without one. */
+        if (pos_ < fenced_ + kFenceBytes) {
+            return;
+        }
+        fenced_ = pos_;
         fences_.push_back({ glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0), pos_ });
         while (!fences_.empty()) {
             const GLenum r = glClientWaitSync(fences_.front().sync, 0, 0);
@@ -491,6 +496,8 @@ private:
     uint8_t *map_ = nullptr;
     uint64_t pos_ = 0;
     uint64_t retired_ = 0;
+    static constexpr uint64_t kFenceBytes = 1u << 20;
+    uint64_t fenced_ = 0; /* the position of the last fence */
     std::deque<Fence> fences_;
 };
 
@@ -540,6 +547,10 @@ public:
         glDeleteBuffers(ssbos_.size(), ssbos_.data());
         glDeleteBuffers(kNumVertexStreams, stream_buffers_);
         glDeleteBuffers(1, &index_buffer_);
+        glDeleteBuffers(1, &read_buffer_);
+        for (auto &[id, buffer] : kept_buffers_) {
+            glDeleteBuffers(1, &buffer);
+        }
         glDeleteFramebuffers(1, &fbo_);
         glDeleteFramebuffers(1, &clear_fbo_);
         glDeleteVertexArrays(1, &vao_);
@@ -602,8 +613,14 @@ public:
         } else {
             bind_textures(in);
         }
+        bool wrote_kept = false;
         for (size_t i = 0; i < in.storage_buffers.size(); i++) {
             const StorageBufferData &b = in.storage_buffers[i];
+            if (b.ref) {
+                bind_kept_storage(i, b);
+                wrote_kept |= b.written;
+                continue;
+            }
             if (use_ring_ && !b.written) {
                 const auto a = ring_.alloc(b.data.size(), core_);
                 std::memcpy(a.ptr, b.data.data(), b.data.size());
@@ -612,7 +629,7 @@ public:
                                   b.data.size());
                 continue;
             }
-            if (i == ssbos_.size()) {
+            while (i >= ssbos_.size()) {
                 ssbos_.push_back(0);
                 glCreateBuffers(1, &ssbos_.back());
             }
@@ -659,7 +676,10 @@ public:
                                              GL_UNSIGNED_INT };
             size_t index_offset = 0;
             GLuint index_buffer = index_buffer_;
-            if (use_ring_) {
+            if (in.index_ref) {
+                index_offset = in.index_ref.offset;
+                index_buffer = kept_buffer(in.index_ref.id);
+            } else if (use_ring_) {
                 const auto a = ring_.alloc(in.indices.size(), core_);
                 std::memcpy(a.ptr, in.indices.data(), in.indices.size());
                 index_offset = a.offset;
@@ -679,8 +699,9 @@ public:
                                               call.base_instance);
         }
 
-        if (writes_images(in.bound_images)) {
-            glMemoryBarrier(kImageBarriers);
+        if (writes_images(in.bound_images) || wrote_kept) {
+            glMemoryBarrier((writes_images(in.bound_images) ? kImageBarriers : 0) |
+                            (wrote_kept ? kBufferBarriers : 0));
         }
         if (query) {
             glEndQuery(GL_SAMPLES_PASSED);
@@ -705,7 +726,7 @@ public:
         }
         for (size_t i = 0; i < in.storage_buffers.size(); i++) {
             StorageBufferData &b = in.storage_buffers[i];
-            if (b.written) {
+            if (b.written && !b.ref) {
                 glGetNamedBufferSubData(ssbos_[i], 0, b.data.size(), b.data.data());
             }
         }
@@ -843,6 +864,63 @@ public:
         state_valid_ = false;
         images_.clear(clear);
     }
+    bool supports_buffers() const override
+    {
+        GLint page = 0;
+        if (epoxy_has_gl_extension("GL_ARB_sparse_buffer")) {
+            glGetIntegerv(GL_SPARSE_BUFFER_PAGE_SIZE_ARB, &page);
+        }
+        return page > 0 && BufferCache::kBlock % page == 0;
+    }
+    void create_buffer(uint64_t id, uint64_t size) override
+    {
+        GLuint &buffer = kept_buffers_[id];
+        glCreateBuffers(1, &buffer);
+        glNamedBufferStorage(buffer, size, nullptr,
+                             GL_SPARSE_STORAGE_BIT_ARB | GL_DYNAMIC_STORAGE_BIT);
+    }
+    void commit_buffer(uint64_t id, uint64_t offset, uint64_t size) override
+    {
+        glNamedBufferPageCommitmentARB(kept_buffer(id), offset, size, GL_TRUE);
+    }
+    void upload_buffer(uint64_t id, uint64_t offset, const std::vector<uint8_t> &data) override
+    {
+        glNamedBufferSubData(kept_buffer(id), offset, data.size(), data.data());
+    }
+    bool read_buffers(std::vector<BufferRead> &reads) override
+    {
+        /* Gather them, to wait for the GPU once. */
+        size_t total = 0;
+        for (const BufferRead &r : reads) {
+            total += r.data.size();
+        }
+        if (!read_buffer_) {
+            glCreateBuffers(1, &read_buffer_);
+        }
+        if (read_size_ < total) {
+            read_size_ = total;
+            glNamedBufferData(read_buffer_, total, nullptr, GL_STREAM_READ);
+        }
+        size_t at = 0;
+        for (const BufferRead &r : reads) {
+            glCopyNamedBufferSubData(kept_buffer(r.id), read_buffer_, r.offset, at, r.data.size());
+            at += r.data.size();
+        }
+        std::vector<uint8_t> all(total);
+        glGetNamedBufferSubData(read_buffer_, 0, total, all.data());
+        at = 0;
+        for (BufferRead &r : reads) {
+            std::memcpy(r.data.data(), all.data() + at, r.data.size());
+            at += r.data.size();
+        }
+        return true;
+    }
+    void drop_buffer(uint64_t id) override
+    {
+        glDeleteBuffers(1, &kept_buffers_[id]);
+        kept_buffers_.erase(id);
+    }
+
     void copy_image(const ImageCopy &copy) override { images_.copy_part(copy); }
     void drop_image(uint64_t id) override { images_.drop(id); }
 
@@ -1038,22 +1116,29 @@ private:
                               GL_STREAM_DRAW);
             glBindBufferBase(GL_UNIFORM_BUFFER, i, ubos_[i]);
         }
+        bool wrote_kept = false;
         for (size_t i = 0; i < in.storage_buffers.size(); i++) {
-            if (i == ssbos_.size()) {
+            while (i >= ssbos_.size()) {
                 ssbos_.push_back(0);
                 glCreateBuffers(1, &ssbos_.back());
             }
             const StorageBufferData &b = in.storage_buffers[i];
+            if (b.ref) {
+                bind_kept_storage(i, b);
+                wrote_kept |= b.written;
+                continue;
+            }
             glNamedBufferData(ssbos_[i], b.data.size(), b.data.data(), GL_STREAM_DRAW);
             glBindBufferBase(GL_SHADER_STORAGE_BUFFER, i, ssbos_[i]);
         }
         bind_images(in.bound_textures, in.bound_images);
         glDispatchCompute(in.grid[0], in.grid[1], in.grid[2]);
         glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT | GL_SHADER_STORAGE_BARRIER_BIT |
-                        (writes_images(in.bound_images) ? kImageBarriers : 0));
+                        (writes_images(in.bound_images) ? kImageBarriers : 0) |
+                        (wrote_kept ? kBufferBarriers : 0));
         for (size_t i = 0; i < in.storage_buffers.size(); i++) {
             StorageBufferData &b = in.storage_buffers[i];
-            if (b.written) {
+            if (b.written && !b.ref) {
                 glGetNamedBufferSubData(ssbos_[i], 0, b.data.size(), b.data.data());
             }
         }
@@ -1613,12 +1698,24 @@ private:
         textures_ = std::move(keep);
     }
 
+    GLuint kept_buffer(uint64_t id) const
+    {
+        const auto it = kept_buffers_.find(id);
+        return it == kept_buffers_.end() ? 0 : it->second;
+    }
+
+    void bind_kept_storage(size_t i, const StorageBufferData &b)
+    {
+        glBindBufferRange(GL_SHADER_STORAGE_BUFFER, i, kept_buffer(b.ref.id), b.ref.offset,
+                          b.size);
+    }
+
     /* Upper bound of what a draw writes to the ring. */
     static size_t ring_bytes(const DrawInput &in)
     {
         size_t n = in.indices.size() + UploadRing::kAlign;
         for (const auto &s : in.streams) {
-            n += s.enabled ? s.base + s.data.size() + UploadRing::kAlign : 0;
+            n += s.enabled && !s.ref ? s.base + s.data.size() + UploadRing::kAlign : 0;
         }
         for (const auto &u : in.uniform_buffers) {
             n += u.size() + UploadRing::kAlign;
@@ -1683,7 +1780,10 @@ private:
                 const GLuint b = next_binding++;
                 binding_of[stream] = b;
                 core_.stats().bytes_uploaded += d.data.size();
-                if (use_ring_) {
+                if (d.ref) {
+                    glVertexArrayVertexBuffer(vao_, b, kept_buffer(d.ref.id), d.ref.offset,
+                                              d.stride);
+                } else if (use_ring_) {
                     /* Vertex 0 is at @base bytes before the data; skipped bytes are never read. */
                     const auto a = ring_.alloc(d.base + d.data.size(), core_);
                     std::memcpy(a.ptr + d.base, d.data.data(), d.data.size());
@@ -1716,6 +1816,14 @@ private:
             glEnableVertexArrayAttrib(vao_, i);
         }
     }
+
+    /* What a program wrote to a buffer that the buffer cache keeps can be used as anything. */
+    static constexpr GLbitfield kBufferBarriers =
+        GL_SHADER_STORAGE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT |
+        GL_VERTEX_ATTRIB_ARRAY_BARRIER_BIT | GL_ELEMENT_ARRAY_BARRIER_BIT;
+    std::unordered_map<uint64_t, GLuint> kept_buffers_;
+    GLuint read_buffer_ = 0;
+    size_t read_size_ = 0;
 
     struct CachedTexture {
         GLuint texture = 0;

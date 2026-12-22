@@ -516,14 +516,18 @@ private:
                 written_views.push_back(b.view);
             }
         }
+        const std::vector<StorageBufferData> kept = kept_buffers_written(in.storage_buffers);
         const auto mark_images = [&] {
+            for (const StorageBufferData &b : kept) {
+                core.buffers().mark_dirty(memory, b.address + b.lead, b.size - b.lead);
+            }
             for (const ImageView &view : written_views) {
                 core.images().mark_dirty(view);
             }
         };
         if (core.async_gl() &&
             std::none_of(in.storage_buffers.begin(), in.storage_buffers.end(),
-                         [](const StorageBufferData &b) { return b.written; })) {
+                         [](const StorageBufferData &b) { return b.written && !b.ref; })) {
             core.dispatch_queued(std::move(in));
             mark_images();
             channel_.log_once("compute: ran program 0x%" PRIx64, program);
@@ -531,7 +535,7 @@ private:
         }
         std::vector<std::vector<uint8_t>> before;
         for (const StorageBufferData &b : in.storage_buffers) {
-            before.push_back(b.written ? b.data : std::vector<uint8_t>{});
+            before.push_back(b.written && !b.ref ? b.data : std::vector<uint8_t>{});
         }
         if (!core.dispatch(in)) {
             return;
@@ -539,7 +543,7 @@ private:
         mark_images();
         channel_.log_once("compute: ran program 0x%" PRIx64, program);
         for (size_t i = 0; i < in.storage_buffers.size(); i++) {
-            if (in.storage_buffers[i].written) {
+            if (in.storage_buffers[i].written && !in.storage_buffers[i].ref) {
                 write_changes(in.storage_buffers[i], before[i]);
             }
         }
@@ -633,6 +637,14 @@ private:
             size += page_left;
         }
         size = std::min(size, limit);
+        if (size && size == limit && ((stated && stated < kMaxSize) || !written)) {
+            b.size = size;
+            b.ref = channel_.core().buffers().acquire(channel_.memory(), b.address, size);
+            if (b.ref) {
+                b.lead = address - b.address;
+                return;
+            }
+        }
         b.data.resize(size ? size : kAlignment);
         if (!size || !channel_.memory().read(b.address, b.data.data(), b.data.size())) {
             channel_.log_unimp("compute: cannot read storage buffer at 0x%" PRIx64, address);

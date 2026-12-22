@@ -334,6 +334,7 @@ tegra2_gpu_core_files = files(
   'ahb/gpu/core/compute.cc',
   'ahb/gpu/core/core.cc',
   'ahb/gpu/core/disk_cache.cc',
+  'ahb/gpu/core/buffers.cc',
   'ahb/gpu/core/dma.cc',
   'ahb/gpu/core/engine.cc',
   'ahb/gpu/core/i2m.cc',
