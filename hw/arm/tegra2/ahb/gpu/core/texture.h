@@ -43,6 +43,9 @@ struct Tic {
     uint64_t address() const { return raw[1] | (uint64_t(raw[2] & 0xffff) << 32); }
     uint32_t header_version() const { return (raw[2] >> 21) & 7; }
     bool pitch_linear() const { return header_version() == 1 || header_version() == 2; }
+    /* The load/store hint. The Switch 1 driver of Switch 2 sets it on textures in the
+     * GOB layout of Maxwell, which games write with the CPU. */
+    bool maxwell_gobs() const { return (raw[2] >> 24) & 1; }
     uint32_t pitch() const { return (raw[3] & 0xffff) << 5; }
     uint32_t block_height_log2() const { return (raw[3] >> 3) & 7; }
     uint32_t tile_width_spacing() const { return (raw[3] >> 10) & 7; }

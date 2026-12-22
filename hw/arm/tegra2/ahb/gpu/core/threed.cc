@@ -866,7 +866,7 @@ private:
 
         Surface s;
         s.address = t.tic.address();
-        s.turing_color = channel_.ampere();
+        s.turing_color = channel_.ampere() && !t.tic.maxwell_gobs();
         s.bytes_per_pixel = format->block_bytes;
         s.width = (t.tic.width() + format->block_width - 1) / format->block_width;
         s.height = (t.tic.height() + format->block_height - 1) / format->block_height;
